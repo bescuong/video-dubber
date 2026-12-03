@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -553,55 +555,86 @@ class DownloaderTab(QWidget):
     def _build_ui(self):
         self._ext_cookie_path = ""
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
 
-        # Row 1: URL Bar
+        # ── Hero Search & Quick Download Card (Clean, Uncluttered) ──────
+        hero = QFrame()
+        hero.setObjectName("StudioCard")
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(18, 16, 18, 16)
+        hv.setSpacing(10)
+
+        top_hdr = QHBoxLayout()
+        lbl_h = QLabel("⬇ Tải Video, Nhạc & Ảnh Đa Nền Tảng")
+        lbl_h.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        lbl_h.setStyleSheet("color:#0f172a;")
+        lbl_sub = QLabel("Hỗ trợ YouTube, TikTok, Douyin, Facebook, Bilibili, Instagram & hơn 1.800 trang")
+        lbl_sub.setStyleSheet("color:#64748b; font-size:12px;")
+        top_hdr.addWidget(lbl_h)
+        top_hdr.addSpacing(8)
+        top_hdr.addWidget(lbl_sub)
+        top_hdr.addStretch(1)
+
+        btn_ext = QPushButton("🧩 Cài Tiện ích Chrome / Edge")
+        btn_ext.setCursor(Qt.PointingHandCursor)
+        btn_ext.setToolTip("Gửi video kèm phiên đăng nhập 1 chạm từ trình duyệt sang ứng dụng")
+        btn_ext.clicked.connect(self._show_extension_guide)
+        top_hdr.addWidget(btn_ext)
+        hv.addLayout(top_hdr)
+
         url_row = QHBoxLayout()
+        url_row.setSpacing(8)
         self.ed_url = QLineEdit()
+        self.ed_url.setMinimumHeight(42)
         self.ed_url.setPlaceholderText(
-            "Dán 1 hoặc nhiều liên kết YouTube, TikTok, Douyin, Facebook, Bilibili, Instagram, Playlist/Kênh (1.800+ trang)..."
+            "🔗 Dán liên kết video, danh sách phát, kênh hoặc bài đăng vào đây rồi bấm Tải Ngay..."
         )
-        btn_analyze = QPushButton("🔍 Phân tích liên kết")
-        btn_analyze.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        self.ed_url.returnPressed.connect(self._add_to_queue_clicked)
+
+        btn_analyze = QPushButton("🔍 Kiểm tra dung lượng")
+        btn_analyze.setMinimumHeight(42)
+        btn_analyze.setCursor(Qt.PointingHandCursor)
+        btn_analyze.setStyleSheet(
+            "QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:600; padding:0 16px; border-radius:8px; }"
+            "QPushButton:hover { background:#e0e7ff; }"
+        )
         btn_analyze.clicked.connect(self._analyze_clicked)
 
-        btn_add_q = QPushButton("⬇ Thêm vào Hàng đợi tải")
-        btn_add_q.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:7px 16px; border-radius:6px;")
+        btn_add_q = QPushButton("⬇ Tải Ngay")
+        btn_add_q.setMinimumHeight(42)
+        btn_add_q.setCursor(Qt.PointingHandCursor)
+        btn_add_q.setStyleSheet(
+            "QPushButton { background:#10b981; color:white; font-weight:bold; font-size:13px; padding:0 24px; border-radius:8px; border:none; }"
+            "QPushButton:hover { background:#059669; }"
+        )
         btn_add_q.clicked.connect(self._add_to_queue_clicked)
-
-        btn_ext = QPushButton("🧩 Tiện ích Chrome/Edge")
-        btn_ext.setToolTip("Cài tiện ích mở rộng gửi link + phiên đăng nhập 1 chạm từ Chrome/Edge/Brave")
-        btn_ext.clicked.connect(self._show_extension_guide)
 
         url_row.addWidget(self.ed_url, 1)
         url_row.addWidget(btn_analyze)
         url_row.addWidget(btn_add_q)
-        url_row.addWidget(btn_ext)
-        lay.addLayout(url_row)
+        hv.addLayout(url_row)
 
-        self.lbl_analyzed = QLabel("💡 Dán liên kết rồi bấm '🔍 Phân tích' để xem dung lượng từng mức chất lượng, hoặc bấm thẳng '⬇ Thêm vào Hàng đợi tải'.")
-        self.lbl_analyzed.setStyleSheet("color:#1d4ed8; font-weight:600; font-size:12px;")
-        lay.addWidget(self.lbl_analyzed)
+        self.lbl_analyzed = QLabel("💡 Mẹo: Bạn có thể dán nhiều liên kết cùng lúc. Muốn tải xong tự động dịch & lồng tiếng luôn, hãy chọn ở ô 'Sau khi tải' bên dưới.")
+        self.lbl_analyzed.setStyleSheet("color:#475569; font-size:12px;")
+        hv.addWidget(self.lbl_analyzed)
 
-        # Row 2: Format, Quality, Streams, Clip & Auto Action
-        opt_box = QGroupBox("Tùy chọn chất lượng, Định dạng, Cắt đoạn & Hành động tự động")
-        opt_v = QVBoxLayout(opt_box)
-
+        # Essential 1-Row Quick Selectors
         r1 = QHBoxLayout()
+        r1.setSpacing(8)
         self.cb_mode = QComboBox()
-        self.cb_mode.addItem("🎬 Video + Tiếng — MP4 H.264 (Phát được trên mọi TV/ĐT/Trình dựng)", "video_mp4_h264")
-        self.cb_mode.addItem("🎞 Video + Tiếng — Giữ nguyên định dạng gốc (MKV/WebM/HDR)", "video_original")
-        self.cb_mode.addItem("🎵 Chỉ lấy Âm thanh / Nhạc (MP3 / M4A / FLAC / WAV + Ảnh bìa)", "audio")
-        self.cb_mode.addItem("🔇 Chỉ lấy Hình ảnh không tiếng (Video Only)", "video_only")
-        self.cb_mode.addItem("🖼 Ảnh & Bài đăng mạng xã hội (gallery-dl — 300+ trang)", "photos")
+        self.cb_mode.addItem("🎬 Video MP4 H.264 (Mọi thiết bị)", "video_mp4_h264")
+        self.cb_mode.addItem("🎞 Video gốc (MKV / WebM / HDR)", "video_original")
+        self.cb_mode.addItem("🎵 Chỉ lấy Nhạc / Âm thanh", "audio")
+        self.cb_mode.addItem("🔇 Chỉ lấy Hình (Không tiếng)", "video_only")
+        self.cb_mode.addItem("🖼 Tải Ảnh bài đăng (gallery-dl)", "photos")
 
         self.cb_quality = QComboBox()
         for h_val, lbl in [
-            (0, "🌟 Tối đa (8K / 4K HDR 60fps)"),
+            (0, "🌟 Cao nhất (8K / 4K HDR)"),
             (2160, "4K Ultra HD (2160p)"),
             (1440, "2K QHD (1440p)"),
-            (1080, "Full HD (1080p - Đề xuất)"),
+            (1080, "Full HD (1080p - Khuyên dùng)"),
             (720, "HD (720p)"),
             (480, "SD (480p)"),
             (360, "Nhẹ (360p)"),
@@ -609,7 +642,45 @@ class DownloaderTab(QWidget):
             self.cb_quality.addItem(lbl, h_val)
         self.cb_quality.setCurrentIndex(3)
 
-        self.btn_streams = QPushButton("🎛 Chọn luồng...")
+        self.cb_after = QComboBox()
+        self.cb_after.addItem("Lưu tệp vào máy", "none")
+        self.cb_after.addItem("🎙 Tải xong ➔ Tự Dịch & Lồng tiếng!", "dub")
+        self.cb_after.addItem("📱 Tải xong ➔ Làm Re-up 9:16", "reup")
+
+        self.btn_toggle_dl_adv = QPushButton("⚙ Tùy chọn nâng cao ▾")
+        self.btn_toggle_dl_adv.setCheckable(True)
+        self.btn_toggle_dl_adv.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_dl_adv.toggled.connect(lambda on: (
+            self.w_dl_adv.setVisible(on),
+            self.btn_toggle_dl_adv.setText("⚙ Ẩn tùy chọn nâng cao ▴" if on else "⚙ Tùy chọn nâng cao ▾")
+        ))
+
+        r1.addWidget(QLabel("Định dạng:"))
+        r1.addWidget(self.cb_mode, 2)
+        r1.addWidget(QLabel("Chất lượng:"))
+        r1.addWidget(self.cb_quality, 2)
+        r1.addWidget(QLabel("Sau khi tải:"))
+        r1.addWidget(self.cb_after, 2)
+        r1.addWidget(self.btn_toggle_dl_adv)
+        hv.addLayout(r1)
+
+        # Collapsible Advanced Drawer (Hidden by default for ultra-clean UX!)
+        self.w_dl_adv = QFrame()
+        self.w_dl_adv.setVisible(False)
+        self.w_dl_adv.setStyleSheet("QFrame { background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; }")
+        adv_v = QVBoxLayout(self.w_dl_adv)
+        adv_v.setContentsMargins(12, 10, 12, 10)
+        adv_v.setSpacing(8)
+
+        r2 = QHBoxLayout()
+        self.ed_clip_s = QLineEdit()
+        self.ed_clip_s.setPlaceholderText("Từ (00:30)")
+        self.ed_clip_s.setMaximumWidth(95)
+        self.ed_clip_e = QLineEdit()
+        self.ed_clip_e.setPlaceholderText("Đến (02:15)")
+        self.ed_clip_e.setMaximumWidth(95)
+
+        self.btn_streams = QPushButton("🎛 Chọn luồng Codec...")
         self.btn_streams.setEnabled(False)
         self.btn_streams.clicked.connect(self._open_stream_picker)
 
@@ -617,83 +688,70 @@ class DownloaderTab(QWidget):
         for af in ("mp3", "m4a", "flac", "wav", "aac", "opus"):
             self.cb_audio_fmt.addItem(af.upper(), af)
 
-        self.cb_after = QComboBox()
-        self.cb_after.addItem("Sau khi tải: Chỉ lưu tệp vào máy", "none")
-        self.cb_after.addItem("🎙 Tải xong ➔ Đẩy thẳng sang Lồng tiếng & Dịch AI!", "dub")
-        self.cb_after.addItem("📱 Tải xong ➔ Tạo luôn bản Video Re-up 9:16", "reup")
-
-        r1.addWidget(QLabel("Loại tải:"))
-        r1.addWidget(self.cb_mode, 2)
-        r1.addWidget(QLabel("Chất lượng:"))
-        r1.addWidget(self.cb_quality, 1)
-        r1.addWidget(self.btn_streams)
-        r1.addWidget(QLabel("Đuôi nhạc:"))
-        r1.addWidget(self.cb_audio_fmt)
-        r1.addWidget(self.cb_after, 2)
-        opt_v.addLayout(r1)
-
-        r2 = QHBoxLayout()
-        self.ed_clip_s = QLineEdit()
-        self.ed_clip_s.setPlaceholderText("Từ (VD: 00:30)")
-        self.ed_clip_s.setMaximumWidth(105)
-        self.ed_clip_e = QLineEdit()
-        self.ed_clip_e.setPlaceholderText("Đến (VD: 02:15)")
-        self.ed_clip_e.setMaximumWidth(105)
-
-        self.chk_chapters = QCheckBox("Tách mỗi Chương 1 file")
-        self.chk_sponsor = QCheckBox("Cắt quảng cáo tài trợ YouTube (SponsorBlock)")
+        self.chk_chapters = QCheckBox("Tách theo Chương")
+        self.chk_sponsor = QCheckBox("Cắt quảng cáo YouTube")
         self.chk_sponsor.setChecked(self.cfg.remove_sponsors)
-        self.chk_aria2 = QCheckBox("⚡ Tải đa luồng siêu tốc (aria2)")
+        self.chk_aria2 = QCheckBox("⚡ Tăng tốc đa luồng aria2")
         self.chk_aria2.setChecked(self.cfg.use_aria2)
-        self.chk_live_start = QCheckBox("Ghi Livestream từ đầu")
-
-        self.ed_save_dir = QLineEdit(self.cfg.save_dir)
-        btn_dir = QPushButton("📂 Nơi lưu...")
-        btn_dir.clicked.connect(self._pick_save_dir)
+        self.chk_live_start = QCheckBox("Ghi Live từ đầu")
 
         r2.addWidget(QLabel("Cắt đoạn:"))
         r2.addWidget(self.ed_clip_s)
         r2.addWidget(QLabel("→"))
         r2.addWidget(self.ed_clip_e)
+        r2.addWidget(self.btn_streams)
+        r2.addWidget(QLabel("Nhạc:"))
+        r2.addWidget(self.cb_audio_fmt)
         r2.addWidget(self.chk_chapters)
         r2.addWidget(self.chk_sponsor)
         r2.addWidget(self.chk_aria2)
         r2.addWidget(self.chk_live_start)
-        r2.addWidget(QLabel("Lưu tại:"))
-        r2.addWidget(self.ed_save_dir, 1)
-        r2.addWidget(btn_dir)
-        opt_v.addLayout(r2)
+        r2.addStretch(1)
+        adv_v.addLayout(r2)
 
         r3 = QHBoxLayout()
-        self.chk_clip_watch = QCheckBox("📋 Tự bắt link khi Copy (Clipboard)")
+        self.ed_save_dir = QLineEdit(self.cfg.save_dir)
+        btn_dir = QPushButton("📂 Đổi thư mục lưu...")
+        btn_dir.clicked.connect(self._pick_save_dir)
+        self.chk_clip_watch = QCheckBox("📋 Tự bắt link Copy")
         self.chk_clip_watch.setChecked(self.cfg.clipboard_watch)
-        self.chk_nightly = QCheckBox("Dùng yt-dlp Nightly (cập nhật sửa lỗi trang sớm)")
+        self.chk_nightly = QCheckBox("yt-dlp Nightly")
         self.chk_nightly.setChecked(self.cfg.ytdlp_nightly)
         self.sp_concurrent = QSpinBox()
         self.sp_concurrent.setRange(1, 8)
         self.sp_concurrent.setValue(self.cfg.max_concurrent)
         self.ed_proxy = QLineEdit(self.cfg.proxy_url)
-        self.ed_proxy.setPlaceholderText("Proxy tùy chọn (http://... hoặc socks5://...)")
-
-        btn_thumb = QPushButton("🖼 Lưu ảnh bìa gốc")
+        self.ed_proxy.setPlaceholderText("Proxy (tùy chọn)...")
+        btn_thumb = QPushButton("🖼 Lưu ảnh bìa")
         btn_thumb.clicked.connect(self._save_thumbnail_only)
-        btn_chat = QPushButton("💬 Lưu Live Chat (CSV/JSON)")
+        btn_chat = QPushButton("💬 Lưu Live Chat")
         btn_chat.clicked.connect(self._save_live_chat)
 
+        r3.addWidget(QLabel("Lưu tại:"))
+        r3.addWidget(self.ed_save_dir, 2)
+        r3.addWidget(btn_dir)
         r3.addWidget(self.chk_clip_watch)
         r3.addWidget(self.chk_nightly)
-        r3.addWidget(QLabel("Số lượt tải cùng lúc:"))
+        r3.addWidget(QLabel("Cùng lúc:"))
         r3.addWidget(self.sp_concurrent)
         r3.addWidget(self.ed_proxy, 1)
         r3.addWidget(btn_thumb)
         r3.addWidget(btn_chat)
-        opt_v.addLayout(r3)
-        lay.addWidget(opt_box)
+        adv_v.addLayout(r3)
+        hv.addWidget(self.w_dl_adv)
 
-        # Row 3: Queue Table
+        lay.addWidget(hero)
+
+        # ── Clean Spacious Queue Card ───────────────────────────────────
+        q_card = QFrame()
+        q_card.setObjectName("StudioCard")
+        qv = QVBoxLayout(q_card)
+        qv.setContentsMargins(16, 12, 16, 12)
+        qv.setSpacing(8)
+
         self.tbl_q = QTableWidget(0, 6)
         self.tbl_q.setHorizontalHeaderLabels([
-            "Tick", "Tiêu đề / Liên kết", "Chế độ", "Trạng thái", "Tiến trình & Tốc độ", "Tệp đã lưu"
+            "Chọn", "Tiêu đề video / bài đăng", "Loại", "Trạng thái", "Tiến trình", "Đường dẫn tệp (Bấm đúp để mở)"
         ])
         hdr = self.tbl_q.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -701,33 +759,34 @@ class DownloaderTab(QWidget):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.Interactive)
-        self.tbl_q.setColumnWidth(4, 195)
+        self.tbl_q.setColumnWidth(4, 185)
         hdr.setSectionResizeMode(5, QHeaderView.Stretch)
+        self.tbl_q.verticalHeader().setVisible(False)
+        self.tbl_q.setAlternatingRowColors(True)
         self.tbl_q.cellDoubleClicked.connect(self._open_row_file)
-        lay.addWidget(self.tbl_q, 1)
+        qv.addWidget(self.tbl_q, 1)
 
-        # Row 4: Queue Action Bar
         q_bar = QHBoxLayout()
-        btn_dub_sel = QPushButton("🎙 Đẩy mục chọn sang Lồng tiếng")
-        btn_dub_sel.setStyleSheet("font-weight:bold; color:#1d4ed8;")
+        btn_dub_sel = QPushButton("🎙 Đẩy sang Lồng tiếng")
+        btn_dub_sel.setStyleSheet("QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; }")
         btn_dub_sel.clicked.connect(self._send_selected_to_dub)
 
-        btn_reup_sel = QPushButton("📱 Làm Video Re-up 9:16")
+        btn_reup_sel = QPushButton("📱 Đóng khung Re-up 9:16")
         btn_reup_sel.clicked.connect(self._reup_selected)
 
-        btn_stop_live = QPushButton("⏹ Dừng & Lưu (Livestream)")
+        btn_stop_live = QPushButton("⏹ Dừng & Lưu Live")
         btn_stop_live.clicked.connect(lambda: self._stop_selected("stop_save"))
 
-        btn_cancel = QPushButton("✖ Hủy lượt tải")
+        btn_cancel = QPushButton("✖ Hủy mục chọn")
         btn_cancel.clicked.connect(lambda: self._stop_selected("cancel"))
 
-        btn_clear_done = QPushButton("🧹 Xóa mục đã xong / lỗi")
+        btn_clear_done = QPushButton("🧹 Dọn mục đã xong")
         btn_clear_done.clicked.connect(self._clear_finished)
 
-        btn_view_log = QPushButton("📄 Xem nhật ký dòng chọn")
+        btn_view_log = QPushButton("📄 Nhật ký")
         btn_view_log.clicked.connect(self._view_task_log)
 
-        self.chk_shutdown = QCheckBox("⏻ Tắt máy tính khi hàng đợi tải xong")
+        self.chk_shutdown = QCheckBox("⏻ Tắt máy khi xong")
 
         q_bar.addWidget(btn_dub_sel)
         q_bar.addWidget(btn_reup_sel)
@@ -737,7 +796,8 @@ class DownloaderTab(QWidget):
         q_bar.addWidget(btn_view_log)
         q_bar.addStretch(1)
         q_bar.addWidget(self.chk_shutdown)
-        lay.addLayout(q_bar)
+        qv.addLayout(q_bar)
+        lay.addWidget(q_card, 1)
 
     def _sync_cfg(self):
         self.cfg.save_dir = self.ed_save_dir.text().strip() or self.cfg.save_dir
@@ -1077,7 +1137,7 @@ class DownloaderTab(QWidget):
 # 3. CONTENT CREATION STUDIO TAB (`✂️ Studio Dựng AI` — Stage 3 Tools)
 # =============================================================================
 class ContentStudioTab(QWidget):
-    """Unified tab hosting Viral Shorts Clipper, Movie Recap, Text-Based Editor, Frame & Stem/Sub Tools."""
+    """CapCut-style 6-Card Visual Launcher Grid + Dedicated Spacious Tool Workspaces (zero nested tabs!)."""
 
     def __init__(self, get_ai_prefs: Callable[[], tuple[str, str]], parent=None):
         super().__init__(parent)
@@ -1090,24 +1150,130 @@ class ContentStudioTab(QWidget):
         self._edit_rows: List[dict] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        self.sub_tabs = QTabWidget()
-        self.sub_tabs.addTab(self._build_shorts_ui(), "✂️ Cắt Clip Ngắn AI (Shorts / Reels / TikTok)")
-        self.sub_tabs.addTab(self._build_recap_ui(), "🎞 Tóm Tắt Phim AI (Movie Recap)")
-        self.sub_tabs.addTab(self._build_text_edit_ui(), "📝 Sửa Video Theo Lời Nói (Cắt lặng & từ đệm)")
-        self.sub_tabs.addTab(self._build_utility_tools_ui(), "🛠 Tách 3 Kênh Âm Thanh · Tách Ảnh GPU · Phụ Đề & Hashtag")
-        lay.addWidget(self.sub_tabs, 1)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
 
-        prog_row = QHBoxLayout()
+        # Clean Breadcrumb Header Bar (visible only when inside a specific tool)
+        self.w_tool_hdr = QFrame()
+        self.w_tool_hdr.setObjectName("StudioCard")
+        self.w_tool_hdr.setVisible(False)
+        th = QHBoxLayout(self.w_tool_hdr)
+        th.setContentsMargins(14, 10, 14, 10)
+        btn_back = QPushButton("← Quay lại Kho Công Cụ AI")
+        btn_back.setCursor(Qt.PointingHandCursor)
+        btn_back.setStyleSheet(
+            "QPushButton { background:#f1f5f9; color:#334155; font-weight:bold; border:1px solid #cbd5e1; border-radius:7px; padding:6px 14px; }"
+            "QPushButton:hover { background:#e2e8f0; }"
+        )
+        btn_back.clicked.connect(lambda: self._open_tool_page(0, ""))
+        self.lbl_active_tool = QLabel("")
+        self.lbl_active_tool.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        self.lbl_active_tool.setStyleSheet("color:#0f172a;")
+        th.addWidget(btn_back)
+        th.addSpacing(10)
+        th.addWidget(self.lbl_active_tool, 1)
+        lay.addWidget(self.w_tool_hdr)
+
+        # Stacked Pages: Page 0 = 6-Card Grid Launcher, Pages 1..6 = Individual Clean Workspaces
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_launcher_grid())     # 0
+        self.stack.addWidget(self._build_shorts_ui())         # 1
+        self.stack.addWidget(self._build_recap_ui())          # 2
+        self.stack.addWidget(self._build_text_edit_ui())      # 3
+        self.stack.addWidget(self._build_3stem_ui())          # 4
+        self.stack.addWidget(self._build_frames_ui())         # 5
+        self.stack.addWidget(self._build_sub_hash_ui())       # 6
+        lay.addWidget(self.stack, 1)
+
+        # Sleek Bottom Progress Strip
+        prog_card = QFrame()
+        prog_card.setObjectName("StudioCard")
+        prog_row = QHBoxLayout(prog_card)
+        prog_row.setContentsMargins(14, 8, 14, 8)
+        self.lbl_status = QLabel("✨ Chọn một công cụ ở trên để bắt đầu.")
+        self.lbl_status.setStyleSheet("color:#334155; font-weight:600;")
         self.prog = QProgressBar()
         self.prog.setRange(0, 100)
-        self.lbl_status = QLabel("Sẵn sàng.")
-        btn_stop = QPushButton("⏹ Dừng tác vụ")
+        self.prog.setFixedHeight(10)
+        self.prog.setTextVisible(False)
+        btn_stop = QPushButton("⏹ Dừng")
         btn_stop.clicked.connect(self._cancel_active)
         prog_row.addWidget(self.lbl_status, 2)
         prog_row.addWidget(self.prog, 2)
         prog_row.addWidget(btn_stop)
-        lay.addLayout(prog_row)
+        lay.addWidget(prog_card)
+
+    def _open_tool_page(self, idx: int, title: str):
+        self.stack.setCurrentIndex(idx)
+        self.w_tool_hdr.setVisible(idx > 0)
+        self.lbl_active_tool.setText(title)
+
+    def _build_launcher_grid(self) -> QWidget:
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(6, 4, 6, 4)
+        v.setSpacing(14)
+
+        hdr = QLabel("✨ Kho Công Cụ Sáng Tạo AI")
+        hdr.setFont(QFont("Segoe UI", 16, QFont.Bold))
+        hdr.setStyleSheet("color:#0f172a;")
+        sub = QLabel("Mọi công cụ bên dưới đều nhận cả Tệp trong máy tính lẫn Liên kết trực tuyến (YouTube, TikTok, Facebook...).")
+        sub.setStyleSheet("color:#64748b; font-size:13px;")
+        v.addWidget(hdr)
+        v.addWidget(sub)
+
+        grid = QGridLayout()
+        grid.setSpacing(14)
+
+        cards = [
+            (1, "✂️", "Cắt Clip Ngắn Viral", "AI tự chọn những đoạn hấp dẫn nhất từ video dài, gắn sub Karaoke & đóng khung dọc 9:16 cho Shorts, Reels, TikTok.", "#eef2ff", "#4f46e5"),
+            (2, "🎞", "Tóm Tắt Phim AI (Movie Recap)", "AI đọc toàn bộ mạch phim, viết lời bình cuốn hút theo số phút bạn đặt và tự động ghép khớp phân cảnh.", "#ecfdf5", "#059669"),
+            (3, "📝", "Sửa Video Bằng Chữ", "Hiện lời thoại thành danh sách câu: bỏ tích câu nào là cắt câu đó, tự động cắt khoảng im lặng & từ 'ờ, ừm'.", "#fff7ed", "#ea580c"),
+            (4, "🎵", "Tách Giọng · Nhạc · Tiếng Động", "Dùng mô hình BandIt v2 AI tách thành 3 tệp âm thanh riêng biệt: Lời nói sạch, Nhạc nền và Tiếng động SFX.", "#fdf2f8", "#db2777"),
+            (5, "🖼", "Tách Ảnh Khung Hình GPU", "Trích xuất hàng loạt ảnh nét cao theo mỗi vài giây, tự động lúc chuyển cảnh hoặc tạo ảnh lưới tổng hợp.", "#f0f9ff", "#0284c7"),
+            (6, "📄", "Xuất Phụ Đề & Viết Hashtag", "Tạo phụ đề SRT, VTT, LRC, Song ngữ 2 dòng, Karaoke MP4 và tự viết Tiêu đề, Mô tả, bộ Hashtag chuẩn SEO.", "#f5f3ff", "#7c3aed"),
+        ]
+
+        for i, (page_idx, icon_txt, title_txt, desc_txt, badge_bg, accent) in enumerate(cards):
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background:#ffffff; border:1.5px solid #e2e8f0; border-radius:14px; }}"
+                f"QFrame:hover {{ border:1.5px solid {accent}; background:#fcfdff; }}"
+            )
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(20, 18, 20, 18)
+            cv.setSpacing(10)
+
+            ico = QLabel(icon_txt)
+            ico.setFixedSize(48, 48)
+            ico.setAlignment(Qt.AlignCenter)
+            ico.setFont(QFont("Segoe UI Emoji", 20))
+            ico.setStyleSheet(f"background:{badge_bg}; border-radius:12px; border:none;")
+
+            lbl_t = QLabel(title_txt)
+            lbl_t.setFont(QFont("Segoe UI", 13, QFont.Bold))
+            lbl_t.setStyleSheet("color:#0f172a; border:none; background:transparent;")
+
+            lbl_d = QLabel(desc_txt)
+            lbl_d.setWordWrap(True)
+            lbl_d.setStyleSheet("color:#475569; font-size:12px; border:none; background:transparent;")
+
+            btn_open = QPushButton("Mở công cụ  →")
+            btn_open.setCursor(Qt.PointingHandCursor)
+            btn_open.setStyleSheet(
+                f"QPushButton {{ background:{badge_bg}; color:{accent}; font-weight:bold; border:none; border-radius:8px; padding:8px 14px; }}"
+                f"QPushButton:hover {{ background:{accent}; color:#ffffff; }}"
+            )
+            btn_open.clicked.connect(lambda _=False, p_i=page_idx, ic=icon_txt, tt=title_txt: self._open_tool_page(p_i, f"{ic}  {tt}"))
+
+            cv.addWidget(ico)
+            cv.addWidget(lbl_t)
+            cv.addWidget(lbl_d, 1)
+            cv.addWidget(btn_open)
+            grid.addWidget(card, i // 3, i % 3)
+
+        v.addLayout(grid, 1)
+        return page
 
     def _cancel_active(self):
         if self._worker:
@@ -1428,39 +1594,66 @@ class ContentStudioTab(QWidget):
             lambda out_p: (_open_file_or_folder(out_p), QMessageBox.information(self, "Đã sửa video", f"✅ Đã tạo video mới:\n{out_p}")),
         )
 
-    # ---- 3D: 3-Stem Audio, GPU Frame Extractor & Subtitle/Hashtag Tools ----
-    def _build_utility_tools_ui(self) -> QWidget:
-        w = QWidget()
+    # ---- 3D, 3E, 3F: Spacious Dedicated Pages for 3-Stem, GPU Frames & Subtitles/Hashtags ----
+    def _build_3stem_ui(self) -> QWidget:
+        w = QFrame()
+        w.setObjectName("StudioCard")
         v = QVBoxLayout(w)
+        v.setContentsMargins(20, 18, 20, 18)
+        v.setSpacing(12)
+        lbl = QLabel("Tách riêng âm thanh của video thành 3 tệp sạch: 1. Lời nói (Speech) · 2. Nhạc nền (Music) · 3. Tiếng động hiệu ứng (SFX).")
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("color:#475569;")
+        v.addWidget(lbl)
 
-        # Box 1: 3-Stem Audio Separator
-        b1 = QGroupBox("🎵 Tách Giọng Nói · Nhạc Nền · Hiệu Ứng Âm Thanh SFX (BandIt v2 AI — Xuất 3 Tệp Riêng)")
-        f1 = QHBoxLayout(b1)
+        f1 = QHBoxLayout()
         self.ed_st_src = QLineEdit()
-        self.ed_st_src.setPlaceholderText("Chọn tệp video/nhạc trong máy hoặc dán liên kết...")
+        self.ed_st_src.setMinimumHeight(40)
+        self.ed_st_src.setPlaceholderText("Chọn tệp video/nhạc trong máy hoặc dán liên kết trực tuyến...")
         bp1 = QPushButton("📂 Chọn tệp...")
+        bp1.setMinimumHeight(40)
         bp1.clicked.connect(lambda: self._pick_file_into(self.ed_st_src))
         self.cb_st_fmt = QComboBox()
+        self.cb_st_fmt.setMinimumHeight(40)
         for fmt in ("wav", "mp3", "m4a", "flac"):
-            self.cb_st_fmt.addItem(fmt.upper(), fmt)
-        b_run1 = QPushButton("🎵 Tách thành 3 Tệp (Speech / Music / SFX)")
-        b_run1.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+            self.cb_st_fmt.addItem(f"Định dạng xuất: {fmt.upper()}", fmt)
+        b_run1 = QPushButton("🎵 Bắt đầu Tách thành 3 Tệp")
+        b_run1.setMinimumHeight(40)
+        b_run1.setStyleSheet("background:#4f46e5; color:white; font-weight:bold; padding:0 20px; border-radius:8px; border:none;")
         b_run1.clicked.connect(self._run_3stems)
         f1.addWidget(self.ed_st_src, 1)
         f1.addWidget(bp1)
         f1.addWidget(self.cb_st_fmt)
         f1.addWidget(b_run1)
-        v.addWidget(b1)
+        v.addLayout(f1)
+        v.addStretch(1)
+        return w
 
-        # Box 2: GPU Frame Extractor
-        b2 = QGroupBox("🖼 Tách Khung Hình Từ Video Trên GPU (Theo Giây / Chuyển Cảnh / Lưới Ảnh Tổng Hợp)")
-        f2 = QHBoxLayout(b2)
+    def _build_frames_ui(self) -> QWidget:
+        w = QFrame()
+        w.setObjectName("StudioCard")
+        v = QVBoxLayout(w)
+        v.setContentsMargins(20, 18, 20, 18)
+        v.setSpacing(12)
+        lbl = QLabel("Xuất ảnh chất lượng cao từ video bằng GPU (mỗi vài giây 1 ảnh, tự động ở khoảnh khắc chuyển cảnh, hoặc tạo 1 ảnh lưới tổng hợp).")
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("color:#475569;")
+        v.addWidget(lbl)
+
+        f2 = QHBoxLayout()
         self.ed_fr_src = QLineEdit()
-        self.ed_fr_src.setPlaceholderText("Chọn video hoặc dán liên kết...")
-        bp2 = QPushButton("📂 Chọn tệp...")
+        self.ed_fr_src.setMinimumHeight(40)
+        self.ed_fr_src.setPlaceholderText("Chọn tệp video trong máy hoặc dán liên kết...")
+        bp2 = QPushButton("📂 Chọn video...")
+        bp2.setMinimumHeight(40)
         bp2.clicked.connect(lambda: self._pick_file_into(self.ed_fr_src))
+        f2.addWidget(self.ed_fr_src, 1)
+        f2.addWidget(bp2)
+        v.addLayout(f2)
+
+        f2b = QHBoxLayout()
         self.cb_fr_mode = QComboBox()
-        self.cb_fr_mode.addItem("Mỗi N giây 1 ảnh", "every_n_sec")
+        self.cb_fr_mode.addItem("Lấy ảnh sau mỗi N giây", "every_n_sec")
         self.cb_fr_mode.addItem("Tự động mỗi khi Chuyển cảnh", "scene_change")
         self.cb_fr_mode.addItem("Chia đều đúng N ảnh", "even_count")
         self.sp_fr_val = QSpinBox()
@@ -1469,35 +1662,50 @@ class ContentStudioTab(QWidget):
         self.cb_fr_fmt = QComboBox()
         for ext in ("jpg", "png", "webp"):
             self.cb_fr_fmt.addItem(ext.upper(), ext)
-        self.chk_fr_grid = QCheckBox("Tạo thêm ảnh lưới tổng hợp")
+        self.chk_fr_grid = QCheckBox("Tạo kèm 1 ảnh lưới tổng hợp (Grid)")
         self.chk_fr_grid.setChecked(True)
-        b_run2 = QPushButton("🖼 Xuất Hình Ảnh")
-        b_run2.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_run2 = QPushButton("🖼 Xuất Bộ Khung Hình")
+        b_run2.setMinimumHeight(40)
+        b_run2.setStyleSheet("background:#0284c7; color:white; font-weight:bold; padding:0 20px; border-radius:8px; border:none;")
         b_run2.clicked.connect(self._run_frames)
-        f2.addWidget(self.ed_fr_src, 1)
-        f2.addWidget(bp2)
-        f2.addWidget(self.cb_fr_mode)
-        f2.addWidget(self.sp_fr_val)
-        f2.addWidget(self.cb_fr_fmt)
-        f2.addWidget(self.chk_fr_grid)
-        f2.addWidget(b_run2)
-        v.addWidget(b2)
+        f2b.addWidget(QLabel("Cách tách:"))
+        f2b.addWidget(self.cb_fr_mode)
+        f2b.addWidget(QLabel("Giá trị N:"))
+        f2b.addWidget(self.sp_fr_val)
+        f2b.addWidget(QLabel("Đuôi ảnh:"))
+        f2b.addWidget(self.cb_fr_fmt)
+        f2b.addWidget(self.chk_fr_grid)
+        f2b.addStretch(1)
+        f2b.addWidget(b_run2)
+        v.addLayout(f2b)
+        v.addStretch(1)
+        return w
 
-        # Box 3: Subtitle Extractor (SRT/VTT/ASS/LRC/Bilingual/Karaoke) & Hashtag/Summary
-        b3 = QGroupBox("📄 Trích Xuất Phụ Đề (Đơn Ngữ · Song Ngữ · Karaoke MP4) & Viết Hashtag / Mô Tả / Tóm Tắt")
-        v3 = QVBoxLayout(b3)
+    def _build_sub_hash_ui(self) -> QWidget:
+        w = QFrame()
+        w.setObjectName("StudioCard")
+        v3 = QVBoxLayout(w)
+        v3.setContentsMargins(20, 18, 20, 18)
+        v3.setSpacing(10)
+
         f3 = QHBoxLayout()
         self.ed_sb_src = QLineEdit()
-        self.ed_sb_src.setPlaceholderText("Chọn tệp video/nhạc hoặc dán liên kết...")
+        self.ed_sb_src.setMinimumHeight(38)
+        self.ed_sb_src.setPlaceholderText("Chọn tệp video/âm thanh hoặc dán liên kết trực tuyến...")
         bp3 = QPushButton("📂 Chọn tệp...")
         bp3.clicked.connect(lambda: self._pick_file_into(self.ed_sb_src))
+        f3.addWidget(self.ed_sb_src, 1)
+        f3.addWidget(bp3)
+        v3.addLayout(f3)
+
+        f3b = QHBoxLayout()
         self.cb_sb_fmt = QComboBox()
         for lbl, code in [
-            ("SRT (.srt)", "srt"),
-            ("WebVTT (.vtt)", "vtt"),
-            ("ASS (.ass)", "ass"),
-            ("Lời bài hát LRC (.lrc)", "lrc"),
-            ("🎤 Xuất Video Phụ Đề Karaoke (.karaoke.mp4)", "karaoke_mp4"),
+            ("Phụ đề SRT (.srt)", "srt"),
+            ("Phụ đề WebVTT (.vtt)", "vtt"),
+            ("Phụ đề ASS (.ass)", "ass"),
+            ("Lời nhạc LRC (.lrc)", "lrc"),
+            ("🎤 Video Phụ Đề Karaoke (.karaoke.mp4)", "karaoke_mp4"),
         ]:
             self.cb_sb_fmt.addItem(lbl, code)
         self.cb_sb_lang = QComboBox()
@@ -1507,24 +1715,23 @@ class ContentStudioTab(QWidget):
         self.chk_sb_bi = QCheckBox("🌐 Song ngữ 2 dòng")
 
         b_run_sub = QPushButton("📄 Xuất Phụ Đề")
+        b_run_sub.setStyleSheet("background:#eef2ff; color:#4338ca; font-weight:bold; padding:8px 16px; border-radius:8px;")
         b_run_sub.clicked.connect(self._run_sub_extract)
-        b_run_sum = QPushButton("#️⃣ Tạo Hashtag, Mô Tả & Tóm Tắt AI")
-        b_run_sum.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_run_sum = QPushButton("#️⃣ Tạo Tiêu Đề, Mô Tả, Tóm Tắt & Hashtag")
+        b_run_sum.setStyleSheet("background:#10b981; color:white; font-weight:bold; padding:8px 18px; border-radius:8px; border:none;")
         b_run_sum.clicked.connect(self._run_summary_hashtag)
 
-        f3.addWidget(self.ed_sb_src, 1)
-        f3.addWidget(bp3)
-        f3.addWidget(self.cb_sb_fmt)
-        f3.addWidget(self.cb_sb_lang)
-        f3.addWidget(self.chk_sb_bi)
-        f3.addWidget(b_run_sub)
-        f3.addWidget(b_run_sum)
-        v3.addLayout(f3)
+        f3b.addWidget(self.cb_sb_fmt)
+        f3b.addWidget(self.cb_sb_lang)
+        f3b.addWidget(self.chk_sb_bi)
+        f3b.addStretch(1)
+        f3b.addWidget(b_run_sub)
+        f3b.addWidget(b_run_sum)
+        v3.addLayout(f3b)
 
         self.txt_sum_out = QPlainTextEdit()
-        self.txt_sum_out.setPlaceholderText("Kết quả Tóm tắt ý chính, Mô tả đăng kênh và bộ Hashtag sẽ hiện tại đây để bạn sao chép...")
+        self.txt_sum_out.setPlaceholderText("Kết quả Tóm tắt ý chính, Mô tả đăng bài và bộ Hashtag sẽ hiện tại đây để bạn sao chép 1 chạm...")
         v3.addWidget(self.txt_sum_out, 1)
-        v.addWidget(b3, 1)
         return w
 
     def _run_3stems(self):
@@ -1611,7 +1818,7 @@ class ContentStudioTab(QWidget):
 # 4. MULTI-CHANNEL SOCIAL ECOSYSTEM TAB (`🌐 Đa Kênh & Săn Trend` — Stage 4)
 # =============================================================================
 class SocialEcosystemTab(QWidget):
-    """Trending Hunter, Multi-Account Login, Video Uploader, Media Library & Channel Statistics."""
+    """Sleek Pill-Switched Multi-Channel Workspace (Trending, Accounts, Upload, Library & Stats)."""
     enqueue_download_urls = Signal(list, str)  # (urls, auto_action_after)
     send_to_dubber = Signal(str, bool)
 
@@ -1619,18 +1826,55 @@ class SocialEcosystemTab(QWidget):
         super().__init__(parent)
         self._worker: Optional[GenericTaskWorker] = None
         self._trending_items: List[dict] = []
+        self._pill_btns: List[QPushButton] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        self.sub_tabs = QTabWidget()
-        self.sub_tabs.addTab(self._build_trending_ui(), "🔥 Săn Video Nổi Bật (Trending)")
-        self.sub_tabs.addTab(self._build_accounts_ui(), "🔐 Đăng Nhập Đa Tài Khoản")
-        self.sub_tabs.addTab(self._build_upload_ui(), "📤 Đăng Video & Video Đã Đăng")
-        self.sub_tabs.addTab(self._build_library_stats_ui(), "📚 Thư Viện & 📊 Thống Kê Kênh")
-        lay.addWidget(self.sub_tabs, 1)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
 
-        self.lbl_info = QLabel("Sẵn sàng.")
+        # Sleek Segmented Pill Bar (Zero ugly nested classic tabs!)
+        pill_bar = QFrame()
+        pill_bar.setStyleSheet("QFrame { background:#e2e8f0; border-radius:10px; }")
+        ph = QHBoxLayout(pill_bar)
+        ph.setContentsMargins(4, 4, 4, 4)
+        ph.setSpacing(4)
+
+        self.stack = QStackedWidget()
+        sections = [
+            ("🔥 Săn Video Thịnh Hành", self._build_trending_ui()),
+            ("📤 Đăng Video Lên Kênh", self._build_upload_ui()),
+            ("🔐 Tài Khoản Các Trang", self._build_accounts_ui()),
+            ("📚 Thư Viện & Thống Kê", self._build_library_stats_ui()),
+        ]
+        for idx, (lbl, page_w) in enumerate(sections):
+            b = QPushButton(lbl)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumHeight(36)
+            b.clicked.connect(lambda _=False, i=idx: self._switch_pill(i))
+            ph.addWidget(b, 1)
+            self._pill_btns.append(b)
+            self.stack.addWidget(page_w)
+
+        lay.addWidget(pill_bar)
+        lay.addWidget(self.stack, 1)
+
+        self.lbl_info = QLabel("✨ Sẵn sàng.")
+        self.lbl_info.setStyleSheet("color:#475569; font-weight:600;")
         lay.addWidget(self.lbl_info)
+        self._switch_pill(0)
+
+    def _switch_pill(self, idx: int):
+        self.stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._pill_btns):
+            if i == idx:
+                b.setStyleSheet(
+                    "QPushButton { background:#ffffff; color:#4f46e5; font-weight:bold; border:none; border-radius:8px; }"
+                )
+            else:
+                b.setStyleSheet(
+                    "QPushButton { background:transparent; color:#475569; font-weight:600; border:none; border-radius:8px; }"
+                    "QPushButton:hover { color:#0f172a; }"
+                )
 
     def _run_bg(self, fn: Callable, on_done: Callable):
         if self._worker and self._worker.isRunning():

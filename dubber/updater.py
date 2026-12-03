@@ -54,11 +54,9 @@ def get_update_repo() -> str:
 
 
 def _open_https_resilient(url: str, headers: dict, timeout: int = 15):
-    """Open HTTPS URL resiliently across fresh Windows installs & Antivirus TLS proxies:
+    """Open HTTPS URL with verified TLS across fresh Windows installs:
     1st: Combined certifi Mozilla CA bundle + Windows System Root Store.
-    2nd: Default system SSLContext.
-    3rd: Only for official GitHub release domains (`github.com` / `githubusercontent.com`),
-         fallback if local Windows Root CA store is broken or intercepted by Antivirus.
+    2nd: Default system SSLContext (never disables certificate verification for code updates!).
     """
     contexts = []
     try:
@@ -74,15 +72,6 @@ def _open_https_resilient(url: str, headers: dict, timeout: int = 15):
 
     contexts.append(ssl.create_default_context())
 
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    is_github_host = (
-        host in ("api.github.com", "github.com", "raw.githubusercontent.com")
-        or host.endswith(".githubusercontent.com")
-    )
-    if is_github_host:
-        ctx_unverified = ssl._create_unverified_context()
-        contexts.append(ctx_unverified)
-
     last_err: Exception | None = None
     for idx, ctx in enumerate(contexts):
         try:
@@ -93,7 +82,6 @@ def _open_https_resilient(url: str, headers: dict, timeout: int = 15):
         except Exception as e:
             last_err = e
             err_s = str(e).upper()
-            # Only retry next context if it's an SSL certificate error
             if "SSL" not in err_s and "CERTIFICATE" not in err_s and idx < len(contexts) - 1:
                 raise
             continue
@@ -130,6 +118,9 @@ def check_for_updates(current_version: str) -> dict:
             exe_asset = None
             companion_bins = []
             force_full = "[FULL_SETUP]" in notes
+            m_sha = re.search(r"\[SHA256:([a-fA-F0-9]{64})\]", notes)
+            expected_sha = m_sha.group(1).lower() if m_sha else ""
+            clean_notes = re.sub(r"\[SHA256:[a-fA-F0-9]{64}\]", "", notes).replace("[FULL_SETUP]", "").strip()
 
             for a in assets:
                 nm = a.get("name", "")
@@ -138,7 +129,7 @@ def check_for_updates(current_version: str) -> dict:
                 if not url:
                     continue
                 if "hotpatch" in low and low.endswith(".zip"):
-                    hotpatch_asset = {"name": nm, "url": url, "size": a.get("size", 0)}
+                    hotpatch_asset = {"name": nm, "url": url, "size": a.get("size", 0), "sha256": expected_sha}
                 elif low.endswith(".exe"):
                     exe_asset = {"name": nm, "url": url, "size": a.get("size", 0)}
                 elif low.endswith(".bin"):
@@ -158,7 +149,7 @@ def check_for_updates(current_version: str) -> dict:
             return {
                 "has_update": is_newer_version(tag, current_version),
                 "latest_version": tag,
-                "notes": notes.replace("[FULL_SETUP]", "").strip(),
+                "notes": clean_notes,
                 "mode": mode,
                 "files": dl_files,
                 "html_url": html_url,
@@ -289,13 +280,20 @@ class _DownloadAndApplyWorker(QThread):
                 saved_paths.append(dest)
 
             if self.mode == "hotpatch" and saved_paths:
-                self.progress_sig.emit(99.0, "Đang áp dụng bản vá nhanh...")
+                import hashlib
+                from . import security
+                exp_sha = str(self.files[0].get("sha256") or "").strip().lower()
+                if exp_sha:
+                    got_sha = hashlib.sha256(saved_paths[0].read_bytes()).hexdigest().lower()
+                    if got_sha != exp_sha:
+                        raise RuntimeError("Gói cập nhật không khớp chữ ký toàn vẹn SHA-256! Đã chặn cài đặt để bảo vệ máy.")
+                self.progress_sig.emit(99.0, "Đang xác thực & áp dụng bản vá nhanh...")
                 tmp_extract = _APP_DATA / "hotpatch_staging"
                 if tmp_extract.exists():
                     shutil.rmtree(tmp_extract, ignore_errors=True)
                 tmp_extract.mkdir(parents=True, exist_ok=True)
                 with zipfile.ZipFile(saved_paths[0], "r") as zf:
-                    zf.extractall(tmp_extract)
+                    security.safe_extract_zip(zf, tmp_extract)
                 (tmp_extract / "patch_manifest.json").write_text(
                     json.dumps({"version": self.target_version, "applied_at": time.time()}, indent=2),
                     encoding="utf-8",

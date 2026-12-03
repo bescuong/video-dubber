@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.0.0"
+EMBEDDED_APP_VERSION = "3.1.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -132,6 +132,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
@@ -141,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 
 
 def _app_icon() -> QIcon:
@@ -1144,105 +1145,46 @@ class MainWindow(QMainWindow):
         )
         self._ext_bridge.start()
 
-    # ------------------------------------------------------------------ UI Construction
+    # ------------------------------------------------------------------ UI Construction (Modern Left Sidebar Studio)
     def _build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
-        main_layout = QVBoxLayout(root)
-        main_layout.setContentsMargins(12, 8, 12, 8)
-        main_layout.setSpacing(8)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # ── 1. Clean Header Bar ─────────────────────────────────────────
-        header = QFrame()
-        header.setObjectName("HeaderBar")
-        h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(14, 8, 14, 8)
-        h_lay.setSpacing(10)
+        # ── 1. Sleek Dark-Slate Left Navigation Rail (232px) ─────────────
+        sidebar = QFrame()
+        sidebar.setObjectName("SidebarRail")
+        sidebar.setFixedWidth(232)
+        sb = QVBoxLayout(sidebar)
+        sb.setContentsMargins(14, 18, 14, 14)
+        sb.setSpacing(6)
 
-        lbl_brand = QLabel(f"🎬 Video Dubber Studio  v{APP_VERSION}")
-        lbl_brand.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        lbl_brand.setStyleSheet("color: #111827;")
-        h_lay.addWidget(lbl_brand)
-
-        lbl_tag = QLabel("Lồng tiếng đa nhân vật · Xóa phụ đề thông minh")
-        lbl_tag.setStyleSheet("color: #6b7280; font-size: 12px;")
-        h_lay.addWidget(lbl_tag)
-        h_lay.addStretch(1)
-
-        self.btn_gemini_key = QPushButton("🔑 Gemini API")
-        self.btn_gemini_key.setCursor(Qt.PointingHandCursor)
-        self.btn_gemini_key.setToolTip("Nhập hoặc quản lý khóa Gemini API lưu riêng theo tài khoản")
-        self.btn_gemini_key.clicked.connect(self._open_gemini_key_dialog)
-        h_lay.addWidget(self.btn_gemini_key)
-
-        self.btn_check_upd = QPushButton("🔄 Kiểm tra cập nhật")
-        self.btn_check_upd.setCursor(Qt.PointingHandCursor)
-        self.btn_check_upd.setStyleSheet(
-            "QPushButton { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; padding: 5px 12px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background: #dbeafe; }"
+        brand_row = QHBoxLayout()
+        lbl_brand = QLabel("🎬 Video Dubber")
+        lbl_brand.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        lbl_brand.setStyleSheet("color: #f8fafc; background: transparent;")
+        lbl_ver = QLabel(f"v{APP_VERSION}")
+        lbl_ver.setStyleSheet(
+            "background: #312e81; color: #c7d2fe; font-size: 10px; font-weight: bold; "
+            "padding: 2px 7px; border-radius: 8px;"
         )
-        self.btn_check_upd.clicked.connect(lambda: self._check_updates(silent=False))
-        h_lay.addWidget(self.btn_check_upd)
+        brand_row.addWidget(lbl_brand)
+        brand_row.addStretch(1)
+        brand_row.addWidget(lbl_ver)
+        sb.addLayout(brand_row)
 
-        u = auth.get_current_user()
-        email_txt = u.get("email", "Chưa xác thực") if u else "Chưa xác thực"
-        self.lbl_user_badge = QLabel(f"👤 {email_txt}")
-        self.lbl_user_badge.setStyleSheet(
-            "background: #f3f4f6; color: #1f2937; border: 1px solid #e5e7eb; "
-            "border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600;"
-        )
-        h_lay.addWidget(self.lbl_user_badge)
+        lbl_tag = QLabel("Studio Dịch · Lồng Tiếng · Sáng Tạo AI")
+        lbl_tag.setStyleSheet("color: #94a3b8; font-size: 11px; margin-bottom: 10px; background: transparent;")
+        sb.addWidget(lbl_tag)
 
-        btn_logout = QPushButton("🚪 Đăng xuất")
-        btn_logout.setCursor(Qt.PointingHandCursor)
-        btn_logout.setStyleSheet(
-            "QPushButton { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; padding: 5px 12px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background: #fee2e2; }"
-        )
-        btn_logout.clicked.connect(self._logout_clicked)
-        h_lay.addWidget(btn_logout)
-
-        main_layout.addWidget(header)
-
-        # ── 1B. Proactive NVIDIA Driver Outdated Alert Banner (if CUDA failed on an NVIDIA PC) ──
-        prof = hw_profile.get_hw_profile()
-        if prof.driver_outdated and prof.driver_warning:
-            drv_bar = QFrame()
-            drv_bar.setStyleSheet(
-                "QFrame { background-color: #fff7ed; border: 1.5px solid #fb923c; border-radius: 7px; }"
-            )
-            d_lay = QHBoxLayout(drv_bar)
-            d_lay.setContentsMargins(12, 6, 12, 6)
-            d_lay.setSpacing(10)
-            lbl_drv = QLabel(prof.driver_warning)
-            lbl_drv.setWordWrap(True)
-            lbl_drv.setStyleSheet("color: #9a3412; font-weight: bold; font-size: 12px; border: none;")
-            btn_dl_drv = QPushButton("🌐 Tải NVIDIA Driver mới nhất")
-            btn_dl_drv.setCursor(Qt.PointingHandCursor)
-            btn_dl_drv.setStyleSheet(
-                "QPushButton { background: #ea580c; color: white; font-weight: bold; padding: 6px 12px; border-radius: 5px; border: none; }"
-                "QPushButton:hover { background: #c2410c; }"
-            )
-            btn_dl_drv.clicked.connect(self._open_nvidia_driver_page)
-            d_lay.addWidget(lbl_drv, 1)
-            d_lay.addWidget(btn_dl_drv)
-            main_layout.addWidget(drv_bar)
-
-        # ── Status Bar & Menu Bar ───────────────────────────────────────
-        self._status_bar = QStatusBar()
-        self.setStatusBar(self._status_bar)
-        self._status_bar.showMessage(
-            f"{prof.badge_text}  ·  Thiết bị: {auth.get_short_machine_id()}"
-        )
-        self._build_menu()
-
-        # ── 2. Workspace Mode Tabs (Single vs Batch) ────────────────────
-        self.tabs = QTabWidget()
+        self.workspace_stack = QStackedWidget()
         self.tab_single = QWidget()
-        self.tab_batch = QWidget()
         self.tab_downloader = studio_tabs.DownloaderTab(self)
         self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
         self.tab_social = studio_tabs.SocialEcosystemTab(self)
+        self.tab_batch = QWidget()
 
         self._build_single_tab(self.tab_single)
         self._build_batch_tab(self.tab_batch)
@@ -1251,12 +1193,124 @@ class MainWindow(QMainWindow):
         self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
 
-        self.tabs.addTab(self.tab_single, "🎬 Dịch & Lồng Tiếng Studio")
-        self.tabs.addTab(self.tab_downloader, "⬇ Tải Đa Nền Tảng (1.800+ Trang)")
-        self.tabs.addTab(self.tab_content, "✂️ Studio Dựng AI (Shorts · Recap · Sửa Lời · Tách Kênh)")
-        self.tabs.addTab(self.tab_social, "🌐 Đa Kênh (Săn Trend · Tài Khoản · Đăng Bài · Thống Kê)")
-        self.tabs.addTab(self.tab_batch, "📋 Hàng Loạt (Batch Queue)")
-        main_layout.addWidget(self.tabs, 1)
+        nav_specs = [
+            ("🎬   Dịch & Lồng Tiếng", self.tab_single),
+            ("⬇   Tải Video & Nhạc", self.tab_downloader),
+            ("✨   Kho Công Cụ AI", self.tab_content),
+            ("🌐   Đa Kênh & Xu Hướng", self.tab_social),
+            ("📋   Chạy Hàng Loạt", self.tab_batch),
+        ]
+        self._nav_buttons: list[QPushButton] = []
+        for idx, (nav_title, page_w) in enumerate(nav_specs):
+            self.workspace_stack.addWidget(page_w)
+            btn = QPushButton(nav_title)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(42)
+            btn.clicked.connect(lambda _=False, i=idx: self._switch_workspace(i))
+            sb.addWidget(btn)
+            self._nav_buttons.append(btn)
+
+        sb.addStretch(1)
+
+        # Sidebar Footer: GPU Badge + Gemini Key + Update + Account
+        prof = hw_profile.get_hw_profile()
+        lbl_gpu = QLabel(f"⚡ {prof.badge_text}")
+        lbl_gpu.setWordWrap(True)
+        lbl_gpu.setStyleSheet(
+            "background: #1e293b; color: #38bdf8; border: 1px solid #334155; "
+            "border-radius: 8px; padding: 7px 9px; font-size: 11px; font-weight: 600;"
+        )
+        sb.addWidget(lbl_gpu)
+
+        self.btn_gemini_key = QPushButton("🔑 Gemini API")
+        self.btn_gemini_key.setCursor(Qt.PointingHandCursor)
+        self.btn_gemini_key.setMinimumHeight(34)
+        self.btn_gemini_key.setToolTip("Nhập hoặc quản lý khóa Gemini API lưu riêng theo tài khoản")
+        self.btn_gemini_key.clicked.connect(self._open_gemini_key_dialog)
+        sb.addWidget(self.btn_gemini_key)
+
+        self.btn_check_upd = QPushButton("🔄 Kiểm tra cập nhật")
+        self.btn_check_upd.setCursor(Qt.PointingHandCursor)
+        self.btn_check_upd.setMinimumHeight(34)
+        self.btn_check_upd.setStyleSheet(
+            "QPushButton { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 5px 10px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background: #334155; color: #ffffff; }"
+        )
+        self.btn_check_upd.clicked.connect(lambda: self._check_updates(silent=False))
+        sb.addWidget(self.btn_check_upd)
+
+        acc_card = QFrame()
+        acc_card.setStyleSheet("QFrame { background: #1e293b; border: 1px solid #334155; border-radius: 8px; }")
+        ac_v = QVBoxLayout(acc_card)
+        ac_v.setContentsMargins(10, 8, 10, 8)
+        ac_v.setSpacing(5)
+        u = auth.get_current_user()
+        email_txt = u.get("email", "Chưa xác thực") if u else "Chưa xác thực"
+        self.lbl_user_badge = QLabel(f"👤 {email_txt}")
+        self.lbl_user_badge.setWordWrap(True)
+        self.lbl_user_badge.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 600; border: none;")
+        btn_logout = QPushButton("🚪 Đăng xuất tài khoản")
+        btn_logout.setCursor(Qt.PointingHandCursor)
+        btn_logout.setStyleSheet(
+            "QPushButton { background: #450a0a; color: #fca5a5; border: 1px solid #7f1d1d; padding: 4px 8px; border-radius: 6px; font-weight: 600; font-size: 11px; }"
+            "QPushButton:hover { background: #7f1d1d; color: #ffffff; }"
+        )
+        btn_logout.clicked.connect(self._logout_clicked)
+        ac_v.addWidget(self.lbl_user_badge)
+        ac_v.addWidget(btn_logout)
+        sb.addWidget(acc_card)
+
+        outer.addWidget(sidebar)
+
+        # ── 2. Right Main Content Container ─────────────────────────────
+        right_panel = QWidget()
+        main_layout = QVBoxLayout(right_panel)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        if prof.driver_outdated and prof.driver_warning:
+            drv_bar = QFrame()
+            drv_bar.setStyleSheet("QFrame { background-color: #fff7ed; border-bottom: 1.5px solid #fb923c; }")
+            d_lay = QHBoxLayout(drv_bar)
+            d_lay.setContentsMargins(16, 8, 16, 8)
+            lbl_drv = QLabel(prof.driver_warning)
+            lbl_drv.setWordWrap(True)
+            lbl_drv.setStyleSheet("color: #9a3412; font-weight: bold; font-size: 12px; border: none;")
+            btn_dl_drv = QPushButton("🌐 Tải NVIDIA Driver mới nhất")
+            btn_dl_drv.setCursor(Qt.PointingHandCursor)
+            btn_dl_drv.setStyleSheet(
+                "QPushButton { background: #ea580c; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px; border: none; }"
+            )
+            btn_dl_drv.clicked.connect(self._open_nvidia_driver_page)
+            d_lay.addWidget(lbl_drv, 1)
+            d_lay.addWidget(btn_dl_drv)
+            main_layout.addWidget(drv_bar)
+
+        main_layout.addWidget(self.workspace_stack, 1)
+        outer.addWidget(right_panel, 1)
+
+        self._status_bar = QStatusBar()
+        self.setStatusBar(self._status_bar)
+        self._status_bar.showMessage(
+            f"{prof.badge_text}  ·  Mã thiết bị: {auth.get_short_machine_id()}  ·  Bảo mật phiên: Windows DPAPI Encrypted"
+        )
+        self._build_menu()
+        self._switch_workspace(0)
+
+    def _switch_workspace(self, idx: int):
+        self.workspace_stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._nav_buttons):
+            if i == idx:
+                b.setStyleSheet(
+                    "QPushButton { background: #4f46e5; color: #ffffff; border: none; border-radius: 9px; "
+                    "text-align: left; padding-left: 14px; font-weight: bold; font-size: 13px; }"
+                )
+            else:
+                b.setStyleSheet(
+                    "QPushButton { background: transparent; color: #cbd5e1; border: none; border-radius: 9px; "
+                    "text-align: left; padding-left: 14px; font-weight: 600; font-size: 13px; }"
+                    "QPushButton:hover { background: #1e293b; color: #ffffff; }"
+                )
 
     def _build_menu(self):
         mb = self.menuBar()
@@ -1385,15 +1439,26 @@ class MainWindow(QMainWindow):
         prev_v.addLayout(meta_row)
         left_layout.addWidget(prev_box, 3)
 
-        # Clean 2-Tab Settings Panel (keeps UI super simple while retaining full power!)
-        self.cfg_tabs = QTabWidget()
-        tab_quick = QWidget()
-        tab_adv = QWidget()
-        self._build_quick_settings(tab_quick)
-        self._build_advanced_settings(tab_adv)
-        self.cfg_tabs.addTab(tab_quick, "⚡ Thiết lập chính (Đơn giản)")
-        self.cfg_tabs.addTab(tab_adv, "⚙ Tùy chỉnh nâng cao")
-        left_layout.addWidget(self.cfg_tabs, 2)
+        # Progressive Disclosure: Clean Essential Card on screen + Modal Dialog for Pro Settings!
+        quick_card = QGroupBox("Thiết lập nhanh (Ngôn ngữ · Giọng đọc · Phụ đề)")
+        self._build_quick_settings(quick_card)
+        left_layout.addWidget(quick_card, 2)
+
+        self._adv_dialog = QDialog(self)
+        self._adv_dialog.setWindowTitle("🎛 Cài Đặt Chuyên Sâu, Bộ Não AI Offline & Khung Re-up")
+        self._adv_dialog.resize(720, 440)
+        adv_dlg_v = QVBoxLayout(self._adv_dialog)
+        adv_inner = QWidget()
+        self._build_advanced_settings(adv_inner)
+        adv_dlg_v.addWidget(adv_inner, 1)
+        adv_btn_r = QHBoxLayout()
+        adv_btn_r.addStretch(1)
+        btn_close_adv = QPushButton("✅ Xong — Áp dụng thiết lập")
+        btn_close_adv.setCursor(Qt.PointingHandCursor)
+        btn_close_adv.setStyleSheet("background:#4f46e5; color:white; font-weight:bold; padding:8px 20px; border-radius:8px; border:none;")
+        btn_close_adv.clicked.connect(self._adv_dialog.accept)
+        adv_btn_r.addWidget(btn_close_adv)
+        adv_dlg_v.addLayout(adv_btn_r)
 
         splitter.addWidget(left_w)
 
@@ -1549,18 +1614,14 @@ class MainWindow(QMainWindow):
         lang_row.addWidget(self.cb_tgt, 1)
         lay.addLayout(lang_row)
 
-        # Row 1B: Gemini Script Style & Optional Context/Pronoun Note
+        # Row 1B: Gemini Script Style (clean full-width selector; custom notes tucked into Pro dialog)
         style_row = QHBoxLayout()
         self.cb_trans_style = QComboBox()
         for scode, (stitle, _sdesc) in gemini_translate.TRANSLATION_STYLES.items():
             self.cb_trans_style.addItem(stitle, scode)
 
-        self.ed_trans_notes = QLineEdit()
-        self.ed_trans_notes.setPlaceholderText("Ghi chú xưng hô/tên riêng (Tùy chọn, VD: Xưng hô Anh - Em, giữ tên John)")
-
         style_row.addWidget(QLabel("Văn phong dịch:"))
-        style_row.addWidget(self.cb_trans_style, 3)
-        style_row.addWidget(self.ed_trans_notes, 2)
+        style_row.addWidget(self.cb_trans_style, 1)
         lay.addLayout(style_row)
 
         # TTS Voice Controls Container (hidden cleanly when in pure Subtitle-Only OCR mode)
@@ -1662,17 +1723,10 @@ class MainWindow(QMainWindow):
         edge_v.addLayout(voice_row)
         tts_sec_v.addWidget(self.w_edge_box)
 
-        # Row 4: Demucs 2-Stem vs BandIt v2 3-Stem (Speech / Music / SFX)
-        sep_row = QHBoxLayout()
-        self.chk_demucs = QCheckBox("🎵 Tách âm nền AI:")
+        # Row 4: Simple clean toggle on main screen (3-stem BandIt mode lives inside Pro dialog)
+        self.chk_demucs = QCheckBox("🎵 Giữ nguyên nhạc nền & tiếng động hiệu ứng gốc")
         self.chk_demucs.setChecked(True)
-        self.cb_sep_mode = QComboBox()
-        self.cb_sep_mode.addItem("⚡ Demucs AI — Giữ chung Nhạc nền + Tiếng động (Nhanh)", "demucs")
-        self.cb_sep_mode.addItem("🎼 BandIt v2 (3 Kênh) — Tách sâu Giữ cả Nhạc nền + Tiếng động SFX", "bandit_keep_both")
-        self.cb_sep_mode.addItem("🔊 BandIt v2 (Chống bản quyền nhạc) — Xóa Nhạc gốc, CHỈ GIỮ Tiếng động SFX!", "bandit_sfx_only")
-        sep_row.addWidget(self.chk_demucs)
-        sep_row.addWidget(self.cb_sep_mode, 1)
-        tts_sec_v.addLayout(sep_row)
+        tts_sec_v.addWidget(self.chk_demucs)
 
         lay.addWidget(self.w_tts_section)
 
@@ -1685,9 +1739,19 @@ class MainWindow(QMainWindow):
         self.cb_sub_style_mode.addItem("Chuẩn theo nhịp nói", "standard")
         self.cb_sub_style_mode.addItem("🎤 Karaoke đổi màu từng chữ", "karaoke")
         self.cb_sub_style_mode.addItem("🌐 Song ngữ 2 dòng (Dịch + Gốc)", "bilingual")
+        btn_open_adv = QPushButton("🎛 Chuyên sâu & Re-up...")
+        btn_open_adv.setCursor(Qt.PointingHandCursor)
+        btn_open_adv.setToolTip("Mở cài đặt Khung Re-up 9:16 + Logo, AI Offline Qwen/Ollama, Tốc độ đọc & Vùng quét OCR")
+        btn_open_adv.setStyleSheet(
+            "QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; padding:5px 10px; border-radius:7px; }"
+            "QPushButton:hover { background:#e0e7ff; }"
+        )
+        btn_open_adv.clicked.connect(self._adv_dialog_open)
+
         sub_quick.addWidget(self.chk_blur)
         sub_quick.addWidget(self.chk_burn)
         sub_quick.addWidget(self.cb_sub_style_mode, 1)
+        sub_quick.addWidget(btn_open_adv)
         lay.addLayout(sub_quick)
 
         lay.addStretch(1)
@@ -1695,7 +1759,17 @@ class MainWindow(QMainWindow):
     def _build_advanced_settings(self, parent: QWidget):
         form = QFormLayout(parent)
         form.setContentsMargins(10, 8, 10, 8)
-        form.setSpacing(8)
+        form.setSpacing(10)
+
+        self.ed_trans_notes = QLineEdit()
+        self.ed_trans_notes.setPlaceholderText("VD: Xưng hô cố định Anh - Em, giữ nguyên tên riêng John...")
+        form.addRow("Ghi chú dịch thuật:", self.ed_trans_notes)
+
+        self.cb_sep_mode = QComboBox()
+        self.cb_sep_mode.addItem("⚡ Demucs AI — Giữ chung Nhạc nền + Tiếng động (Nhanh - Mặc định)", "demucs")
+        self.cb_sep_mode.addItem("🎼 BandIt v2 (3 Kênh) — Tách sâu Giữ cả Nhạc nền + Tiếng động SFX", "bandit_keep_both")
+        self.cb_sep_mode.addItem("🔊 BandIt v2 (Chống bản quyền nhạc) — Xóa Nhạc gốc, CHỈ GIỮ Tiếng động SFX!", "bandit_sfx_only")
+        form.addRow("Chế độ tách âm nền:", self.cb_sep_mode)
 
         # Subtitle Cover & Styling
         cover_row = QHBoxLayout()
@@ -1993,52 +2067,81 @@ class MainWindow(QMainWindow):
         b_act_layout.addWidget(btn_open_batch_dir)
         layout.addLayout(b_act_layout)
 
-    # ------------------------------------------------------------------ Theme & Styling
+    # ------------------------------------------------------------------ Theme & Styling (Studio v3.1 Design System)
     def _apply_theme(self):
         self.setStyleSheet(
             """
-            QMainWindow { background-color: #f3f4f6; }
-            QWidget { font-family: 'Segoe UI', Arial; font-size: 13px; color: #1f2937; }
-            QFrame#HeaderBar { background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; }
-            QFrame#ProgressCard { background-color: #ffffff; border: 1px solid #dbeafe; border-radius: 8px; }
+            QMainWindow { background-color: #f8fafc; }
+            QWidget { font-family: 'Segoe UI', Arial; font-size: 13px; color: #1e293b; }
+            QFrame#SidebarRail { background-color: #0f172a; border-right: 1px solid #1e293b; }
+            QFrame#StudioCard, QFrame#HeaderBar {
+                background-color: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 12px;
+            }
+            QFrame#ProgressCard {
+                background-color: #ffffff;
+                border: 1px solid #c7d2fe;
+                border-radius: 12px;
+            }
             QGroupBox {
                 background-color: #ffffff;
                 font-weight: bold;
-                border: 1px solid #e5e7eb;
-                border-radius: 8px;
-                margin-top: 8px;
-                padding-top: 10px;
+                border: 1px solid #e2e8f0;
+                border-radius: 12px;
+                margin-top: 10px;
+                padding-top: 12px;
             }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #111827; }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 14px;
+                padding: 0 6px;
+                color: #0f172a;
+                font-size: 13px;
+            }
             QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
                 background-color: #ffffff;
-                border: 1px solid #d1d5db;
-                border-radius: 5px;
-                padding: 4px 8px;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                padding: 6px 10px;
+                color: #0f172a;
             }
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                border: 1.5px solid #2563eb;
+                border: 1.5px solid #4f46e5;
             }
             QPushButton {
                 background-color: #ffffff;
-                border: 1px solid #d1d5db;
-                padding: 6px 12px;
-                border-radius: 6px;
-            }
-            QPushButton:hover { background-color: #f9fafb; }
-            QTabWidget::pane { border: 1px solid #e5e7eb; border-radius: 6px; background: #ffffff; }
-            QTabBar::tab {
-                background: #e5e7eb; color: #374151;
-                padding: 7px 16px; margin-right: 4px;
-                border-top-left-radius: 6px; border-top-right-radius: 6px;
+                border: 1px solid #cbd5e1;
+                padding: 7px 14px;
+                border-radius: 8px;
+                color: #1e293b;
                 font-weight: 600;
             }
-            QTabBar::tab:selected { background: #2563eb; color: #ffffff; }
-            QTableWidget { border: 1px solid #e5e7eb; border-radius: 6px; gridline-color: #f3f4f6; }
-            QHeaderView::section {
-                background-color: #f9fafb; font-weight: bold; color: #374151;
-                border: none; border-bottom: 1px solid #e5e7eb; padding: 6px;
+            QPushButton:hover { background-color: #f1f5f9; border-color: #94a3b8; }
+            QTableWidget {
+                background-color: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+                gridline-color: #f1f5f9;
+                selection-background-color: #eef2ff;
+                selection-color: #1e1b4b;
             }
+            QHeaderView::section {
+                background-color: #f8fafc;
+                font-weight: bold;
+                color: #334155;
+                border: none;
+                border-bottom: 1px solid #e2e8f0;
+                padding: 8px 6px;
+            }
+            QScrollBar:vertical {
+                background: #f8fafc; width: 9px; margin: 2px; border-radius: 4px;
+            }
+            QScrollBar::handle:vertical {
+                background: #cbd5e1; min-height: 24px; border-radius: 4px;
+            }
+            QScrollBar::handle:vertical:hover { background: #94a3b8; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
             """
         )
 
@@ -2218,16 +2321,16 @@ class MainWindow(QMainWindow):
         if has_key:
             self.btn_gemini_key.setText("🔑 Gemini API: Đã lưu")
             self.btn_gemini_key.setStyleSheet(
-                "QPushButton { background: #dcfce7; color: #15803d; border: 1px solid #86efac; "
-                "padding: 5px 12px; border-radius: 6px; font-weight: bold; font-size: 12px; }"
-                "QPushButton:hover { background: #bbf7d0; }"
+                "QPushButton { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; "
+                "padding: 5px 10px; border-radius: 7px; font-weight: bold; font-size: 12px; }"
+                "QPushButton:hover { background: #065f46; color: #ffffff; }"
             )
         else:
             self.btn_gemini_key.setText("🔑 Nhập Gemini API")
             self.btn_gemini_key.setStyleSheet(
-                "QPushButton { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; "
-                "padding: 5px 12px; border-radius: 6px; font-weight: bold; font-size: 12px; }"
-                "QPushButton:hover { background: #fef3c7; }"
+                "QPushButton { background: #78350f; color: #fde68a; border: 1px solid #d97706; "
+                "padding: 5px 10px; border-radius: 7px; font-weight: bold; font-size: 12px; }"
+                "QPushButton:hover { background: #92400e; color: #ffffff; }"
             )
 
     def _open_gemini_key_dialog(self) -> bool:
@@ -2711,22 +2814,25 @@ class MainWindow(QMainWindow):
         elif os.path.isfile(raw):
             self._load_video(raw)
 
+    def _adv_dialog_open(self):
+        self._adv_dialog.exec()
+
     def _receive_video_from_other_tab(self, path: str, auto_start: bool = False):
         if os.path.isfile(path):
-            self.tabs.setCurrentWidget(self.tab_single)
+            self._switch_workspace(0)
             self._load_video(path)
             if auto_start:
                 QTimer.singleShot(300, lambda: self._start_worker("both"))
 
     def _enqueue_urls_from_trending(self, urls: list, auto_action: str):
-        self.tabs.setCurrentWidget(self.tab_downloader)
+        self._switch_workspace(1)
         self.tab_downloader.enqueue_urls_batch(urls, auto_action=auto_action)
 
     def _on_extension_url_received(self, url: str, cookie_path: str):
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        self.tabs.setCurrentWidget(self.tab_downloader)
+        self._switch_workspace(1)
         self.tab_downloader.receive_external_url(url, cookie_path)
 
     def _validate_tts_settings(self, settings: Settings) -> bool:

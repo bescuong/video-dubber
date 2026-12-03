@@ -6,6 +6,7 @@ so no secret is ever stored in the repository.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -227,6 +228,14 @@ def publish_release(token: str, version: str, notes: str):
 
     asset_name = f"VideoDubber_HotPatch_v{version}.zip"
     zip_bytes = build_hotpatch_zip(version)
+    zip_sha256 = hashlib.sha256(zip_bytes).hexdigest().lower()
+    signed_notes = f"{notes}\n\n[SHA256:{zip_sha256}]"
+    rel = _gh_api(
+        token,
+        f"/repos/{REPO}/releases/{rel['id']}",
+        method="PATCH",
+        payload={"name": f"Video Dubber Studio v{version}", "body": signed_notes},
+    )
     patch_dl_url = _upload_asset(asset_name, zip_bytes, "application/zip")
 
     helper_bat = ROOT / "Cap_Nhat_Nhanh.bat"
@@ -242,8 +251,8 @@ def publish_release(token: str, version: str, notes: str):
         print(f"[GitHub] Zalo-Ready Quick Updater Zip: {z_url}")
 
     print(f"[GitHub] Published Release {tag}: {rel['html_url']}")
-    print(f"[GitHub] HotPatch Asset ({len(zip_bytes)//1024} KB): {patch_dl_url}")
-    return rel["html_url"], patch_dl_url
+    print(f"[GitHub] HotPatch Asset ({len(zip_bytes)//1024} KB, SHA256={zip_sha256[:12]}...): {patch_dl_url}")
+    return rel["html_url"], patch_dl_url, zip_sha256
 
 
 def main():
@@ -254,10 +263,11 @@ def main():
 
     ensure_repo_exists(token)
     push_source_tree(token, f"release: Video Dubber Studio v{ver}")
-    rel_url, patch_url = publish_release(token, ver, notes)
+    rel_url, patch_url, zip_sha = publish_release(token, ver, notes)
 
-    # Update version.json with hotpatch_url and push once more cleanly
+    # Update version.json with hotpatch_url + sha256 and push once more cleanly
     vdata["hotpatch_url"] = patch_url
+    vdata["sha256"] = zip_sha
     (ROOT / "version.json").write_text(json.dumps(vdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     push_source_tree(token, f"chore: update version.json hotpatch url for v{ver}")
     print(f"[DONE] Repository & Release live at: {rel_url}")

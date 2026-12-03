@@ -69,22 +69,9 @@ HARDCODED_API_KEY = "AIzaSyCIE_VN_R-kfII5ZXOOeFQI6hLGo1k45zs"
 HARDCODED_PROJECT_ID = "my-video-dubber"
 HARDCODED_AUTH_DOMAIN = "my-video-dubber.firebaseapp.com"
 
-ADMIN_PIN = "100102"  # Only admin with this code can change Firebase settings or use Admin mode
-
-
-def verify_admin_pin(pin: str) -> bool:
-    """Verify if entered PIN matches master admin password."""
-    return str(pin).strip() == ADMIN_PIN
-
-
-def activate_admin_session():
-    """Enable in-memory Admin session (not persisted to disk; cleared on logout/exit)."""
-    global _admin_bypass_session
-    _admin_bypass_session = True
-
 
 def is_admin_session() -> bool:
-    return _admin_bypass_session
+    return False
 
 
 # ── Configuration Management (100% Hardcoded & Tamper-Proof) ──────────────────
@@ -101,9 +88,13 @@ def is_firebase_configured() -> bool:
     return bool(HARDCODED_API_KEY and HARDCODED_PROJECT_ID)
 
 
-# ── Token Cache ────────────────────────────────────────────────────────────────
+# ── Token Cache (Windows DPAPI Encrypted at Rest) ─────────────────────────────
+def _dpapi_entropy() -> bytes:
+    return f"VD-Auth-{get_machine_id()}".encode("utf-8")
+
+
 def _save_token(uid: str, email: str, id_token: str = "", refresh_token: str = ""):
-    _APP_DATA.mkdir(parents=True, exist_ok=True)
+    from . import security
     data = {
         "uid": uid,
         "email": email,
@@ -112,14 +103,18 @@ def _save_token(uid: str, email: str, id_token: str = "", refresh_token: str = "
         "refresh_token": refresh_token,
         "saved_at": datetime.now(timezone.utc).isoformat(),
     }
-    _TOKEN_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    security.write_encrypted_json(_TOKEN_FILE, data, entropy=_dpapi_entropy())
 
 
 def _load_token() -> Optional[dict]:
     if not _TOKEN_FILE.exists():
         return None
     try:
-        data = json.loads(_TOKEN_FILE.read_text(encoding="utf-8"))
+        from . import security
+        data = security.read_encrypted_json(_TOKEN_FILE, default=None, entropy=_dpapi_entropy())
+        if not isinstance(data, dict):
+            clear_token()
+            return None
         if data.get("machine_id") != get_machine_id():
             clear_token()
             return None
@@ -153,12 +148,13 @@ def get_current_user() -> Optional[dict]:
     return _load_token()
 
 
-# ── Per-Account Gemini API Key Storage (Firestore + Local Account Cache) ──────
+# ── Per-Account Gemini API Key Storage (DPAPI Encrypted Locally + Firestore) ──
 def _read_local_keys_map() -> dict:
     if not _USER_KEYS_FILE.exists():
         return {}
     try:
-        data = json.loads(_USER_KEYS_FILE.read_text(encoding="utf-8"))
+        from . import security
+        data = security.read_encrypted_json(_USER_KEYS_FILE, default={}, entropy=_dpapi_entropy())
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -167,10 +163,10 @@ def _read_local_keys_map() -> dict:
 def _write_local_account_key(uid: str, gemini_key: str):
     if not uid:
         return
-    _APP_DATA.mkdir(parents=True, exist_ok=True)
+    from . import security
     mp = _read_local_keys_map()
     mp[uid] = gemini_key.strip()
-    _USER_KEYS_FILE.write_text(json.dumps(mp, ensure_ascii=False, indent=2), encoding="utf-8")
+    security.write_encrypted_json(_USER_KEYS_FILE, mp, entropy=_dpapi_entropy())
 
 
 def get_account_gemini_key() -> str:
@@ -382,8 +378,7 @@ def _check_and_lock_firestore(uid: str, email: str, id_token: str, project_id: s
         elif e.code == 401:
             return False, "⛔ Phiên xác thực hết hạn hoặc tài khoản đã bị khóa."
         elif e.code == 403:
-            # Firestore database not yet created or rules deny access; Auth disabled check already passed above
-            return True, ""
+            return False, "⛔ Không có quyền truy cập dữ liệu bản quyền thiết bị (403)."
         else:
             return False, f"Lỗi kiểm tra cơ sở dữ liệu bản quyền ({e.code})."
     except urllib.error.URLError:
@@ -407,8 +402,8 @@ def _check_and_lock_firestore(uid: str, email: str, id_token: str, project_id: s
             with urllib.request.urlopen(req, timeout=10):
                 pass
             return True, ""
-        except Exception:
-            return True, ""
+        except Exception as e:
+            return False, f"Không thể đăng ký khóa thiết bị lên máy chủ ({e})."
 
     fields = doc_data.get("fields", {})
     stored_mid = fields.get("machine_id", {}).get("stringValue", "")

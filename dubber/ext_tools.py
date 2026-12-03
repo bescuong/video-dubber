@@ -61,7 +61,8 @@ OFFLINE_GGUF_MODELS = {
 }
 
 
-def _ssl_contexts_for(url: str) -> list:
+def _ssl_contexts_for(_url: str) -> list:
+    """Strict verified TLS contexts using certifi + Windows Root Store (never disables verification for binaries!)."""
     ctxs = []
     try:
         import certifi
@@ -74,9 +75,6 @@ def _ssl_contexts_for(url: str) -> list:
     except Exception:
         pass
     ctxs.append(ssl.create_default_context())
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if any(host == h or host.endswith("." + h) for h in ("github.com", "githubusercontent.com", "huggingface.co")):
-        ctxs.append(ssl._create_unverified_context())
     return ctxs
 
 

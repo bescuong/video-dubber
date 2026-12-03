@@ -170,8 +170,14 @@ def resolve_ordered_models(api_key: str, force_refresh: bool = False) -> List[Tu
         return list(_RESOLVED_MODELS_CACHE[api_key])
 
     live_catalog: List[dict] = []
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={urllib.parse.quote(api_key)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "VideoDubber-Studio"})
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "VideoDubber-Studio",
+            "x-goog-api-key": api_key,
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=12, context=_build_ssl_context()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -287,7 +293,7 @@ def _call_gemini_generate(
     """Call Gemini REST `generateContent` (Text or Multimodal Vision). Returns `(success, response_text, error_reason)`."""
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{urllib.parse.quote(model_id)}:generateContent?key={urllib.parse.quote(api_key)}"
+        f"{urllib.parse.quote(model_id)}:generateContent"
     )
     gen_cfg: dict = {
         "temperature": 0.2 if inline_images else 0.25,
@@ -325,7 +331,11 @@ def _call_gemini_generate(
     req = urllib.request.Request(
         url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "VideoDubber-Studio"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "VideoDubber-Studio",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     try:

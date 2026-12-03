@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import ext_tools, media
+from . import ext_tools, media, security
 
 APP_DATA_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "VideoDubber"
 HISTORY_FILE = APP_DATA_DIR / "download_history.json"
@@ -254,7 +254,7 @@ def analyze_media_url(
         cmd += ["--proxy", cfg.proxy_url.strip()]
     if cfg.impersonate_browser:
         cmd += ["--impersonate", cfg.impersonate_browser]
-    cmd.append(url)
+    cmd += ["--", security.validate_safe_http_url(url)]
 
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags)
@@ -615,7 +615,7 @@ def execute_download_task(
         if task.live_from_start:
             cmd += ["--live-from-start"]
 
-        cmd.append(task.url)
+        cmd += ["--", security.validate_safe_http_url(task.url)]
 
         flags = 0
         if sys.platform == "win32":
@@ -788,21 +788,25 @@ def download_live_chat(
 # =============================================================================
 # LOCAL BROWSER EXTENSION BRIDGE SERVER (127.0.0.1:19527)
 # =============================================================================
+def _clean_cookie_token(v: str) -> str:
+    return re.sub(r"[\r\n\t\x00]+", "", str(v or ""))
+
+
 def _write_netscape_cookies(domain_key: str, cookies: list[dict]) -> str:
     TEMP_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^a-z0-9._-]+", "_", domain_key.lower())
     out_p = TEMP_COOKIE_DIR / f"{safe}.txt"
     lines = ["# Netscape HTTP Cookie File"]
     for c in cookies:
-        dom = str(c.get("domain") or "")
+        dom = _clean_cookie_token(c.get("domain") or "")
         if not dom:
             continue
         include_sub = "TRUE" if dom.startswith(".") else "FALSE"
-        path = str(c.get("path") or "/")
+        path = _clean_cookie_token(c.get("path") or "/")
         secure = "TRUE" if c.get("secure") else "FALSE"
         exp = int(c.get("expirationDate") or (time.time() + 86400))
-        name = str(c.get("name") or "")
-        val = str(c.get("value") or "")
+        name = _clean_cookie_token(c.get("name") or "")
+        val = _clean_cookie_token(c.get("value") or "")
         lines.append(f"{dom}\t{include_sub}\t{path}\t{secure}\t{exp}\t{name}\t{val}")
     out_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(out_p)
@@ -814,7 +818,7 @@ def cleanup_temp_extension_cookies():
 
 
 class ExtensionBridgeServer:
-    """Tiny localhost HTTP listener receiving links + session cookies from our Chrome/Edge/Brave extension."""
+    """Hardened localhost HTTP listener accepting ONLY browser extension origins (`chrome-extension://` / `moz-extension://`)."""
 
     def __init__(self, on_url_received: Callable[[str, str], None]):
         self.on_url_received = on_url_received
@@ -827,38 +831,61 @@ class ExtensionBridgeServer:
             def log_message(self, format, *args):
                 pass
 
-            def _send_cors(self, code: int = 200):
+            def _is_trusted_origin(self) -> tuple[bool, str]:
+                origin = (self.headers.get("Origin") or "").strip()
+                # Allow browser extensions (`chrome-extension://`, `moz-extension://`) or local CLI with no Origin;
+                # strictly BLOCK normal websites (`http://`, `https://`) from cross-site localhost requests!
+                if not origin:
+                    return True, ""
+                if origin.startswith(("chrome-extension://", "moz-extension://")):
+                    return True, origin
+                return False, origin
+
+            def _send_cors(self, code: int = 200, allowed_origin: str = ""):
                 self.send_response(code)
-                self.send_header("Access-Control-Allow-Origin", "*")
+                if allowed_origin:
+                    self.send_header("Access-Control-Allow-Origin", allowed_origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
 
             def do_OPTIONS(self):
-                self._send_cors(200)
+                ok, orig = self._is_trusted_origin()
+                self._send_cors(200 if ok else 403, orig if ok else "")
 
             def do_GET(self):
-                self._send_cors(200)
+                ok, orig = self._is_trusted_origin()
+                if not ok:
+                    self._send_cors(403)
+                    return
+                self._send_cors(200, orig)
                 self.wfile.write(json.dumps({"app": "VideoDubberStudio", "status": "ok"}).encode("utf-8"))
 
             def do_POST(self):
+                ok, orig = self._is_trusted_origin()
+                if not ok:
+                    self._send_cors(403)
+                    self.wfile.write(json.dumps({"ok": False, "error": "Forbidden web origin"}).encode("utf-8"))
+                    return
                 try:
                     clen = int(self.headers.get("Content-Length", "0") or 0)
+                    if clen <= 0 or clen > 256 * 1024:
+                        raise ValueError("Payload size out of bounds")
                     payload = json.loads(self.rfile.read(clen).decode("utf-8"))
-                    url = str(payload.get("url") or "").strip()
+                    url = security.validate_safe_http_url(str(payload.get("url") or ""))
                     cookies = payload.get("cookies") or []
                     cookie_path = ""
                     if url and cookies and isinstance(cookies, list):
                         host = (urllib.parse.urlparse(url).hostname or "").lower().lstrip("www.")
                         if host:
-                            cookie_path = _write_netscape_cookies(host, cookies)
+                            cookie_path = _write_netscape_cookies(host, cookies[:200])
                     if url:
                         parent.on_url_received(url, cookie_path)
-                    self._send_cors(200)
+                    self._send_cors(200, orig)
                     self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
                 except Exception as e:
-                    self._send_cors(400)
+                    self._send_cors(400, orig)
                     self.wfile.write(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
 
         def _serve():
