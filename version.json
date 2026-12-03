@@ -2,5 +2,6 @@
   "version": "3.1.0",
   "repo": "bescuong/video-dubber",
   "notes": "Nâng cấp v3.1.0 — Giao Diện UX/UI Studio Thế Hệ Mới & Tăng Cường Bảo Mật Đa Lớp:\n- [UX/UI Mới] Thay thế hệ thống nhiều tab chồng chéo bằng Thanh Điều Hướng Dọc Bên Trái (Dark Slate Sidebar) hiện đại, rộng thoáng.\n- [Tối giản 3 Bước] Rút gọn màn hình Dịch & Lồng tiếng về đúng các thao tác cốt lõi dễ hiểu nhất cho người mới; cất gọn toàn bộ thông số kỹ thuật chuyên sâu và Khung Re-up vào hộp thoại '🎛 Chuyên sâu & Re-up...'.\n- [Lưới Thẻ Công Cụ AI] Biến khu Công cụ AI thành Lưới 6 Thẻ Trực Quan kiểu CapCut (Cắt Clip Ngắn Viral · Tóm Tắt Phim · Sửa Video Bằng Chữ · Tách 3 Kênh Nhạc/SFX · Tách Ảnh GPU · Xuất Phụ Đề & Hashtag) và làm gọn Trình tải đa nền tảng với ngăn Tùy chọn nâng cao thu gọn.\n- [Bảo mật Đa lớp] Mã hóa token đăng nhập & khóa Gemini API trên ổ cứng bằng Windows DPAPI (crypt32.dll), truyền API Key qua HTTP Header thay vì URL, xác thực chữ ký toàn vẹn SHA-256 & chống Zip-Slip cho gói cập nhật, khóa chặt CORS cổng Extension nội bộ và loại bỏ mã PIN tĩnh.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.0/VideoDubber_HotPatch_v3.1.0.zip"
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.0/VideoDubber_HotPatch_v3.1.0.zip",
+  "sha256": "544f380af9f8dace87213c94b19a9c984fad289ba48cfcb860e5b34aac363984"
 }
