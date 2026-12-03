@@ -1,0 +1,2153 @@
+"""Studio v3.0 PySide6 Panels & Dialogs for Stages 1–4:
+- `VoiceRecorderDialog`: Live Windows Microphone voice recorder + Personal Voice Vault
+- `DownloaderTab`      : 1,800+ Site Downloader (yt-dlp + aria2 + gallery-dl + Playlists + Live Chat + Extension)
+- `ContentStudioTab`   : AI Shorts Clipper, AI Movie Recap, Text-Based Video Editor, GPU Frame & 3-Stem Tools
+- `SocialEcosystemTab` : Multi-Account Browser Sign-In, Trending Hunter, Video Uploader, Library & Analytics
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import webbrowser
+from pathlib import Path
+from typing import Callable, List, Optional
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import (
+    bandit_sep,
+    config,
+    content_tools,
+    downloader,
+    llm_engine,
+    omnivoice_tts,
+    reup,
+    social_hub,
+    voice_recorder,
+)
+
+
+def _open_file_or_folder(path_str: str):
+    p = Path(path_str)
+    if not p.exists():
+        return
+    if sys.platform == "win32":
+        if p.is_file():
+            subprocess.Popen(["explorer", "/select,", str(p)])
+        else:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+
+
+def _play_media_default(path_str: str):
+    if os.path.exists(path_str) and sys.platform == "win32":
+        os.startfile(path_str)  # type: ignore[attr-defined]
+
+
+class GenericTaskWorker(QThread):
+    """Reusable background QThread for non-blocking studio tasks."""
+    log_sig = Signal(str)
+    prog_sig = Signal(float)
+    done_sig = Signal(object)
+    err_sig = Signal(str)
+
+    def __init__(self, fn: Callable, *args, **kwargs):
+        super().__init__()
+        self.fn = fn
+        self.args = args
+        self.kwargs = kwargs
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def run(self):
+        try:
+            res = self.fn(
+                *self.args,
+                log=self.log_sig.emit,
+                progress=self.prog_sig.emit,
+                cancelled=self.is_cancelled,
+                **self.kwargs,
+            )
+            self.done_sig.emit(res)
+        except InterruptedError:
+            self.err_sig.emit("⏹ Đã dừng tác vụ theo yêu cầu.")
+        except Exception as e:
+            self.err_sig.emit(str(e))
+
+
+# =============================================================================
+# 1. MICROPHONE VOICE RECORDER DIALOG (`🎙 Thu giọng của tôi...`)
+# =============================================================================
+class VoiceRecorderDialog(QDialog):
+    """Record 10s personal voice sample on Microphone, check SNR/volume, and manage Saved Voices."""
+    voices_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("🎙 Thu Giọng Của Tôi & Kho Giọng Cá Nhân (OmniVoice 600+ Ngôn ngữ)")
+        self.resize(700, 560)
+
+        self._recorder: Optional[voice_recorder.WinMMRecorder] = None
+        self._raw_pcm = None
+        self._processed_pcm = None
+        self._tmp_wav = str(Path(tempfile.gettempdir()) / "vd_mic_preview.wav")
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        tip = QLabel(
+            "💡 Đọc đoạn văn mẫu bên dưới trong khoảng 8–12 giây ở nơi yên tĩnh. "
+            "Điểm vượt trội: Bản thu tiếng Việt của bạn dùng được để lồng tiếng sang cả Tiếng Việt lẫn 600+ ngoại ngữ (Anh, Nhật, Hàn, Trung...)!"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("background:#eff6ff; color:#1e40af; border:1px solid #bfdbfe; border-radius:6px; padding:8px;")
+        lay.addWidget(tip)
+
+        mic_row = QHBoxLayout()
+        self.cb_mic = QComboBox()
+        for dev_id, dev_name in voice_recorder.list_microphones():
+            self.cb_mic.addItem(dev_name, dev_id)
+        mic_row.addWidget(QLabel("Chọn Micro:"))
+        mic_row.addWidget(self.cb_mic, 1)
+        lay.addLayout(mic_row)
+
+        script_box = QGroupBox("Đoạn văn mẫu gợi ý để đọc (hoặc bạn có thể nói tự nhiên 10 giây)")
+        sb_v = QVBoxLayout(script_box)
+        lbl_passage = QLabel(f"“{voice_recorder.SAMPLE_READING_PASSAGE_VI}”")
+        lbl_passage.setWordWrap(True)
+        lbl_passage.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        lbl_passage.setStyleSheet("color:#111827; padding:6px;")
+        sb_v.addWidget(lbl_passage)
+        lay.addWidget(script_box)
+
+        vu_row = QHBoxLayout()
+        self.lbl_timer = QLabel("⏱ 00.0s")
+        self.lbl_timer.setFont(QFont("Consolas", 12, QFont.Bold))
+        self.vu_bar = QProgressBar()
+        self.vu_bar.setRange(0, 100)
+        self.vu_bar.setValue(0)
+        self.vu_bar.setFormat("Âm lượng Micro: %p%")
+        vu_row.addWidget(self.lbl_timer)
+        vu_row.addWidget(self.vu_bar, 1)
+        lay.addLayout(vu_row)
+
+        rec_btns = QHBoxLayout()
+        self.btn_rec = QPushButton("🔴 Bắt đầu Thu âm")
+        self.btn_rec.setStyleSheet("background:#dc2626; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        self.btn_rec.clicked.connect(self._toggle_record)
+
+        self.btn_play = QPushButton("▶ Nghe lại bản vừa thu")
+        self.btn_play.setEnabled(False)
+        self.btn_play.clicked.connect(self._play_recorded)
+
+        self.ed_voice_name = QLineEdit()
+        self.ed_voice_name.setPlaceholderText("Đặt tên giọng (VD: Giọng Minh Review)...")
+
+        self.btn_save = QPushButton("💾 Lưu vào Kho giọng")
+        self.btn_save.setEnabled(False)
+        self.btn_save.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 14px; border-radius:6px;")
+        self.btn_save.clicked.connect(self._save_voice)
+
+        rec_btns.addWidget(self.btn_rec)
+        rec_btns.addWidget(self.btn_play)
+        rec_btns.addWidget(self.ed_voice_name, 1)
+        rec_btns.addWidget(self.btn_save)
+        lay.addLayout(rec_btns)
+
+        self.lbl_diag = QLabel("Nhấn '🔴 Bắt đầu Thu âm' để bắt đầu.")
+        self.lbl_diag.setWordWrap(True)
+        self.lbl_diag.setStyleSheet("color:#374151; font-size:12px;")
+        lay.addWidget(self.lbl_diag)
+
+        vault_box = QGroupBox("📚 Kho Giọng Đã Lưu Trên Máy")
+        vb_v = QVBoxLayout(vault_box)
+        self.tbl_voices = QTableWidget(0, 3)
+        self.tbl_voices.setHorizontalHeaderLabels(["Tên giọng đã lưu", "Thời lượng", "Đường dẫn tệp mẫu"])
+        self.tbl_voices.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_voices.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_voices.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        vb_v.addWidget(self.tbl_voices, 1)
+
+        v_btns = QHBoxLayout()
+        btn_listen_saved = QPushButton("🔊 Nghe lại bản gốc đã chọn")
+        btn_listen_saved.clicked.connect(self._listen_saved_voice)
+        btn_import_wav = QPushButton("📂 Nhập thêm từ file .wav/.mp3...")
+        btn_import_wav.clicked.connect(self._import_external_voice)
+        btn_del_saved = QPushButton("🗑 Xóa giọng đã chọn")
+        btn_del_saved.clicked.connect(self._delete_selected_voice)
+        v_btns.addWidget(btn_listen_saved)
+        v_btns.addWidget(btn_import_wav)
+        v_btns.addWidget(btn_del_saved)
+        v_btns.addStretch(1)
+        btn_close = QPushButton("Đóng")
+        btn_close.clicked.connect(self.accept)
+        v_btns.addWidget(btn_close)
+        vb_v.addLayout(v_btns)
+        lay.addWidget(vault_box, 1)
+
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(80)
+        self._ui_timer.timeout.connect(self._poll_vu)
+        self._refresh_vault_table()
+
+    def _toggle_record(self):
+        if self._recorder is None:
+            dev_id = int(self.cb_mic.currentData() if self.cb_mic.currentData() is not None else -1)
+            self._recorder = voice_recorder.WinMMRecorder(device_id=dev_id, sr=44100)
+            self._recorder.start()
+            self._ui_timer.start()
+            self.btn_rec.setText("⏹ Dừng Thu âm")
+            self.btn_play.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.lbl_diag.setText("🎙 Đang thu âm... Hãy đọc rõ ràng vào Micro (khoảng 8–12 giây).")
+        else:
+            self._ui_timer.stop()
+            pcm = self._recorder.stop()
+            self._recorder = None
+            self.btn_rec.setText("🔴 Thu lại")
+            self.vu_bar.setValue(0)
+            ok, msgs, clean_y = voice_recorder.analyze_recording_quality(pcm, 44100)
+            self._processed_pcm = clean_y
+            self.lbl_diag.setText("\n".join(msgs))
+            if ok and clean_y.size > 0:
+                import wave
+                import numpy as np
+                pcm16 = (np.clip(clean_y, -0.99, 0.99) * 32767.0).astype(np.int16)
+                with wave.open(self._tmp_wav, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(44100)
+                    wf.writeframes(pcm16.tobytes())
+                self.btn_play.setEnabled(True)
+                self.btn_save.setEnabled(True)
+
+    def _poll_vu(self):
+        if self._recorder is not None:
+            self.vu_bar.setValue(int(min(100, self._recorder.current_level * 100)))
+            self.lbl_timer.setText(f"⏱ {self._recorder.elapsed_sec:04.1f}s")
+
+    def _play_recorded(self):
+        if os.path.isfile(self._tmp_wav) and sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(self._tmp_wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
+
+    def _save_voice(self):
+        if self._processed_pcm is None or self._processed_pcm.size == 0:
+            return
+        nm = self.ed_voice_name.text().strip()
+        if not nm:
+            QMessageBox.warning(self, "Thiếu tên giọng", "Hãy nhập một cái tên cho giọng đọc (ví dụ: Giọng Nam Review).")
+            return
+        entry = voice_recorder.save_voice_profile(nm, self._processed_pcm, 44100)
+        self.ed_voice_name.clear()
+        self._refresh_vault_table()
+        self.voices_changed.emit()
+        QMessageBox.information(
+            self, "Đã lưu giọng",
+            f"✅ Đã lưu '{entry['name']}' ({entry['duration']}s)!\n"
+            "Giọng này đã xuất hiện ngay trong danh sách Kiểu giọng AI (OmniVoice)."
+        )
+
+    def _import_external_voice(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn file giọng mẫu sạch (4–15 giây)", "", "Audio (*.wav *.mp3 *.m4a *.flac)")
+        if not p:
+            return
+        nm, ok = QInputDialog.getText(self, "Đặt tên giọng", "Nhập tên hiển thị cho giọng này:", text=Path(p).stem)
+        if not ok or not nm.strip():
+            return
+        from . import media
+        y = media.load_audio(p, 44100, 1)[0][: 44100 * 18]
+        voice_recorder.save_voice_profile(nm.strip(), y, 44100)
+        self._refresh_vault_table()
+        self.voices_changed.emit()
+
+    def _refresh_vault_table(self):
+        voices = voice_recorder.list_saved_voices()
+        self.tbl_voices.setRowCount(0)
+        for v in voices:
+            r = self.tbl_voices.rowCount()
+            self.tbl_voices.insertRow(r)
+            it = QTableWidgetItem(f"🎙 {v['name']}")
+            it.setData(Qt.UserRole, v)
+            self.tbl_voices.setItem(r, 0, it)
+            self.tbl_voices.setItem(r, 1, QTableWidgetItem(f"{v.get('duration', 0):.1f}s"))
+            self.tbl_voices.setItem(r, 2, QTableWidgetItem(v.get("wav_path", "")))
+
+    def _listen_saved_voice(self):
+        r = self.tbl_voices.currentRow()
+        if r < 0:
+            return
+        v = self.tbl_voices.item(r, 0).data(Qt.UserRole)
+        if v and os.path.isfile(v.get("wav_path", "")) and sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(v["wav_path"], winsound.SND_FILENAME | winsound.SND_ASYNC)
+
+    def _delete_selected_voice(self):
+        r = self.tbl_voices.currentRow()
+        if r < 0:
+            return
+        v = self.tbl_voices.item(r, 0).data(Qt.UserRole)
+        if not v:
+            return
+        if QMessageBox.question(self, "Xóa giọng đã lưu", f"Bạn có chắc muốn xóa giọng '{v['name']}'?") == QMessageBox.Yes:
+            voice_recorder.delete_saved_voice(v["id"])
+            self._refresh_vault_table()
+            self.voices_changed.emit()
+
+
+# =============================================================================
+# 2. DOWNLOADER TAB (`⬇ Tải Đa Nền Tảng 1.800+ Trang`)
+# =============================================================================
+class StreamPickerDialog(QDialog):
+    """Exact Video + Audio stream picker (`Chọn luồng...`: Codec H.264/VP9/AV1, HDR, Language, Size)."""
+
+    def __init__(self, streams: List[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("🎛 Chọn Đúng Luồng Video & Âm Thanh (Codec / HDR / Ngôn ngữ)")
+        self.resize(760, 480)
+        self.selected_spec = ""
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Chọn 1 luồng Hình ảnh (Video) và 1 luồng Âm thanh (Audio):"))
+
+        self.tbl_v = QTableWidget(0, 6)
+        self.tbl_v.setHorizontalHeaderLabels(["Mã ID", "Độ phân giải", "FPS / HDR", "Codec hình", "Định dạng", "Dung lượng"])
+        self.tbl_v.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_v.setSelectionBehavior(QTableWidget.SelectRows)
+
+        self.tbl_a = QTableWidget(0, 5)
+        self.tbl_a.setHorizontalHeaderLabels(["Mã ID", "Ngôn ngữ", "Codec tiếng", "Bitrate", "Dung lượng"])
+        self.tbl_a.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_a.setSelectionBehavior(QTableWidget.SelectRows)
+
+        for s in streams:
+            if s["vcodec"] != "none":
+                r = self.tbl_v.rowCount()
+                self.tbl_v.insertRow(r)
+                self.tbl_v.setItem(r, 0, QTableWidgetItem(s["format_id"]))
+                self.tbl_v.setItem(r, 1, QTableWidgetItem(f"{s['height']}p" if s["height"] else "Video"))
+                self.tbl_v.setItem(r, 2, QTableWidgetItem(f"{int(s['fps'])}fps · {s['dynamic_range']}"))
+                self.tbl_v.setItem(r, 3, QTableWidgetItem(s["vcodec"]))
+                self.tbl_v.setItem(r, 4, QTableWidgetItem(s["ext"]))
+                self.tbl_v.setItem(r, 5, QTableWidgetItem(f"{s['size_mb']} MB" if s["size_mb"] else "—"))
+            if s["acodec"] != "none" and s["vcodec"] == "none":
+                r = self.tbl_a.rowCount()
+                self.tbl_a.insertRow(r)
+                self.tbl_a.setItem(r, 0, QTableWidgetItem(s["format_id"]))
+                self.tbl_a.setItem(r, 1, QTableWidgetItem(s["language"] or "Gốc"))
+                self.tbl_a.setItem(r, 2, QTableWidgetItem(s["acodec"]))
+                self.tbl_a.setItem(r, 3, QTableWidgetItem(f"{int(s['tbr'])} kbps" if s["tbr"] else "—"))
+                self.tbl_a.setItem(r, 4, QTableWidgetItem(f"{s['size_mb']} MB" if s["size_mb"] else "—"))
+
+        lay.addWidget(QLabel("🎞 Luồng Hình Ảnh (Video Streams):"))
+        lay.addWidget(self.tbl_v, 2)
+        lay.addWidget(QLabel("🔊 Luồng Âm Thanh (Audio Streams):"))
+        lay.addWidget(self.tbl_a, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_ok = QPushButton("✅ Dùng luồng này")
+        b_ok.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 16px; border-radius:6px;")
+        b_ok.clicked.connect(self._accept_sel)
+        b_cancel = QPushButton("Hủy")
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_ok)
+        btns.addWidget(b_cancel)
+        lay.addLayout(btns)
+
+    def _accept_sel(self):
+        vr = self.tbl_v.currentRow()
+        ar = self.tbl_a.currentRow()
+        vid = self.tbl_v.item(vr, 0).text() if vr >= 0 else ""
+        aid = self.tbl_a.item(ar, 0).text() if ar >= 0 else ""
+        if vid and aid:
+            self.selected_spec = f"{vid}+{aid}"
+        elif vid or aid:
+            self.selected_spec = vid or aid
+        self.accept()
+
+
+class PlaylistPickerDialog(QDialog):
+    """Playlist & Channel video selector — already-downloaded videos are greyed out & unticked!"""
+
+    def __init__(self, title: str, entries: List[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"📋 Danh sách phát / Kênh: {title} ({len(entries)} mục)")
+        self.resize(780, 520)
+        self.chosen_entries: List[dict] = []
+
+        lay = QVBoxLayout(self)
+        new_cnt = sum(1 for e in entries if not e.get("already_downloaded"))
+        lay.addWidget(QLabel(
+            f"💡 Có {len(entries)} video trong danh sách ({new_cnt} video mới chưa tải được tích sẵn; "
+            f"{len(entries) - new_cnt} video đã tải trước đó được làm mờ và bỏ tích tự động)."
+        ))
+
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Chọn", "#", "Tiêu đề video (Bấm đúp để sửa tên lưu)", "Trạng thái"])
+        self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+
+        for ent in entries:
+            r = self.tbl.rowCount()
+            self.tbl.insertRow(r)
+            chk = QTableWidgetItem()
+            already = bool(ent.get("already_downloaded"))
+            chk.setCheckState(Qt.Unchecked if already else Qt.Checked)
+            chk.setData(Qt.UserRole, ent)
+            self.tbl.setItem(r, 0, chk)
+            self.tbl.setItem(r, 1, QTableWidgetItem(str(ent["index"])))
+            it_t = QTableWidgetItem(ent["title"])
+            if already:
+                it_t.setForeground(QColor("#9ca3af"))
+            self.tbl.setItem(r, 2, it_t)
+            st_lbl = QTableWidgetItem("✔ Đã tải trước đó" if already else "🆕 Video mới")
+            if already:
+                st_lbl.setForeground(QColor("#9ca3af"))
+            self.tbl.setItem(r, 3, st_lbl)
+
+        lay.addWidget(self.tbl, 1)
+        row_b = QHBoxLayout()
+        b_all = QPushButton("Tích tất cả")
+        b_all.clicked.connect(lambda: self._set_all(True))
+        b_none = QPushButton("Bỏ tích tất cả")
+        b_none.clicked.connect(lambda: self._set_all(False))
+        row_b.addWidget(b_all)
+        row_b.addWidget(b_none)
+        row_b.addStretch(1)
+        b_ok = QPushButton("⬇ Thêm các video đã tích vào Hàng đợi")
+        b_ok.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_ok.clicked.connect(self._confirm)
+        row_b.addWidget(b_ok)
+        lay.addLayout(row_b)
+
+    def _set_all(self, val: bool):
+        for r in range(self.tbl.rowCount()):
+            self.tbl.item(r, 0).setCheckState(Qt.Checked if val else Qt.Unchecked)
+
+    def _confirm(self):
+        out = []
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, 0)
+            if it.checkState() == Qt.Checked:
+                ent = dict(it.data(Qt.UserRole))
+                ent["custom_title"] = self.tbl.item(r, 2).text().strip()
+                out.append(ent)
+        self.chosen_entries = out
+        self.accept()
+
+
+class _DownloadItemThread(QThread):
+    prog_sig = Signal(str, float, str)
+    done_sig = Signal(str, str)
+    err_sig = Signal(str, str)
+
+    def __init__(self, task: downloader.DownloadTaskSpec, cfg: downloader.DownloaderSettings):
+        super().__init__()
+        self.task = task
+        self.cfg = cfg
+        self._stop_mode = ""  # "" | "cancel" | "stop_save"
+
+    def request_stop(self, mode: str = "cancel"):
+        self._stop_mode = mode
+
+    def run(self):
+        try:
+            saved = downloader.execute_download_task(
+                self.task,
+                cfg=self.cfg,
+                on_progress=lambda pct, spd: self.prog_sig.emit(self.task.task_id, pct, spd),
+                stop_flag=lambda: self._stop_mode,
+            )
+            self.done_sig.emit(self.task.task_id, saved)
+        except InterruptedError:
+            self.err_sig.emit(self.task.task_id, "CANCELLED")
+        except Exception as e:
+            self.err_sig.emit(self.task.task_id, str(e))
+
+
+class DownloaderTab(QWidget):
+    """Full K-Media Downloader Tab inside Video Dubber Studio."""
+    send_to_dubber = Signal(str, bool)  # (local_video_path, auto_start)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = downloader.DownloaderSettings.load()
+        self.tasks: List[downloader.DownloadTaskSpec] = downloader.load_persistent_queue()
+        self._active_threads: dict[str, _DownloadItemThread] = {}
+        self._last_analyzed: Optional[dict] = None
+        self._exact_stream_spec: str = ""
+        self._last_clip_text: str = ""
+        self._analyze_worker: Optional[GenericTaskWorker] = None
+
+        self._build_ui()
+        self._refresh_queue_table()
+
+        # Resume any unfinished tasks from previous session if desired, and watch clipboard if enabled
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setInterval(1500)
+        self._clip_timer.timeout.connect(self._check_clipboard)
+        self._clip_timer.start()
+
+    def receive_external_url(self, url: str, cookie_path: str = ""):
+        self.ed_url.setText(url)
+        self._ext_cookie_path = cookie_path
+        self._analyze_clicked()
+
+    def enqueue_urls_batch(self, urls: List[str], auto_action: str = "none"):
+        for u in urls:
+            tid = f"dl_{int(time.time()*1000)}_{len(self.tasks)}"
+            t = downloader.DownloadTaskSpec(
+                task_id=tid,
+                url=u,
+                title=u,
+                media_mode=self.cb_mode.currentData() or "video_mp4_h264",
+                quality_height=int(self.cb_quality.currentData() or 1080),
+                save_dir=self.ed_save_dir.text().strip() or self.cfg.save_dir,
+                auto_action_after=auto_action,
+            )
+            self.tasks.append(t)
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+        self._pump_queue()
+
+    def _build_ui(self):
+        self._ext_cookie_path = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        # Row 1: URL Bar
+        url_row = QHBoxLayout()
+        self.ed_url = QLineEdit()
+        self.ed_url.setPlaceholderText(
+            "Dán 1 hoặc nhiều liên kết YouTube, TikTok, Douyin, Facebook, Bilibili, Instagram, Playlist/Kênh (1.800+ trang)..."
+        )
+        btn_analyze = QPushButton("🔍 Phân tích liên kết")
+        btn_analyze.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        btn_analyze.clicked.connect(self._analyze_clicked)
+
+        btn_add_q = QPushButton("⬇ Thêm vào Hàng đợi tải")
+        btn_add_q.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:7px 16px; border-radius:6px;")
+        btn_add_q.clicked.connect(self._add_to_queue_clicked)
+
+        btn_ext = QPushButton("🧩 Tiện ích Chrome/Edge")
+        btn_ext.setToolTip("Cài tiện ích mở rộng gửi link + phiên đăng nhập 1 chạm từ Chrome/Edge/Brave")
+        btn_ext.clicked.connect(self._show_extension_guide)
+
+        url_row.addWidget(self.ed_url, 1)
+        url_row.addWidget(btn_analyze)
+        url_row.addWidget(btn_add_q)
+        url_row.addWidget(btn_ext)
+        lay.addLayout(url_row)
+
+        self.lbl_analyzed = QLabel("💡 Dán liên kết rồi bấm '🔍 Phân tích' để xem dung lượng từng mức chất lượng, hoặc bấm thẳng '⬇ Thêm vào Hàng đợi tải'.")
+        self.lbl_analyzed.setStyleSheet("color:#1d4ed8; font-weight:600; font-size:12px;")
+        lay.addWidget(self.lbl_analyzed)
+
+        # Row 2: Format, Quality, Streams, Clip & Auto Action
+        opt_box = QGroupBox("Tùy chọn chất lượng, Định dạng, Cắt đoạn & Hành động tự động")
+        opt_v = QVBoxLayout(opt_box)
+
+        r1 = QHBoxLayout()
+        self.cb_mode = QComboBox()
+        self.cb_mode.addItem("🎬 Video + Tiếng — MP4 H.264 (Phát được trên mọi TV/ĐT/Trình dựng)", "video_mp4_h264")
+        self.cb_mode.addItem("🎞 Video + Tiếng — Giữ nguyên định dạng gốc (MKV/WebM/HDR)", "video_original")
+        self.cb_mode.addItem("🎵 Chỉ lấy Âm thanh / Nhạc (MP3 / M4A / FLAC / WAV + Ảnh bìa)", "audio")
+        self.cb_mode.addItem("🔇 Chỉ lấy Hình ảnh không tiếng (Video Only)", "video_only")
+        self.cb_mode.addItem("🖼 Ảnh & Bài đăng mạng xã hội (gallery-dl — 300+ trang)", "photos")
+
+        self.cb_quality = QComboBox()
+        for h_val, lbl in [
+            (0, "🌟 Tối đa (8K / 4K HDR 60fps)"),
+            (2160, "4K Ultra HD (2160p)"),
+            (1440, "2K QHD (1440p)"),
+            (1080, "Full HD (1080p - Đề xuất)"),
+            (720, "HD (720p)"),
+            (480, "SD (480p)"),
+            (360, "Nhẹ (360p)"),
+        ]:
+            self.cb_quality.addItem(lbl, h_val)
+        self.cb_quality.setCurrentIndex(3)
+
+        self.btn_streams = QPushButton("🎛 Chọn luồng...")
+        self.btn_streams.setEnabled(False)
+        self.btn_streams.clicked.connect(self._open_stream_picker)
+
+        self.cb_audio_fmt = QComboBox()
+        for af in ("mp3", "m4a", "flac", "wav", "aac", "opus"):
+            self.cb_audio_fmt.addItem(af.upper(), af)
+
+        self.cb_after = QComboBox()
+        self.cb_after.addItem("Sau khi tải: Chỉ lưu tệp vào máy", "none")
+        self.cb_after.addItem("🎙 Tải xong ➔ Đẩy thẳng sang Lồng tiếng & Dịch AI!", "dub")
+        self.cb_after.addItem("📱 Tải xong ➔ Tạo luôn bản Video Re-up 9:16", "reup")
+
+        r1.addWidget(QLabel("Loại tải:"))
+        r1.addWidget(self.cb_mode, 2)
+        r1.addWidget(QLabel("Chất lượng:"))
+        r1.addWidget(self.cb_quality, 1)
+        r1.addWidget(self.btn_streams)
+        r1.addWidget(QLabel("Đuôi nhạc:"))
+        r1.addWidget(self.cb_audio_fmt)
+        r1.addWidget(self.cb_after, 2)
+        opt_v.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.ed_clip_s = QLineEdit()
+        self.ed_clip_s.setPlaceholderText("Từ (VD: 00:30)")
+        self.ed_clip_s.setMaximumWidth(105)
+        self.ed_clip_e = QLineEdit()
+        self.ed_clip_e.setPlaceholderText("Đến (VD: 02:15)")
+        self.ed_clip_e.setMaximumWidth(105)
+
+        self.chk_chapters = QCheckBox("Tách mỗi Chương 1 file")
+        self.chk_sponsor = QCheckBox("Cắt quảng cáo tài trợ YouTube (SponsorBlock)")
+        self.chk_sponsor.setChecked(self.cfg.remove_sponsors)
+        self.chk_aria2 = QCheckBox("⚡ Tải đa luồng siêu tốc (aria2)")
+        self.chk_aria2.setChecked(self.cfg.use_aria2)
+        self.chk_live_start = QCheckBox("Ghi Livestream từ đầu")
+
+        self.ed_save_dir = QLineEdit(self.cfg.save_dir)
+        btn_dir = QPushButton("📂 Nơi lưu...")
+        btn_dir.clicked.connect(self._pick_save_dir)
+
+        r2.addWidget(QLabel("Cắt đoạn:"))
+        r2.addWidget(self.ed_clip_s)
+        r2.addWidget(QLabel("→"))
+        r2.addWidget(self.ed_clip_e)
+        r2.addWidget(self.chk_chapters)
+        r2.addWidget(self.chk_sponsor)
+        r2.addWidget(self.chk_aria2)
+        r2.addWidget(self.chk_live_start)
+        r2.addWidget(QLabel("Lưu tại:"))
+        r2.addWidget(self.ed_save_dir, 1)
+        r2.addWidget(btn_dir)
+        opt_v.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        self.chk_clip_watch = QCheckBox("📋 Tự bắt link khi Copy (Clipboard)")
+        self.chk_clip_watch.setChecked(self.cfg.clipboard_watch)
+        self.chk_nightly = QCheckBox("Dùng yt-dlp Nightly (cập nhật sửa lỗi trang sớm)")
+        self.chk_nightly.setChecked(self.cfg.ytdlp_nightly)
+        self.sp_concurrent = QSpinBox()
+        self.sp_concurrent.setRange(1, 8)
+        self.sp_concurrent.setValue(self.cfg.max_concurrent)
+        self.ed_proxy = QLineEdit(self.cfg.proxy_url)
+        self.ed_proxy.setPlaceholderText("Proxy tùy chọn (http://... hoặc socks5://...)")
+
+        btn_thumb = QPushButton("🖼 Lưu ảnh bìa gốc")
+        btn_thumb.clicked.connect(self._save_thumbnail_only)
+        btn_chat = QPushButton("💬 Lưu Live Chat (CSV/JSON)")
+        btn_chat.clicked.connect(self._save_live_chat)
+
+        r3.addWidget(self.chk_clip_watch)
+        r3.addWidget(self.chk_nightly)
+        r3.addWidget(QLabel("Số lượt tải cùng lúc:"))
+        r3.addWidget(self.sp_concurrent)
+        r3.addWidget(self.ed_proxy, 1)
+        r3.addWidget(btn_thumb)
+        r3.addWidget(btn_chat)
+        opt_v.addLayout(r3)
+        lay.addWidget(opt_box)
+
+        # Row 3: Queue Table
+        self.tbl_q = QTableWidget(0, 6)
+        self.tbl_q.setHorizontalHeaderLabels([
+            "Tick", "Tiêu đề / Liên kết", "Chế độ", "Trạng thái", "Tiến trình & Tốc độ", "Tệp đã lưu"
+        ])
+        hdr = self.tbl_q.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.Interactive)
+        self.tbl_q.setColumnWidth(4, 195)
+        hdr.setSectionResizeMode(5, QHeaderView.Stretch)
+        self.tbl_q.cellDoubleClicked.connect(self._open_row_file)
+        lay.addWidget(self.tbl_q, 1)
+
+        # Row 4: Queue Action Bar
+        q_bar = QHBoxLayout()
+        btn_dub_sel = QPushButton("🎙 Đẩy mục chọn sang Lồng tiếng")
+        btn_dub_sel.setStyleSheet("font-weight:bold; color:#1d4ed8;")
+        btn_dub_sel.clicked.connect(self._send_selected_to_dub)
+
+        btn_reup_sel = QPushButton("📱 Làm Video Re-up 9:16")
+        btn_reup_sel.clicked.connect(self._reup_selected)
+
+        btn_stop_live = QPushButton("⏹ Dừng & Lưu (Livestream)")
+        btn_stop_live.clicked.connect(lambda: self._stop_selected("stop_save"))
+
+        btn_cancel = QPushButton("✖ Hủy lượt tải")
+        btn_cancel.clicked.connect(lambda: self._stop_selected("cancel"))
+
+        btn_clear_done = QPushButton("🧹 Xóa mục đã xong / lỗi")
+        btn_clear_done.clicked.connect(self._clear_finished)
+
+        btn_view_log = QPushButton("📄 Xem nhật ký dòng chọn")
+        btn_view_log.clicked.connect(self._view_task_log)
+
+        self.chk_shutdown = QCheckBox("⏻ Tắt máy tính khi hàng đợi tải xong")
+
+        q_bar.addWidget(btn_dub_sel)
+        q_bar.addWidget(btn_reup_sel)
+        q_bar.addWidget(btn_stop_live)
+        q_bar.addWidget(btn_cancel)
+        q_bar.addWidget(btn_clear_done)
+        q_bar.addWidget(btn_view_log)
+        q_bar.addStretch(1)
+        q_bar.addWidget(self.chk_shutdown)
+        lay.addLayout(q_bar)
+
+    def _sync_cfg(self):
+        self.cfg.save_dir = self.ed_save_dir.text().strip() or self.cfg.save_dir
+        self.cfg.use_aria2 = self.chk_aria2.isChecked()
+        self.cfg.remove_sponsors = self.chk_sponsor.isChecked()
+        self.cfg.clipboard_watch = self.chk_clip_watch.isChecked()
+        self.cfg.ytdlp_nightly = self.chk_nightly.isChecked()
+        self.cfg.max_concurrent = int(self.sp_concurrent.value())
+        self.cfg.proxy_url = self.ed_proxy.text().strip()
+        self.cfg.save()
+
+    def _check_clipboard(self):
+        if not self.chk_clip_watch.isChecked():
+            return
+        cb_txt = (QApplication.clipboard().text() or "").strip()
+        if cb_txt and cb_txt != self._last_clip_text and cb_txt.startswith(("http://", "https://")):
+            if any(d in cb_txt.lower() for d in ("youtube.com/watch", "youtu.be/", "tiktok.com/", "douyin.com/", "facebook.com/", "fb.watch/", "bilibili.com/", "instagram.com/reel")):
+                self._last_clip_text = cb_txt
+                self.ed_url.setText(cb_txt)
+                self.lbl_analyzed.setText(f"📋 Đã tự động bắt liên kết từ Clipboard: {cb_txt[:85]}")
+
+    def _pick_save_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Chọn thư mục lưu tệp tải về", self.ed_save_dir.text())
+        if d:
+            self.ed_save_dir.setText(d)
+            self._sync_cfg()
+
+    def _analyze_clicked(self):
+        urls = downloader.extract_urls_from_text(self.ed_url.text())
+        if not urls:
+            QMessageBox.information(self, "Chưa có liên kết", "Hãy dán ít nhất một liên kết hợp lệ (http:// hoặc https://).")
+            return
+        self._sync_cfg()
+        self._exact_stream_spec = ""
+        self.lbl_analyzed.setText("⏳ Đang phân tích liên kết, vui lòng đợi vài giây...")
+        self._analyze_worker = GenericTaskWorker(
+            lambda log, progress, cancelled: downloader.analyze_media_url(
+                urls[0], cfg=self.cfg, cookie_file=self._ext_cookie_path, log=log, cancelled=cancelled
+            )
+        )
+        self._analyze_worker.done_sig.connect(self._on_analyzed_ok)
+        self._analyze_worker.err_sig.connect(lambda e: QMessageBox.warning(self, "Phân tích liên kết", e))
+        self._analyze_worker.start()
+
+    def _on_analyzed_ok(self, info: dict):
+        self._last_analyzed = info
+        if info["kind"] == "playlist":
+            dlg = PlaylistPickerDialog(info["title"], info["entries"], self)
+            if dlg.exec() == QDialog.Accepted and dlg.chosen_entries:
+                for ent in dlg.chosen_entries:
+                    tid = f"dl_{int(time.time()*1000)}_{len(self.tasks)}"
+                    self.tasks.append(downloader.DownloadTaskSpec(
+                        task_id=tid,
+                        url=ent["url"],
+                        title=ent.get("custom_title") or ent["title"],
+                        custom_filename=ent.get("custom_title") or "",
+                        media_mode=self.cb_mode.currentData() or "video_mp4_h264",
+                        quality_height=int(self.cb_quality.currentData() or 1080),
+                        audio_format=self.cb_audio_fmt.currentData() or "mp3",
+                        save_dir=self.cfg.save_dir,
+                        auto_action_after=self.cb_after.currentData() or "none",
+                        video_id_key=ent.get("key", ""),
+                    ))
+                downloader.save_persistent_queue(self.tasks)
+                self._refresh_queue_table()
+                self._pump_queue()
+            return
+
+        if info["kind"] == "photos":
+            idx_p = self.cb_mode.findData("photos")
+            if idx_p >= 0:
+                self.cb_mode.setCurrentIndex(idx_p)
+            self.lbl_analyzed.setText(f"🖼 Phát hiện Album ảnh / Bài đăng: {info['title']} — bấm '⬇ Thêm vào Hàng đợi tải' để lưu ảnh.")
+            return
+
+        # Populate exact qualities with file sizes
+        if info.get("qualities"):
+            self.cb_quality.clear()
+            self.cb_quality.addItem("🌟 Tối đa có sẵn", 0)
+            for q in info["qualities"]:
+                self.cb_quality.addItem(q["label"], q["height"])
+            if self.cb_quality.count() > 1:
+                self.cb_quality.setCurrentIndex(1)
+
+        self.btn_streams.setEnabled(bool(info.get("streams")))
+        alr = " (⚠ Video này bạn đã tải trước đó)" if info.get("already_downloaded") else ""
+        live_tag = " · 🔴 ĐANG PHÁT TRỰC TIẾP" if info.get("is_live") else ""
+        self.lbl_analyzed.setText(
+            f"✅ {info['title']}  —  Kênh: {info.get('uploader','?')}  ·  "
+            f"Thời lượng: {int(info['duration']//60)}:{int(info['duration']%60):02d}{live_tag}{alr}"
+        )
+
+    def _open_stream_picker(self):
+        if not self._last_analyzed or not self._last_analyzed.get("streams"):
+            return
+        dlg = StreamPickerDialog(self._last_analyzed["streams"], self)
+        if dlg.exec() == QDialog.Accepted and dlg.selected_spec:
+            self._exact_stream_spec = dlg.selected_spec
+            self.lbl_analyzed.setText(f"🎛 Đã khóa luồng tùy chọn: [{self._exact_stream_spec}] — bấm '⬇ Thêm vào Hàng đợi tải'.")
+
+    def _add_to_queue_clicked(self):
+        urls = downloader.extract_urls_from_text(self.ed_url.text())
+        if not urls:
+            QMessageBox.information(self, "Chưa có liên kết", "Hãy dán liên kết cần tải vào ô địa chỉ.")
+            return
+        self._sync_cfg()
+        for idx, u in enumerate(urls):
+            info = self._last_analyzed if (idx == 0 and self._last_analyzed and self._last_analyzed.get("webpage_url") in (u, self._last_analyzed.get("webpage_url"))) else None
+            tid = f"dl_{int(time.time()*1000)}_{len(self.tasks)}"
+            self.tasks.append(downloader.DownloadTaskSpec(
+                task_id=tid,
+                url=u,
+                title=(info.get("title") if info else "") or u,
+                media_mode=self.cb_mode.currentData() or "video_mp4_h264",
+                quality_height=int(self.cb_quality.currentData() if self.cb_quality.currentData() is not None else 1080),
+                exact_format_spec=self._exact_stream_spec if idx == 0 else "",
+                audio_format=self.cb_audio_fmt.currentData() or "mp3",
+                save_dir=self.cfg.save_dir,
+                clip_start=self.ed_clip_s.text().strip(),
+                clip_end=self.ed_clip_e.text().strip(),
+                split_chapters=self.chk_chapters.isChecked(),
+                live_from_start=self.chk_live_start.isChecked(),
+                cookie_file=self._ext_cookie_path,
+                auto_action_after=self.cb_after.currentData() or "none",
+                video_id_key=(info.get("video_id_key") if info else "") or "",
+            ))
+        self.ed_url.clear()
+        self._exact_stream_spec = ""
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+        self._pump_queue()
+
+    def _pump_queue(self):
+        max_c = max(1, self.cfg.max_concurrent)
+        if len(self._active_threads) >= max_c:
+            return
+        for t in self.tasks:
+            if len(self._active_threads) >= max_c:
+                break
+            if t.status == "queued" and t.task_id not in self._active_threads:
+                t.status = "downloading"
+                th = _DownloadItemThread(t, self.cfg)
+                th.prog_sig.connect(self._on_task_prog)
+                th.done_sig.connect(self._on_task_done)
+                th.err_sig.connect(self._on_task_err)
+                self._active_threads[t.task_id] = th
+                th.start()
+        self._refresh_queue_table()
+
+    def _on_task_prog(self, tid: str, pct: float, spd: str):
+        for r, t in enumerate(self.tasks):
+            if t.task_id == tid:
+                t.progress = pct
+                t.speed_text = spd
+                if r < self.tbl_q.rowCount():
+                    self.tbl_q.item(r, 4).setText(f"{pct:.1f}%  ({spd})")
+                break
+
+    def _on_task_done(self, tid: str, saved_path: str):
+        self._active_threads.pop(tid, None)
+        done_task = None
+        for t in self.tasks:
+            if t.task_id == tid:
+                t.status = "done"
+                t.progress = 100.0
+                t.output_path = saved_path
+                done_task = t
+                break
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+
+        if done_task and saved_path and os.path.isfile(saved_path):
+            if done_task.auto_action_after == "dub":
+                self.send_to_dubber.emit(saved_path, True)
+            elif done_task.auto_action_after == "reup":
+                threading_reup = GenericTaskWorker(
+                    lambda log, progress, cancelled, p=saved_path: reup.render_standalone_reup(p, aspect_code="9:16", log=log)
+                )
+                threading_reup.start()
+                self._bg_reup = threading_reup
+
+        self._pump_queue()
+        if not self._active_threads and not any(x.status == "queued" for x in self.tasks):
+            if self.chk_shutdown.isChecked() and sys.platform == "win32":
+                res = QMessageBox.question(
+                    self, "Hàng đợi đã tải xong",
+                    "Tất cả lượt tải đã hoàn tất! Máy tính sẽ tắt sau 60 giây.\nBấm 'No' nếu bạn muốn hủy tắt máy.",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if res == QMessageBox.Yes:
+                    subprocess.Popen(["shutdown", "/s", "/t", "60"])
+
+    def _on_task_err(self, tid: str, err: str):
+        self._active_threads.pop(tid, None)
+        for t in self.tasks:
+            if t.task_id == tid:
+                t.status = "cancelled" if err == "CANCELLED" else "error"
+                t.error_msg = "" if err == "CANCELLED" else err
+                break
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+        self._pump_queue()
+
+    def _refresh_queue_table(self):
+        self.tbl_q.setRowCount(len(self.tasks))
+        status_map = {
+            "queued": "⏳ Đang chờ",
+            "downloading": "⬇ Đang tải...",
+            "done": "✅ Đã xong",
+            "error": "❌ Lỗi",
+            "cancelled": "⏹ Đã hủy",
+        }
+        for r, t in enumerate(self.tasks):
+            chk = QTableWidgetItem()
+            chk.setCheckState(Qt.Unchecked)
+            self.tbl_q.setItem(r, 0, chk)
+            self.tbl_q.setItem(r, 1, QTableWidgetItem(t.title or t.url))
+            self.tbl_q.setItem(r, 2, QTableWidgetItem(t.media_mode))
+            self.tbl_q.setItem(r, 3, QTableWidgetItem(status_map.get(t.status, t.status)))
+            prog_txt = f"{t.progress:.1f}% {t.speed_text}".strip() if t.status == "downloading" else (t.error_msg[:45] if t.status == "error" else f"{t.progress:.0f}%")
+            self.tbl_q.setItem(r, 4, QTableWidgetItem(prog_txt))
+            self.tbl_q.setItem(r, 5, QTableWidgetItem(t.output_path or ""))
+
+    def _selected_task_indices(self) -> List[int]:
+        ticked = [r for r in range(self.tbl_q.rowCount()) if self.tbl_q.item(r, 0) and self.tbl_q.item(r, 0).checkState() == Qt.Checked]
+        if ticked:
+            return ticked
+        cur = self.tbl_q.currentRow()
+        return [cur] if cur >= 0 else []
+
+    def _stop_selected(self, mode: str):
+        for r in self._selected_task_indices():
+            t = self.tasks[r]
+            th = self._active_threads.get(t.task_id)
+            if th:
+                th.request_stop(mode)
+            elif t.status == "queued":
+                t.status = "cancelled"
+        self._refresh_queue_table()
+
+    def _clear_finished(self):
+        self.tasks = [t for t in self.tasks if t.status in ("queued", "downloading")]
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+
+    def _open_row_file(self, r: int, _c: int):
+        if 0 <= r < len(self.tasks) and self.tasks[r].output_path:
+            _open_file_or_folder(self.tasks[r].output_path)
+
+    def _send_selected_to_dub(self):
+        for r in self._selected_task_indices():
+            p = self.tasks[r].output_path
+            if p and os.path.isfile(p):
+                self.send_to_dubber.emit(p, False)
+                return
+        QMessageBox.information(self, "Chưa có tệp", "Hãy chọn một mục đã tải xong để đẩy sang Lồng tiếng.")
+
+    def _reup_selected(self):
+        idxs = self._selected_task_indices()
+        files = [self.tasks[r].output_path for r in idxs if self.tasks[r].output_path and os.path.isfile(self.tasks[r].output_path)]
+        if not files:
+            QMessageBox.information(self, "Chưa có tệp", "Hãy chọn ít nhất 1 video đã tải xong để làm Re-up.")
+            return
+
+        def _job(log, progress, cancelled):
+            outs = []
+            for i, f in enumerate(files, 1):
+                if cancelled():
+                    raise InterruptedError()
+                outs.append(reup.render_standalone_reup(f, aspect_code="9:16", layout_code="blur_pad", log=log))
+                progress(i / len(files))
+            return outs
+
+        self._reup_w = GenericTaskWorker(_job)
+        self._reup_w.done_sig.connect(lambda outs: QMessageBox.information(self, "Hoàn tất Re-up", f"✅ Đã tạo {len(outs)} video Re-up 9:16:\n" + "\n".join(outs[:5])))
+        self._reup_w.err_sig.connect(lambda e: QMessageBox.warning(self, "Re-up", e))
+        self._reup_w.start()
+
+    def _view_task_log(self):
+        idxs = self._selected_task_indices()
+        if not idxs:
+            return
+        t = self.tasks[idxs[0]]
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Nhật ký tải: {t.title[:50]}")
+        dlg.resize(680, 420)
+        v = QVBoxLayout(dlg)
+        ed = QPlainTextEdit("\n".join(t.log_lines) or t.error_msg or "Chưa có nhật ký.")
+        ed.setReadOnly(True)
+        v.addWidget(ed)
+        dlg.exec()
+
+    def _save_thumbnail_only(self):
+        urls = downloader.extract_urls_from_text(self.ed_url.text())
+        if not urls:
+            QMessageBox.information(self, "Nhập liên kết", "Hãy dán liên kết video vào ô địa chỉ trước.")
+            return
+        self._sync_cfg()
+        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_best_thumbnail(urls[0], Path(self.cfg.save_dir), log=log))
+        w.done_sig.connect(lambda p: (_open_file_or_folder(p), QMessageBox.information(self, "Đã lưu ảnh bìa", f"Đã lưu ảnh bìa độ phân giải cao nhất:\n{p}")))
+        w.err_sig.connect(lambda e: QMessageBox.warning(self, "Lưu ảnh bìa", e))
+        self._thumb_w = w
+        w.start()
+
+    def _save_live_chat(self):
+        urls = downloader.extract_urls_from_text(self.ed_url.text())
+        if not urls:
+            QMessageBox.information(self, "Nhập liên kết", "Hãy dán liên kết buổi phát trực tiếp / công chiếu YouTube vào ô địa chỉ.")
+            return
+        flt, ok = QInputDialog.getText(self, "Lưu Live Chat", "Lọc theo từ khóa / Regex (để trống = lưu tất cả):")
+        if not ok:
+            return
+        self._sync_cfg()
+        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_live_chat(urls[0], Path(self.cfg.save_dir), filter_regex=flt, log=log))
+        w.done_sig.connect(lambda res: QMessageBox.information(self, "Đã lưu Live Chat", f"✅ Đã lưu {res[2]} tin nhắn ra Excel CSV & JSON:\n{res[0]}"))
+        w.err_sig.connect(lambda e: QMessageBox.warning(self, "Live Chat", e))
+        self._chat_w = w
+        w.start()
+
+    def _show_extension_guide(self):
+        ext_dir = Path(__file__).resolve().parent.parent / "browser_extension"
+        QApplication.clipboard().setText(str(ext_dir))
+        _open_file_or_folder(str(ext_dir))
+        QMessageBox.information(
+            self,
+            "🧩 Cài Tiện Ích Chrome / Edge / Brave (Chỉ 1 lần)",
+            f"Đường dẫn thư mục tiện ích đã được CHÉP SẴN vào Clipboard:\n{ext_dir}\n\n"
+            "Cách thêm vào trình duyệt:\n"
+            "1. Mở chrome://extensions (hoặc edge://extensions) và bật 'Chế độ nhà phát triển' (Developer mode).\n"
+            "2. Bấm 'Tải tiện ích đã giải nén' (Load unpacked) và dán (Ctrl+V) đường dẫn trên.\n"
+            "3. Từ nay trên bất kỳ trang video/bài đăng riêng tư nào, bấm nút tiện ích hoặc chuột phải chọn "
+            "'🎬 Tải & Dịch bằng Video Dubber Studio' là liên kết + cookie được gửi thẳng sang ứng dụng!",
+        )
+
+
+# =============================================================================
+# 3. CONTENT CREATION STUDIO TAB (`✂️ Studio Dựng AI` — Stage 3 Tools)
+# =============================================================================
+class ContentStudioTab(QWidget):
+    """Unified tab hosting Viral Shorts Clipper, Movie Recap, Text-Based Editor, Frame & Stem/Sub Tools."""
+
+    def __init__(self, get_ai_prefs: Callable[[], tuple[str, str]], parent=None):
+        super().__init__(parent)
+        self.get_ai_prefs = get_ai_prefs  # returns (ai_mode, offline_model_key)
+        self._worker: Optional[GenericTaskWorker] = None
+        self._shorts_video = ""
+        self._shorts_segs: List[dict] = []
+        self._shorts_clips: List[dict] = []
+        self._edit_video = ""
+        self._edit_rows: List[dict] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.addTab(self._build_shorts_ui(), "✂️ Cắt Clip Ngắn AI (Shorts / Reels / TikTok)")
+        self.sub_tabs.addTab(self._build_recap_ui(), "🎞 Tóm Tắt Phim AI (Movie Recap)")
+        self.sub_tabs.addTab(self._build_text_edit_ui(), "📝 Sửa Video Theo Lời Nói (Cắt lặng & từ đệm)")
+        self.sub_tabs.addTab(self._build_utility_tools_ui(), "🛠 Tách 3 Kênh Âm Thanh · Tách Ảnh GPU · Phụ Đề & Hashtag")
+        lay.addWidget(self.sub_tabs, 1)
+
+        prog_row = QHBoxLayout()
+        self.prog = QProgressBar()
+        self.prog.setRange(0, 100)
+        self.lbl_status = QLabel("Sẵn sàng.")
+        btn_stop = QPushButton("⏹ Dừng tác vụ")
+        btn_stop.clicked.connect(self._cancel_active)
+        prog_row.addWidget(self.lbl_status, 2)
+        prog_row.addWidget(self.prog, 2)
+        prog_row.addWidget(btn_stop)
+        lay.addLayout(prog_row)
+
+    def _cancel_active(self):
+        if self._worker:
+            self._worker.cancel()
+
+    def _run_bg(self, fn: Callable, on_done: Callable):
+        if self._worker and self._worker.isRunning():
+            QMessageBox.information(self, "Đang xử lý", "Một công cụ đang chạy, vui lòng đợi xong hoặc bấm Dừng.")
+            return
+        self.prog.setValue(2)
+        self.lbl_status.setText("⏳ Đang xử lý...")
+        w = GenericTaskWorker(fn)
+        w.log_sig.connect(lambda s: self.lbl_status.setText(s))
+        w.prog_sig.connect(lambda f: self.prog.setValue(int(min(100, f * 100))))
+        w.done_sig.connect(lambda res: (self.prog.setValue(100), self.lbl_status.setText("✅ Hoàn tất!"), on_done(res)))
+        w.err_sig.connect(lambda e: (self.lbl_status.setText(f"⚠ {e}"), QMessageBox.warning(self, "Thông báo", e)))
+        self._worker = w
+        w.start()
+
+    # ---- 3A: Viral Shorts Clipper ----
+    def _build_shorts_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        r1 = QHBoxLayout()
+        self.ed_sh_src = QLineEdit()
+        self.ed_sh_src.setPlaceholderText("Chọn tệp video dài trong máy hoặc dán liên kết YouTube/Facebook/TikTok...")
+        b_pick = QPushButton("📂 Chọn tệp...")
+        b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_sh_src))
+        self.cb_sh_dur = QComboBox()
+        self.cb_sh_dur.addItem("Ngắn gọn (15–30 giây)", "15-30")
+        self.cb_sh_dur.addItem("Tiêu chuẩn (30–60 giây)", "30-60")
+        self.cb_sh_dur.addItem("Chi tiết (60–90 giây)", "60-90")
+        self.cb_sh_dur.setCurrentIndex(1)
+        self.sp_sh_max = QSpinBox()
+        self.sp_sh_max.setRange(1, 10)
+        self.sp_sh_max.setValue(6)
+        b_find = QPushButton("🔍 AI Tìm Khoảnh Khắc Viral")
+        b_find.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_find.clicked.connect(self._shorts_find)
+        r1.addWidget(self.ed_sh_src, 1)
+        r1.addWidget(b_pick)
+        r1.addWidget(QLabel("Độ dài:"))
+        r1.addWidget(self.cb_sh_dur)
+        r1.addWidget(QLabel("Tối đa:"))
+        r1.addWidget(self.sp_sh_max)
+        r1.addWidget(b_find)
+        v.addLayout(r1)
+
+        self.tbl_shorts = QTableWidget(0, 6)
+        self.tbl_shorts.setHorizontalHeaderLabels(["Chọn", "Điểm Viral", "Bắt đầu (s)", "Kết thúc (s)", "Tiêu đề đề xuất (Sửa được)", "Lý do thu hút"])
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.tbl_shorts.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        v.addWidget(self.tbl_shorts, 1)
+
+        r2 = QHBoxLayout()
+        self.cb_sh_sub = QComboBox()
+        self.cb_sh_sub.addItem("🎤 In phụ đề Karaoke đổi màu từng chữ", "karaoke")
+        self.cb_sh_sub.addItem("📝 In phụ đề theo dòng chuẩn", "line")
+        self.cb_sh_sub.addItem("Không in phụ đề", "none")
+        self.chk_sh_916 = QCheckBox("📱 Đóng khung dọc 9:16 nền mờ (Shorts/Reels/TikTok)")
+        self.chk_sh_916.setChecked(True)
+        self.ed_sh_logo = QLineEdit()
+        self.ed_sh_logo.setPlaceholderText("Logo góc tùy chọn (.png)...")
+        b_logo = QPushButton("Logo...")
+        b_logo.clicked.connect(lambda: self._pick_img_into(self.ed_sh_logo))
+        b_cut = QPushButton("✂️ Xuất Các Clip Ngắn Đã Chọn")
+        b_cut.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 18px; border-radius:6px;")
+        b_cut.clicked.connect(self._shorts_export)
+
+        r2.addWidget(self.cb_sh_sub)
+        r2.addWidget(self.chk_sh_916)
+        r2.addWidget(self.ed_sh_logo, 1)
+        r2.addWidget(b_logo)
+        r2.addWidget(b_cut)
+        v.addLayout(r2)
+        return w
+
+    def _shorts_find(self):
+        src = self.ed_sh_src.text().strip()
+        if not src:
+            return
+        ai_m, off_k = self.get_ai_prefs()
+        dur_p = self.cb_sh_dur.currentData()
+        mx = int(self.sp_sh_max.value())
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.find_viral_clips(
+                src, duration_preset=dur_p, max_clips=mx, ai_mode=ai_m, offline_model_key=off_k,
+                log=log, progress=progress, cancelled=cancelled
+            ),
+            self._on_shorts_found,
+        )
+
+    def _on_shorts_found(self, res):
+        self._shorts_video, self._shorts_segs, self._shorts_clips = res
+        self.tbl_shorts.setRowCount(len(self._shorts_clips))
+        for r, c in enumerate(self._shorts_clips):
+            chk = QTableWidgetItem()
+            chk.setCheckState(Qt.Checked)
+            self.tbl_shorts.setItem(r, 0, chk)
+            self.tbl_shorts.setItem(r, 1, QTableWidgetItem(f"🔥 {c['score']}/100"))
+            self.tbl_shorts.setItem(r, 2, QTableWidgetItem(f"{c['start']:.2f}"))
+            self.tbl_shorts.setItem(r, 3, QTableWidgetItem(f"{c['end']:.2f}"))
+            self.tbl_shorts.setItem(r, 4, QTableWidgetItem(c["title"]))
+            self.tbl_shorts.setItem(r, 5, QTableWidgetItem(c["reason"]))
+
+    def _shorts_export(self):
+        if not self._shorts_video:
+            return
+        sel = []
+        for r in range(self.tbl_shorts.rowCount()):
+            if self.tbl_shorts.item(r, 0).checkState() == Qt.Checked:
+                sel.append({
+                    "start": float(self.tbl_shorts.item(r, 2).text()),
+                    "end": float(self.tbl_shorts.item(r, 3).text()),
+                    "title": self.tbl_shorts.item(r, 4).text().strip(),
+                })
+        if not sel:
+            return
+        sub_m = self.cb_sh_sub.currentData()
+        r916 = self.chk_sh_916.isChecked()
+        lg = self.ed_sh_logo.text().strip()
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.export_viral_clips(
+                self._shorts_video, self._shorts_segs, sel, burn_sub_mode=sub_m,
+                reup_916=r916, logo_path=lg, log=log, progress=progress, cancelled=cancelled
+            ),
+            lambda outs: (_open_file_or_folder(outs[0]), QMessageBox.information(self, "Đã cắt Clip Ngắn", f"✅ Đã lưu {len(outs)} clip viral!")),
+        )
+
+    # ---- 3B: Movie Recap ----
+    def _build_recap_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        r1 = QHBoxLayout()
+        self.ed_rc_src = QLineEdit()
+        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv) hoặc dán liên kết phim trực tuyến...")
+        b_pick = QPushButton("📂 Chọn phim...")
+        b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_rc_src))
+        self.sp_rc_min = QDoubleSpinBox()
+        self.sp_rc_min.setRange(1.0, 30.0)
+        self.sp_rc_min.setSingleStep(0.5)
+        self.sp_rc_min.setSuffix(" phút")
+        self.sp_rc_min.setValue(4.0)
+
+        self.cb_rc_lang = QComboBox()
+        for code, lobj in config.LANGUAGES.items():
+            self.cb_rc_lang.addItem(lobj.name, code)
+
+        self.cb_rc_voice = QComboBox()
+        self._populate_recap_voices()
+
+        b_go = QPushButton("🎬 Tạo Video Tóm Tắt Phim (Movie Recap)")
+        b_go.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_go.clicked.connect(self._recap_run)
+
+        r1.addWidget(self.ed_rc_src, 1)
+        r1.addWidget(b_pick)
+        r1.addWidget(QLabel("Độ dài tóm tắt:"))
+        r1.addWidget(self.sp_rc_min)
+        r1.addWidget(QLabel("Kể bằng:"))
+        r1.addWidget(self.cb_rc_lang)
+        r1.addWidget(self.cb_rc_voice)
+        r1.addWidget(b_go)
+        v.addLayout(r1)
+
+        self.txt_rc_story = QPlainTextEdit()
+        self.txt_rc_story.setReadOnly(True)
+        self.txt_rc_story.setPlaceholderText("Kịch bản tóm tắt từng phân đoạn kèm mốc cảnh trong phim sẽ hiển thị tại đây...")
+        v.addWidget(self.txt_rc_story, 1)
+        return w
+
+    def _populate_recap_voices(self):
+        self.cb_rc_voice.clear()
+        self.cb_rc_voice.addItem("👨 Giọng Nam Trầm Review Phim (OmniVoice)", "male_deep")
+        self.cb_rc_voice.addItem("👩 Giọng Nữ Truyền Cảm (OmniVoice)", "female_young")
+        for sv in voice_recorder.list_saved_voices():
+            self.cb_rc_voice.addItem(f"🎙 Giọng của tôi: {sv['name']}", f"myvoice:{sv['id']}")
+
+    def _recap_run(self):
+        src = self.ed_rc_src.text().strip()
+        if not src:
+            return
+        ai_m, off_k = self.get_ai_prefs()
+        mins = float(self.sp_rc_min.value())
+        lang = self.cb_rc_lang.currentData() or "vi"
+        v_id = self.cb_rc_voice.currentData() or "male_deep"
+        eng = "omnivoice" if omnivoice_tts.is_omnivoice_available() else "edge"
+
+        def _done(res):
+            out_p, chs = res
+            story = "\n\n".join(
+                f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s]  {c['narration']}"
+                for c in chs
+            )
+            self.txt_rc_story.setPlainText(story)
+            _open_file_or_folder(out_p)
+            QMessageBox.information(self, "Hoàn tất Tóm tắt phim", f"✅ Đã xuất video tóm tắt phim:\n{out_p}")
+
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.create_movie_recap(
+                src, target_minutes=mins, narrate_lang=lang, tts_engine_name=eng,
+                voice_preset_or_id=v_id, ai_mode=ai_m, offline_model_key=off_k,
+                log=log, progress=progress, cancelled=cancelled
+            ),
+            _done,
+        )
+
+    # ---- 3C: Text-Based Video Editor ----
+    def _build_text_edit_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        r1 = QHBoxLayout()
+        self.ed_te_src = QLineEdit()
+        self.ed_te_src.setPlaceholderText("Chọn video bài giảng, podcast, phỏng vấn hoặc dán liên kết...")
+        b_pick = QPushButton("📂 Chọn video...")
+        b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_te_src))
+        b_read = QPushButton("📖 Đọc lời nói trong video")
+        b_read.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_read.clicked.connect(self._te_load)
+        r1.addWidget(self.ed_te_src, 1)
+        r1.addWidget(b_pick)
+        r1.addWidget(b_read)
+        v.addLayout(r1)
+
+        self.tbl_te = QTableWidget(0, 4)
+        self.tbl_te.setHorizontalHeaderLabels(["Giữ lại", "Bắt đầu (s)", "Độ dài (s)", "Nội dung lời nói (Bỏ tích để cắt bỏ câu đó)"])
+        self.tbl_te.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_te.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_te.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_te.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_te.itemChanged.connect(self._te_recalc_summary)
+        v.addWidget(self.tbl_te, 1)
+
+        r2 = QHBoxLayout()
+        self.chk_te_sil = QCheckBox("Cắt khoảng lặng dài hơn:")
+        self.chk_te_sil.setChecked(True)
+        self.sp_te_sil = QDoubleSpinBox()
+        self.sp_te_sil.setRange(0.5, 5.0)
+        self.sp_te_sil.setSingleStep(0.2)
+        self.sp_te_sil.setSuffix(" giây")
+        self.sp_te_sil.setValue(1.2)
+        self.chk_te_filler = QCheckBox("🧹 Tự cắt từ đệm (ờ, ừm, uh, um)")
+        self.chk_te_filler.setChecked(True)
+        self.cb_te_sub = QComboBox()
+        self.cb_te_sub.addItem("Không in phụ đề", "none")
+        self.cb_te_sub.addItem("🎤 In phụ đề Karaoke", "karaoke")
+        self.cb_te_sub.addItem("📝 In phụ đề dòng chuẩn", "line")
+        self.chk_te_srt = QCheckBox("Lưu kèm file .srt")
+        self.lbl_te_sum = QLabel("Chưa nạp video.")
+        b_render = QPushButton("🎬 Làm Video Mới Đã Cắt Gọn")
+        b_render.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_render.clicked.connect(self._te_render)
+
+        r2.addWidget(self.chk_te_sil)
+        r2.addWidget(self.sp_te_sil)
+        r2.addWidget(self.chk_te_filler)
+        r2.addWidget(self.cb_te_sub)
+        r2.addWidget(self.chk_te_srt)
+        r2.addWidget(self.lbl_te_sum, 1)
+        r2.addWidget(b_render)
+        v.addLayout(r2)
+        return w
+
+    def _te_load(self):
+        src = self.ed_te_src.text().strip()
+        if not src:
+            return
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.transcribe_for_text_edit(src, log=log, progress=progress, cancelled=cancelled),
+            self._on_te_loaded,
+        )
+
+    def _on_te_loaded(self, res):
+        self._edit_video, self._edit_rows = res
+        self.tbl_te.blockSignals(True)
+        self.tbl_te.setRowCount(len(self._edit_rows))
+        for r, row in enumerate(self._edit_rows):
+            chk = QTableWidgetItem()
+            chk.setCheckState(Qt.Checked if row.get("keep", True) else Qt.Unchecked)
+            self.tbl_te.setItem(r, 0, chk)
+            self.tbl_te.setItem(r, 1, QTableWidgetItem(f"{row['start']:.2f}"))
+            self.tbl_te.setItem(r, 2, QTableWidgetItem(f"{row['end'] - row['start']:.2f}"))
+            tag = " [Từ đệm]" if row.get("is_filler") else ""
+            self.tbl_te.setItem(r, 3, QTableWidgetItem(row["text"] + tag))
+        self.tbl_te.blockSignals(False)
+        self._te_recalc_summary()
+
+    def _te_recalc_summary(self):
+        if not self._edit_rows:
+            return
+        kept_n = 0
+        kept_sec = 0.0
+        for r in range(self.tbl_te.rowCount()):
+            keep = self.tbl_te.item(r, 0).checkState() == Qt.Checked
+            self._edit_rows[r]["keep"] = keep
+            if keep:
+                kept_n += 1
+                kept_sec += max(0.0, self._edit_rows[r]["end"] - self._edit_rows[r]["start"])
+        self.lbl_te_sum.setText(f"Giữ {kept_n}/{len(self._edit_rows)} câu (~{kept_sec:.1f}s)")
+
+    def _te_render(self):
+        if not self._edit_video or not self._edit_rows:
+            return
+        sil = float(self.sp_te_sil.value()) if self.chk_te_sil.isChecked() else 0.0
+        fil = self.chk_te_filler.isChecked()
+        sub_m = self.cb_te_sub.currentData()
+        sv_srt = self.chk_te_srt.isChecked()
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.render_text_edited_video(
+                self._edit_video, self._edit_rows, cut_silence_over_sec=sil,
+                remove_fillers=fil, burn_sub_mode=sub_m, save_srt=sv_srt,
+                log=log, progress=progress, cancelled=cancelled
+            ),
+            lambda out_p: (_open_file_or_folder(out_p), QMessageBox.information(self, "Đã sửa video", f"✅ Đã tạo video mới:\n{out_p}")),
+        )
+
+    # ---- 3D: 3-Stem Audio, GPU Frame Extractor & Subtitle/Hashtag Tools ----
+    def _build_utility_tools_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        # Box 1: 3-Stem Audio Separator
+        b1 = QGroupBox("🎵 Tách Giọng Nói · Nhạc Nền · Hiệu Ứng Âm Thanh SFX (BandIt v2 AI — Xuất 3 Tệp Riêng)")
+        f1 = QHBoxLayout(b1)
+        self.ed_st_src = QLineEdit()
+        self.ed_st_src.setPlaceholderText("Chọn tệp video/nhạc trong máy hoặc dán liên kết...")
+        bp1 = QPushButton("📂 Chọn tệp...")
+        bp1.clicked.connect(lambda: self._pick_file_into(self.ed_st_src))
+        self.cb_st_fmt = QComboBox()
+        for fmt in ("wav", "mp3", "m4a", "flac"):
+            self.cb_st_fmt.addItem(fmt.upper(), fmt)
+        b_run1 = QPushButton("🎵 Tách thành 3 Tệp (Speech / Music / SFX)")
+        b_run1.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_run1.clicked.connect(self._run_3stems)
+        f1.addWidget(self.ed_st_src, 1)
+        f1.addWidget(bp1)
+        f1.addWidget(self.cb_st_fmt)
+        f1.addWidget(b_run1)
+        v.addWidget(b1)
+
+        # Box 2: GPU Frame Extractor
+        b2 = QGroupBox("🖼 Tách Khung Hình Từ Video Trên GPU (Theo Giây / Chuyển Cảnh / Lưới Ảnh Tổng Hợp)")
+        f2 = QHBoxLayout(b2)
+        self.ed_fr_src = QLineEdit()
+        self.ed_fr_src.setPlaceholderText("Chọn video hoặc dán liên kết...")
+        bp2 = QPushButton("📂 Chọn tệp...")
+        bp2.clicked.connect(lambda: self._pick_file_into(self.ed_fr_src))
+        self.cb_fr_mode = QComboBox()
+        self.cb_fr_mode.addItem("Mỗi N giây 1 ảnh", "every_n_sec")
+        self.cb_fr_mode.addItem("Tự động mỗi khi Chuyển cảnh", "scene_change")
+        self.cb_fr_mode.addItem("Chia đều đúng N ảnh", "even_count")
+        self.sp_fr_val = QSpinBox()
+        self.sp_fr_val.setRange(1, 300)
+        self.sp_fr_val.setValue(5)
+        self.cb_fr_fmt = QComboBox()
+        for ext in ("jpg", "png", "webp"):
+            self.cb_fr_fmt.addItem(ext.upper(), ext)
+        self.chk_fr_grid = QCheckBox("Tạo thêm ảnh lưới tổng hợp")
+        self.chk_fr_grid.setChecked(True)
+        b_run2 = QPushButton("🖼 Xuất Hình Ảnh")
+        b_run2.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_run2.clicked.connect(self._run_frames)
+        f2.addWidget(self.ed_fr_src, 1)
+        f2.addWidget(bp2)
+        f2.addWidget(self.cb_fr_mode)
+        f2.addWidget(self.sp_fr_val)
+        f2.addWidget(self.cb_fr_fmt)
+        f2.addWidget(self.chk_fr_grid)
+        f2.addWidget(b_run2)
+        v.addWidget(b2)
+
+        # Box 3: Subtitle Extractor (SRT/VTT/ASS/LRC/Bilingual/Karaoke) & Hashtag/Summary
+        b3 = QGroupBox("📄 Trích Xuất Phụ Đề (Đơn Ngữ · Song Ngữ · Karaoke MP4) & Viết Hashtag / Mô Tả / Tóm Tắt")
+        v3 = QVBoxLayout(b3)
+        f3 = QHBoxLayout()
+        self.ed_sb_src = QLineEdit()
+        self.ed_sb_src.setPlaceholderText("Chọn tệp video/nhạc hoặc dán liên kết...")
+        bp3 = QPushButton("📂 Chọn tệp...")
+        bp3.clicked.connect(lambda: self._pick_file_into(self.ed_sb_src))
+        self.cb_sb_fmt = QComboBox()
+        for lbl, code in [
+            ("SRT (.srt)", "srt"),
+            ("WebVTT (.vtt)", "vtt"),
+            ("ASS (.ass)", "ass"),
+            ("Lời bài hát LRC (.lrc)", "lrc"),
+            ("🎤 Xuất Video Phụ Đề Karaoke (.karaoke.mp4)", "karaoke_mp4"),
+        ]:
+            self.cb_sb_fmt.addItem(lbl, code)
+        self.cb_sb_lang = QComboBox()
+        self.cb_sb_lang.addItem("Giữ nguyên ngôn ngữ nói gốc", "")
+        for code, lobj in config.LANGUAGES.items():
+            self.cb_sb_lang.addItem(f"Dịch sang {lobj.name}", code)
+        self.chk_sb_bi = QCheckBox("🌐 Song ngữ 2 dòng")
+
+        b_run_sub = QPushButton("📄 Xuất Phụ Đề")
+        b_run_sub.clicked.connect(self._run_sub_extract)
+        b_run_sum = QPushButton("#️⃣ Tạo Hashtag, Mô Tả & Tóm Tắt AI")
+        b_run_sum.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_run_sum.clicked.connect(self._run_summary_hashtag)
+
+        f3.addWidget(self.ed_sb_src, 1)
+        f3.addWidget(bp3)
+        f3.addWidget(self.cb_sb_fmt)
+        f3.addWidget(self.cb_sb_lang)
+        f3.addWidget(self.chk_sb_bi)
+        f3.addWidget(b_run_sub)
+        f3.addWidget(b_run_sum)
+        v3.addLayout(f3)
+
+        self.txt_sum_out = QPlainTextEdit()
+        self.txt_sum_out.setPlaceholderText("Kết quả Tóm tắt ý chính, Mô tả đăng kênh và bộ Hashtag sẽ hiện tại đây để bạn sao chép...")
+        v3.addWidget(self.txt_sum_out, 1)
+        v.addWidget(b3, 1)
+        return w
+
+    def _run_3stems(self):
+        src = self.ed_st_src.text().strip()
+        if not src:
+            return
+        fmt = self.cb_st_fmt.currentData()
+
+        def _job(log, progress, cancelled):
+            local_v, _ = content_tools.resolve_input_media(src, log=log, cancelled=cancelled)
+            out_dir = str(Path(local_v).parent / f"{Path(local_v).stem}_3Stems")
+            return bandit_sep.export_3stems_files(local_v, out_dir, fmt=fmt, log=log, progress=progress, cancelled=cancelled)
+
+        self._run_bg(_job, lambda paths: (_open_file_or_folder(paths["speech"]), QMessageBox.information(self, "Đã tách 3 kênh", "✅ Đã xuất riêng Lời nói, Nhạc nền và Hiệu ứng SFX!")))
+
+    def _run_frames(self):
+        src = self.ed_fr_src.text().strip()
+        if not src:
+            return
+        md = self.cb_fr_mode.currentData()
+        val = int(self.sp_fr_val.value())
+        ext = self.cb_fr_fmt.currentData()
+        grd = self.chk_fr_grid.isChecked()
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.extract_video_frames(
+                src, mode=md, interval_sec=float(val), even_count=val,
+                img_format=ext, make_contact_grid=grd, log=log, cancelled=cancelled
+            ),
+            lambda res: (_open_file_or_folder(res[0]), QMessageBox.information(self, "Tách ảnh hoàn tất", f"✅ Đã lưu {res[1]} khung hình vào:\n{res[0]}")),
+        )
+
+    def _run_sub_extract(self):
+        src = self.ed_sb_src.text().strip()
+        if not src:
+            return
+        ai_m, off_k = self.get_ai_prefs()
+        fmt = self.cb_sb_fmt.currentData()
+        tr = self.cb_sb_lang.currentData() or ""
+        bi = self.chk_sb_bi.isChecked()
+        self._run_bg(
+            lambda log, progress, cancelled: content_tools.extract_subtitles_tool(
+                src, out_format=fmt, translate_to=tr, bilingual=bi,
+                ai_mode=ai_m, offline_model_key=off_k, log=log, progress=progress, cancelled=cancelled
+            ),
+            lambda out_f: (_open_file_or_folder(out_f), QMessageBox.information(self, "Đã xuất phụ đề", f"✅ Đã lưu:\n{out_f}")),
+        )
+
+    def _run_summary_hashtag(self):
+        src = self.ed_sb_src.text().strip()
+        if not src:
+            return
+        ai_m, off_k = self.get_ai_prefs()
+        tgt = self.cb_sb_lang.currentData() or "vi"
+
+        def _job(log, progress, cancelled):
+            local_v, title = content_tools.resolve_input_media(src, log=log, cancelled=cancelled)
+            segs, _ = content_tools._transcribe_cached(local_v, log=log, progress=progress)
+            txt = " ".join(s["text"] for s in segs)
+            meta = llm_engine.generate_post_metadata(title, txt, target_lang=tgt, ai_mode=ai_m, offline_model_key=off_k, log=log)
+            out_txt = Path(local_v).with_suffix(".summary.txt")
+            formatted = (
+                f"📌 TIÊU ĐỀ ĐỀ XUẤT:\n{meta['title']}\n\n"
+                f"#️⃣ HASHTAG:\n{meta['hashtags']}\n\n"
+                f"📝 MÔ TẢ BÀI ĐĂNG:\n{meta['description']}\n\n"
+                f"📖 TÓM TẮT NỘI DUNG CHÍNH:\n{meta['summary']}\n"
+            )
+            out_txt.write_text(formatted, encoding="utf-8")
+            return formatted, str(out_txt)
+
+        self._run_bg(_job, lambda res: self.txt_sum_out.setPlainText(res[0] + f"\n(Đã lưu tệp: {res[1]})"))
+
+    def _pick_file_into(self, line_edit: QLineEdit):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn tệp Media", "", "Media (*.mp4 *.mkv *.mov *.avi *.webm *.mp3 *.wav *.m4a *.flac);;All (*.*)")
+        if p:
+            line_edit.setText(p)
+
+    def _pick_img_into(self, line_edit: QLineEdit):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn ảnh Logo", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        if p:
+            line_edit.setText(p)
+
+
+# =============================================================================
+# 4. MULTI-CHANNEL SOCIAL ECOSYSTEM TAB (`🌐 Đa Kênh & Săn Trend` — Stage 4)
+# =============================================================================
+class SocialEcosystemTab(QWidget):
+    """Trending Hunter, Multi-Account Login, Video Uploader, Media Library & Channel Statistics."""
+    enqueue_download_urls = Signal(list, str)  # (urls, auto_action_after)
+    send_to_dubber = Signal(str, bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._worker: Optional[GenericTaskWorker] = None
+        self._trending_items: List[dict] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.addTab(self._build_trending_ui(), "🔥 Săn Video Nổi Bật (Trending)")
+        self.sub_tabs.addTab(self._build_accounts_ui(), "🔐 Đăng Nhập Đa Tài Khoản")
+        self.sub_tabs.addTab(self._build_upload_ui(), "📤 Đăng Video & Video Đã Đăng")
+        self.sub_tabs.addTab(self._build_library_stats_ui(), "📚 Thư Viện & 📊 Thống Kê Kênh")
+        lay.addWidget(self.sub_tabs, 1)
+
+        self.lbl_info = QLabel("Sẵn sàng.")
+        lay.addWidget(self.lbl_info)
+
+    def _run_bg(self, fn: Callable, on_done: Callable):
+        if self._worker and self._worker.isRunning():
+            return
+        self.lbl_info.setText("⏳ Đang thực hiện...")
+        w = GenericTaskWorker(fn)
+        w.log_sig.connect(lambda s: self.lbl_info.setText(s))
+        w.done_sig.connect(lambda r: (self.lbl_info.setText("✅ Hoàn tất!"), on_done(r)))
+        w.err_sig.connect(lambda e: (self.lbl_info.setText(f"⚠ {e}"), QMessageBox.warning(self, "Đa Kênh", e)))
+        self._worker = w
+        w.start()
+
+    # ---- 4A: Trending Hunter ----
+    def _build_trending_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        r1 = QHBoxLayout()
+        self.cb_tr_plat = QComboBox()
+        for k in ("youtube", "tiktok", "bilibili", "douyin", "facebook", "instagram"):
+            self.cb_tr_plat.addItem(social_hub.PLATFORMS[k]["label"], k)
+        self.ed_tr_q = QLineEdit()
+        self.ed_tr_q.setPlaceholderText("Từ khóa / Mã quốc gia (VN, US, JP, KR) / Hashtag / Link Fanpage Facebook...")
+        b_fb_add = QPushButton("+ Lưu Fanpage FB")
+        b_fb_add.clicked.connect(self._add_fb_page)
+
+        self.sp_tr_views = QSpinBox()
+        self.sp_tr_views.setRange(0, 50_000_000)
+        self.sp_tr_views.setSingleStep(10_000)
+        self.sp_tr_views.setPrefix("View >= ")
+        self.sp_tr_likes = QSpinBox()
+        self.sp_tr_likes.setRange(0, 5_000_000)
+        self.sp_tr_likes.setSingleStep(1_000)
+        self.sp_tr_likes.setPrefix("Like >= ")
+
+        self.cb_tr_sort = QComboBox()
+        self.cb_tr_sort.addItem("Xem nhiều nhất", "views")
+        self.cb_tr_sort.addItem("Thích nhiều nhất", "likes")
+        self.cb_tr_sort.addItem("Mới nhất", "newest")
+
+        b_search = QPushButton("🔍 Quét Video Thịnh Hành")
+        b_search.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_search.clicked.connect(self._scan_trending)
+
+        r1.addWidget(self.cb_tr_plat)
+        r1.addWidget(self.ed_tr_q, 1)
+        r1.addWidget(b_fb_add)
+        r1.addWidget(self.sp_tr_views)
+        r1.addWidget(self.sp_tr_likes)
+        r1.addWidget(self.cb_tr_sort)
+        r1.addWidget(b_search)
+        v.addLayout(r1)
+
+        self.tbl_tr = QTableWidget(0, 7)
+        self.tbl_tr.setHorizontalHeaderLabels(["Tick", "Nền tảng", "Tiêu đề video", "Kênh đăng", "👁 Lượt xem", "❤️ Lượt thích", "⏱ Độ dài"])
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.tbl_tr.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.tbl_tr.cellDoubleClicked.connect(lambda r, _c: webbrowser.open(self._trending_items[r]["url"]) if 0 <= r < len(self._trending_items) else None)
+        v.addWidget(self.tbl_tr, 1)
+
+        r2 = QHBoxLayout()
+        b_dl = QPushButton("⬇ Tải các video đã tích")
+        b_dl.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_dl.clicked.connect(lambda: self._queue_trending("none"))
+        b_dl_dub = QPushButton("🎙 Tải & Tự động Dịch + Lồng tiếng")
+        b_dl_dub.clicked.connect(lambda: self._queue_trending("dub"))
+        b_dl_reup = QPushButton("📱 Tải & Tự động làm Re-up 9:16")
+        b_dl_reup.clicked.connect(lambda: self._queue_trending("reup"))
+        r2.addWidget(b_dl)
+        r2.addWidget(b_dl_dub)
+        r2.addWidget(b_dl_reup)
+        r2.addStretch(1)
+        v.addLayout(r2)
+        return w
+
+    def _add_fb_page(self):
+        u = self.ed_tr_q.text().strip()
+        if not u:
+            return
+        pages = social_hub.list_tracked_fb_pages()
+        if u not in pages:
+            pages.append(u)
+            social_hub.save_tracked_fb_pages(pages)
+            QMessageBox.information(self, "Đã thêm Fanpage", f"Đã lưu Trang Facebook vào danh sách theo dõi ({len(pages)} trang).")
+
+    def _scan_trending(self):
+        plat = self.cb_tr_plat.currentData()
+        q = self.ed_tr_q.text().strip()
+        mv = int(self.sp_tr_views.value())
+        ml = int(self.sp_tr_likes.value())
+        sb = self.cb_tr_sort.currentData()
+        self._run_bg(
+            lambda log, progress, cancelled: social_hub.discover_trending_videos(
+                platform=plat, query_or_category=q, min_views=mv, min_likes=ml, sort_by=sb, log=log, cancelled=cancelled
+            ),
+            self._populate_trending,
+        )
+
+    def _populate_trending(self, items: List[dict]):
+        self._trending_items = items
+        self.tbl_tr.setRowCount(len(items))
+        for r, it in enumerate(items):
+            chk = QTableWidgetItem()
+            chk.setCheckState(Qt.Unchecked)
+            self.tbl_tr.setItem(r, 0, chk)
+            self.tbl_tr.setItem(r, 1, QTableWidgetItem(it["platform"]))
+            self.tbl_tr.setItem(r, 2, QTableWidgetItem(it["title"]))
+            self.tbl_tr.setItem(r, 3, QTableWidgetItem(it["uploader"]))
+            self.tbl_tr.setItem(r, 4, QTableWidgetItem(f"{it['views']:,}"))
+            self.tbl_tr.setItem(r, 5, QTableWidgetItem(f"{it['likes']:,}"))
+            d = int(it.get("duration") or 0)
+            self.tbl_tr.setItem(r, 6, QTableWidgetItem(f"{d//60}:{d%60:02d}"))
+
+    def _queue_trending(self, action: str):
+        urls = [
+            self._trending_items[r]["url"]
+            for r in range(self.tbl_tr.rowCount())
+            if self.tbl_tr.item(r, 0).checkState() == Qt.Checked
+        ]
+        if not urls and self.tbl_tr.currentRow() >= 0:
+            urls = [self._trending_items[self.tbl_tr.currentRow()]["url"]]
+        if not urls:
+            QMessageBox.information(self, "Chọn video", "Hãy tích chọn ít nhất 1 video nổi bật trong bảng.")
+            return
+        self.enqueue_download_urls.emit(urls, action)
+
+    # ---- 4B: Multi-Account Browser Sign-In ----
+    def _build_accounts_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        tip = QLabel(
+            "🔐 Đăng nhập vào YouTube, TikTok, Facebook, Instagram, Douyin, Bilibili trong cửa sổ trình duyệt cô lập riêng "
+            "(KHÔNG đụng chạm tới trình duyệt cá nhân của bạn). Hỗ trợ đăng nhập NHIỀU tài khoản trên cùng 1 trang để tải bài riêng tư, vượt xác minh bot và đăng bài!"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("background:#eff6ff; color:#1e40af; border:1px solid #bfdbfe; border-radius:6px; padding:8px;")
+        v.addWidget(tip)
+
+        r1 = QHBoxLayout()
+        self.cb_acc_plat = QComboBox()
+        for k, pinfo in social_hub.PLATFORMS.items():
+            self.cb_acc_plat.addItem(pinfo["label"], k)
+        self.ed_acc_name = QLineEdit()
+        self.ed_acc_name.setPlaceholderText("Ghi chú tên kênh/tài khoản (VD: Kênh Phim Chính, @tiktok_2)...")
+        b_login = QPushButton("🌐 Thêm tài khoản (Mở trình duyệt riêng)...")
+        b_login.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_login.clicked.connect(self._signin_new_account)
+
+        b_cookie = QPushButton("📄 Nhập từ file cookies.txt...")
+        b_cookie.clicked.connect(self._import_cookie_account)
+
+        r1.addWidget(QLabel("Nền tảng:"))
+        r1.addWidget(self.cb_acc_plat)
+        r1.addWidget(self.ed_acc_name, 1)
+        r1.addWidget(b_login)
+        r1.addWidget(b_cookie)
+        v.addLayout(r1)
+
+        self.tbl_acc = QTableWidget(0, 4)
+        self.tbl_acc.setHorizontalHeaderLabels(["Tài khoản đã đăng nhập", "Mặc định", "Trạng thái phiên", "Tệp Cookie"])
+        self.tbl_acc.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tbl_acc.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_acc.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_acc.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        v.addWidget(self.tbl_acc, 1)
+
+        r2 = QHBoxLayout()
+        b_def = QPushButton("⭐ Đặt làm mặc định cho trang này")
+        b_def.clicked.connect(self._set_acc_default)
+        b_relogin = QPushButton("🔄 Đăng nhập lại (Làm mới phiên)")
+        b_relogin.clicked.connect(self._relogin_acc)
+        b_rm = QPushButton("🗑 Xóa tài khoản chọn")
+        b_rm.clicked.connect(self._remove_acc)
+        r2.addWidget(b_def)
+        r2.addWidget(b_relogin)
+        r2.addWidget(b_rm)
+        r2.addStretch(1)
+        v.addLayout(r2)
+        self._refresh_accounts_ui()
+        return w
+
+    def _signin_new_account(self):
+        plat = self.cb_acc_plat.currentData()
+        lbl = self.ed_acc_name.text().strip()
+        self._run_bg(
+            lambda log, progress, cancelled: social_hub.interactive_browser_signin(plat, lbl, log=log),
+            lambda _e: (self.ed_acc_name.clear(), self._refresh_accounts_ui()),
+        )
+
+    def _import_cookie_account(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn tệp Netscape cookies.txt", "", "Cookies (*.txt);;All (*.*)")
+        if not p:
+            return
+        social_hub.import_cookie_txt_account(self.cb_acc_plat.currentData(), self.ed_acc_name.text().strip(), p)
+        self._refresh_accounts_ui()
+
+    def _set_acc_default(self):
+        r = self.tbl_acc.currentRow()
+        accs = social_hub.list_accounts()
+        if 0 <= r < len(accs):
+            social_hub.set_default_account(accs[r]["id"])
+            self._refresh_accounts_ui()
+
+    def _relogin_acc(self):
+        r = self.tbl_acc.currentRow()
+        accs = social_hub.list_accounts()
+        if 0 <= r < len(accs):
+            a = accs[r]
+            self._run_bg(
+                lambda log, progress, cancelled: social_hub.interactive_browser_signin(a["platform"], "", existing_acc_id=a["id"], log=log),
+                lambda _e: self._refresh_accounts_ui(),
+            )
+
+    def _remove_acc(self):
+        r = self.tbl_acc.currentRow()
+        accs = social_hub.list_accounts()
+        if 0 <= r < len(accs):
+            if QMessageBox.question(self, "Xóa tài khoản", f"Xóa phiên đăng nhập '{accs[r]['display_name']}'?") == QMessageBox.Yes:
+                social_hub.remove_account(accs[r]["id"])
+                self._refresh_accounts_ui()
+
+    def _refresh_accounts_ui(self):
+        accs = social_hub.list_accounts()
+        self.tbl_acc.setRowCount(len(accs))
+        for r, a in enumerate(accs):
+            it_n = QTableWidgetItem(a["display_name"])
+            if a.get("needs_relogin"):
+                it_n.setForeground(QColor("#dc2626"))
+            self.tbl_acc.setItem(r, 0, it_n)
+            self.tbl_acc.setItem(r, 1, QTableWidgetItem("⭐ Mặc định" if a.get("is_default") else ""))
+            self.tbl_acc.setItem(r, 2, QTableWidgetItem("⚠ Cần đăng nhập lại" if a.get("needs_relogin") else "✅ Đang hoạt động"))
+            self.tbl_acc.setItem(r, 3, QTableWidgetItem(a.get("cookie_file", "")))
+        if hasattr(self, "cb_up_acc"):
+            self._refresh_upload_accounts()
+
+    # ---- 4C: Upload & Posted Videos ----
+    def _build_upload_ui(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        up_box = QGroupBox("📤 Đăng Video Lên YouTube / Facebook Reels / TikTok")
+        uf = QFormLayout(up_box)
+        r_f = QHBoxLayout()
+        self.ed_up_file = QLineEdit()
+        self.ed_up_file.setPlaceholderText("Chọn tệp video (.mp4) cần đăng lên kênh...")
+        b_pf = QPushButton("📂 Chọn video...")
+        b_pf.clicked.connect(self._pick_upload_video)
+        r_f.addWidget(self.ed_up_file, 1)
+        r_f.addWidget(b_pf)
+        uf.addRow("Tệp video:", r_f)
+
+        r_a = QHBoxLayout()
+        self.cb_up_acc = QComboBox()
+        self._refresh_upload_accounts()
+        self.ed_up_title = QLineEdit()
+        self.ed_up_title.setPlaceholderText("Tiêu đề bài đăng...")
+        r_a.addWidget(QLabel("Tài khoản nhận:"))
+        r_a.addWidget(self.cb_up_acc, 1)
+        r_a.addWidget(QLabel("Tiêu đề:"))
+        r_a.addWidget(self.ed_up_title, 2)
+        uf.addRow("Nơi đăng:", r_a)
+
+        r_d = QHBoxLayout()
+        self.ed_up_desc = QLineEdit()
+        self.ed_up_desc.setPlaceholderText("Mô tả & #hashtag (tự động điền nếu cạnh video có file .post.txt)...")
+        b_post = QPushButton("🚀 Mở Trình Đăng & Tự Nạp Tệp Video")
+        b_post.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_post.clicked.connect(self._start_upload_job)
+        r_d.addWidget(self.ed_up_desc, 1)
+        r_d.addWidget(b_post)
+        uf.addRow("Mô tả / Tag:", r_d)
+        v.addWidget(up_box)
+
+        hist_box = QGroupBox("📜 Danh sách Video Đã Đăng Từ Ứng Dụng")
+        hv = QVBoxLayout(hist_box)
+        flt_r = QHBoxLayout()
+        self.ed_post_search = QLineEdit()
+        self.ed_post_search.setPlaceholderText("🔍 Tìm theo tiêu đề, tài khoản hoặc tên tệp...")
+        self.ed_post_search.textChanged.connect(self._refresh_posted_table)
+        self.chk_hide_missing = QCheckBox("Ẩn bài có tệp gốc đã xóa khỏi máy")
+        self.chk_hide_missing.stateChanged.connect(self._refresh_posted_table)
+        flt_r.addWidget(self.ed_post_search, 1)
+        flt_r.addWidget(self.chk_hide_missing)
+        hv.addLayout(flt_r)
+
+        self.tbl_posted = QTableWidget(0, 4)
+        self.tbl_posted.setHorizontalHeaderLabels(["Tài khoản / Trang", "Tiêu đề bài đăng", "Liên kết bài đăng", "Tệp trên máy"])
+        self.tbl_posted.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        hv.addWidget(self.tbl_posted, 1)
+
+        pb_r = QHBoxLayout()
+        b_open_post = QPushButton("🌐 Mở bài đăng")
+        b_open_post.clicked.connect(self._open_posted_url)
+        b_copy_post = QPushButton("📋 Sao chép liên kết")
+        b_copy_post.clicked.connect(self._copy_posted_url)
+        b_cross = QPushButton("🔁 Đăng tiếp lên tài khoản khác...")
+        b_cross.clicked.connect(self._crosspost_selected)
+        pb_r.addWidget(b_open_post)
+        pb_r.addWidget(b_copy_post)
+        pb_r.addWidget(b_cross)
+        pb_r.addStretch(1)
+        hv.addLayout(pb_r)
+        v.addWidget(hist_box, 1)
+        self._refresh_posted_table()
+        return w
+
+    def _refresh_upload_accounts(self):
+        if not hasattr(self, "cb_up_acc"):
+            return
+        self.cb_up_acc.clear()
+        for a in social_hub.list_accounts():
+            self.cb_up_acc.addItem(a["display_name"], a)
+
+    def _pick_upload_video(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn video đăng kênh", "", "Video (*.mp4 *.mov *.mkv)")
+        if not p:
+            return
+        self.ed_up_file.setText(p)
+        vp = Path(p)
+        if not self.ed_up_title.text().strip():
+            self.ed_up_title.setText(vp.stem)
+        post_txt = vp.with_suffix(".post.txt")
+        if post_txt.is_file():
+            self.ed_up_desc.setText(post_txt.read_text(encoding="utf-8", errors="ignore")[:400].replace("\n", " "))
+
+    def _start_upload_job(self):
+        fp = self.ed_up_file.text().strip()
+        acc = self.cb_up_acc.currentData()
+        if not fp or not os.path.isfile(fp):
+            QMessageBox.information(self, "Chọn video", "Hãy chọn tệp video hợp lệ trước.")
+            return
+        if not acc:
+            QMessageBox.information(self, "Chưa có tài khoản", "Hãy thêm ít nhất 1 tài khoản trong thẻ '🔐 Đăng Nhập Đa Tài Khoản' trước.")
+            return
+        job = social_hub.UploadJob(
+            job_id=f"up_{int(time.time()*1000)}",
+            file_path=fp,
+            account_id=acc["id"],
+            account_display=acc["display_name"],
+            platform=acc["platform"],
+            title=self.ed_up_title.text().strip() or Path(fp).stem,
+            description=self.ed_up_desc.text().strip(),
+        )
+        self._run_bg(
+            lambda log, progress, cancelled: social_hub.execute_browser_upload(job, log=log),
+            lambda url: (self._refresh_posted_table(), QMessageBox.information(self, "Đã hoàn tất phiên đăng", f"Đã ghi nhận bài đăng vào lịch sử!\nLiên kết: {url}")),
+        )
+
+    def _refresh_posted_table(self):
+        q = (self.ed_post_search.text() if hasattr(self, "ed_post_search") else "").strip().lower()
+        hide_m = self.chk_hide_missing.isChecked() if hasattr(self, "chk_hide_missing") else False
+        rows = social_hub.list_posted_videos(hide_missing_files=hide_m)
+        if q:
+            rows = [x for x in rows if q in x.get("title", "").lower() or q in x.get("account_display", "").lower() or q in x.get("file_path", "").lower()]
+        self._posted_cache = rows
+        self.tbl_posted.setRowCount(len(rows))
+        for r, it in enumerate(rows):
+            self.tbl_posted.setItem(r, 0, QTableWidgetItem(it.get("account_display", "")))
+            self.tbl_posted.setItem(r, 1, QTableWidgetItem(it.get("title", "")))
+            self.tbl_posted.setItem(r, 2, QTableWidgetItem(it.get("post_url", "")))
+            fp_it = QTableWidgetItem(it.get("file_path", ""))
+            if not it.get("file_exists", True):
+                fp_it.setForeground(QColor("#9ca3af"))
+            self.tbl_posted.setItem(r, 3, fp_it)
+
+    def _open_posted_url(self):
+        r = self.tbl_posted.currentRow()
+        if 0 <= r < len(getattr(self, "_posted_cache", [])):
+            u = self._posted_cache[r].get("post_url", "")
+            if u.startswith("http"):
+                webbrowser.open(u)
+
+    def _copy_posted_url(self):
+        r = self.tbl_posted.currentRow()
+        if 0 <= r < len(getattr(self, "_posted_cache", [])):
+            QApplication.clipboard().setText(self._posted_cache[r].get("post_url", ""))
+
+    def _crosspost_selected(self):
+        r = self.tbl_posted.currentRow()
+        if 0 <= r < len(getattr(self, "_posted_cache", [])):
+            it = self._posted_cache[r]
+            if os.path.isfile(it.get("file_path", "")):
+                self.ed_up_file.setText(it["file_path"])
+                self.ed_up_title.setText(it.get("title", ""))
+                self.ed_up_desc.setText(it.get("description", ""))
+
+    # ---- 4D: Unified Media Library & 7/28/90-Day Analytics ----
+    def _build_library_stats_ui(self) -> QWidget:
+        w = QWidget()
+        split = QSplitter(Qt.Vertical, w)
+        lay = QVBoxLayout(w)
+        lay.addWidget(split, 1)
+
+        # Top: Media Library
+        lib_box = QGroupBox("📚 Thư Viện Video Trên Máy (Tự động cập nhật tên phụ đề & bản Re-up khi đổi tên)")
+        lv = QVBoxLayout(lib_box)
+        lr1 = QHBoxLayout()
+        self.ed_lib_q = QLineEdit()
+        self.ed_lib_q.setPlaceholderText("🔍 Tìm kiếm video trong Thư viện...")
+        self.ed_lib_q.textChanged.connect(self._refresh_library)
+        self.chk_lib_reup = QCheckBox("Chỉ hiện các video Re-up")
+        self.chk_lib_reup.stateChanged.connect(self._refresh_library)
+        b_ref_lib = QPushButton("🔄 Làm mới")
+        b_ref_lib.clicked.connect(self._refresh_library)
+        lr1.addWidget(self.ed_lib_q, 1)
+        lr1.addWidget(self.chk_lib_reup)
+        lr1.addWidget(b_ref_lib)
+        lv.addLayout(lr1)
+
+        self.tbl_lib = QTableWidget(0, 4)
+        self.tbl_lib.setHorizontalHeaderLabels(["Tiêu đề", "Phân loại", "Bản Re-up đi kèm", "Đường dẫn tệp"])
+        self.tbl_lib.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tbl_lib.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_lib.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_lib.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_lib.cellDoubleClicked.connect(lambda r, _c: _play_media_default(self._lib_cache[r]["file_path"]) if 0 <= r < len(self._lib_cache) else None)
+        lv.addWidget(self.tbl_lib, 1)
+
+        lr2 = QHBoxLayout()
+        b_play = QPushButton("▶ Phát video")
+        b_play.clicked.connect(lambda: _play_media_default(self._lib_cache[self.tbl_lib.currentRow()]["file_path"]) if self.tbl_lib.currentRow() >= 0 else None)
+        b_ren = QPushButton("✏️ Đổi tên đồng bộ (F2)")
+        b_ren.clicked.connect(self._rename_lib_item)
+        b_dub = QPushButton("🎙 Đẩy sang Lồng tiếng")
+        b_dub.clicked.connect(lambda: self.send_to_dubber.emit(self._lib_cache[self.tbl_lib.currentRow()]["file_path"], False) if self.tbl_lib.currentRow() >= 0 else None)
+        b_loc = QPushButton("📂 Mở thư mục chứa")
+        b_loc.clicked.connect(lambda: _open_file_or_folder(self._lib_cache[self.tbl_lib.currentRow()]["file_path"]) if self.tbl_lib.currentRow() >= 0 else None)
+        lr2.addWidget(b_play)
+        lr2.addWidget(b_ren)
+        lr2.addWidget(b_dub)
+        lr2.addWidget(b_loc)
+        lr2.addStretch(1)
+        lv.addLayout(lr2)
+        split.addWidget(lib_box)
+
+        # Bottom: Channel Statistics (7 / 28 / 90 days)
+        st_box = QGroupBox("📊 Thống Kê Đa Kênh (YouTube · Facebook · TikTok)")
+        sv = QVBoxLayout(st_box)
+        sr1 = QHBoxLayout()
+        self.cb_st_days = QComboBox()
+        self.cb_st_days.addItem("7 ngày qua", 7)
+        self.cb_st_days.addItem("28 ngày qua", 28)
+        self.cb_st_days.addItem("90 ngày qua", 90)
+        self.cb_st_days.setCurrentIndex(1)
+        self.chk_st_app_only = QCheckBox("Chỉ tính các video đăng từ ứng dụng này")
+        b_upd_stat = QPushButton("🔄 Cập nhật số liệu mới nhất")
+        b_upd_stat.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:6px 14px; border-radius:6px;")
+        b_upd_stat.clicked.connect(self._update_analytics)
+        sr1.addWidget(QLabel("Khoảng thời gian:"))
+        sr1.addWidget(self.cb_st_days)
+        sr1.addWidget(self.chk_st_app_only)
+        sr1.addWidget(b_upd_stat)
+        sr1.addStretch(1)
+        sv.addLayout(sr1)
+
+        self.lbl_stats_cards = QLabel()
+        self.lbl_stats_cards.setStyleSheet(
+            "background:#f9fafb; border:1px solid #e5e7eb; border-radius:8px; padding:14px; font-size:13px; font-weight:600;"
+        )
+        sv.addWidget(self.lbl_stats_cards)
+        split.addWidget(st_box)
+
+        self._refresh_library()
+        self._render_stats_label(social_hub.load_cached_analytics(), cached=True)
+        return w
+
+    def _refresh_library(self):
+        items = social_hub.list_library_items(only_reup=self.chk_lib_reup.isChecked())
+        q = self.ed_lib_q.text().strip().lower()
+        if q:
+            items = [x for x in items if q in x.get("title", "").lower() or q in x.get("file_path", "").lower()]
+        self._lib_cache = items
+        self.tbl_lib.setRowCount(len(items))
+        for r, it in enumerate(items):
+            self.tbl_lib.setItem(r, 0, QTableWidgetItem(it.get("title", "")))
+            self.tbl_lib.setItem(r, 1, QTableWidgetItem(it.get("kind", "")))
+            self.tbl_lib.setItem(r, 2, QTableWidgetItem("✔ Đã có _reup" if it.get("reup_companion") else "—"))
+            fp = QTableWidgetItem(it.get("file_path", ""))
+            if not it.get("exists", True):
+                fp.setForeground(QColor("#9ca3af"))
+            self.tbl_lib.setItem(r, 3, fp)
+
+    def _rename_lib_item(self):
+        r = self.tbl_lib.currentRow()
+        if not (0 <= r < len(getattr(self, "_lib_cache", []))):
+            return
+        old_p = self._lib_cache[r]["file_path"]
+        new_nm, ok = QInputDialog.getText(self, "Đổi tên đồng bộ", "Nhập tên mới (phụ đề & bản Re-up sẽ tự đổi theo):", text=Path(old_p).stem)
+        if ok and new_nm.strip():
+            try:
+                social_hub.rename_library_item(old_p, new_nm.strip())
+                self._refresh_library()
+                self._refresh_posted_table()
+            except Exception as e:
+                QMessageBox.warning(self, "Đổi tên", str(e))
+
+    def _update_analytics(self):
+        days = int(self.cb_st_days.currentData() or 28)
+        only_app = self.chk_st_app_only.isChecked()
+        self._run_bg(
+            lambda log, progress, cancelled: social_hub.refresh_channel_analytics(days=days, only_app_posted=only_app, log=log, cancelled=cancelled),
+            lambda data: self._render_stats_label(data, cached=False),
+        )
+
+    def _render_stats_label(self, d: dict, cached: bool = False):
+        if not d:
+            self.lbl_stats_cards.setText("Chưa có dữ liệu thống kê. Hãy bấm '🔄 Cập nhật số liệu mới nhất'.")
+            return
+        note = " (Số liệu lưu lần trước — bấm Cập nhật để làm mới)" if cached else ""
+        self.lbl_stats_cards.setText(
+            f"🎬 Video đã đăng: {d.get('videos', 0)}    |    "
+            f"👁 Tổng lượt xem: {d.get('views', 0):,}    |    "
+            f"⏱ Độ dài TB: {d.get('avg_duration_sec', 0):.0f}s    |    "
+            f"❤️ Thích: {d.get('likes', 0):,} · 💬 Bình luận: {d.get('comments', 0):,} · 🔁 Chia sẻ: {d.get('shares', 0):,}    |    "
+            f"👥 Người theo dõi: {d.get('followers', 0) or '—'}{note}"
+        )

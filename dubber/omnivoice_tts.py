@@ -512,7 +512,13 @@ def synthesize_preview_wav_omnivoice(
 
     prompt = None
     instruct = None
-    if preset == "clone_file":
+    if preset and preset.startswith("myvoice:"):
+        from . import voice_recorder
+        sv = voice_recorder.get_saved_voice_by_id(preset)
+        if not sv:
+            raise RuntimeError("Không tìm thấy giọng thu âm đã lưu này. Vui lòng chọn lại giọng khác.")
+        prompt = _build_custom_file_prompt(model, sv["wav_path"], log=log)
+    elif preset == "clone_file":
         prompt = _build_custom_file_prompt(model, ref_audio_path, log=log)
     else:
         if preset in ("clone_auto", "design_auto"):
@@ -591,7 +597,16 @@ def synthesize_track_omnivoice(
         global_prompt = None
         ref_sig = f"v3_{preset}_{target_lang}"
 
-        if preset == "clone_auto":
+        if preset and preset.startswith("myvoice:"):
+            from . import voice_recorder
+            sv = voice_recorder.get_saved_voice_by_id(preset)
+            if not sv:
+                raise RuntimeError("Không tìm thấy giọng thu âm đã lưu này. Vui lòng chọn lại giọng khác.")
+            log(f"OmniVoice AI (🎙 Giọng của tôi: {sv['name']}): Đang nạp bản thu giọng cá nhân ({len(segs)} câu, {steps} steps)...")
+            global_prompt = _build_custom_file_prompt(model, sv["wav_path"], log=log)
+            st = os.stat(sv["wav_path"])
+            ref_sig = f"myvoice_v3|{sv['id']}|{st.st_size}|{int(st.st_mtime)}"
+        elif preset == "clone_auto":
             log(f"OmniVoice AI: Đang phân tích & clone màu giọng gốc ({len(segs)} câu, {steps} steps)...")
             speaker_prompts = _build_speaker_clone_prompts(model, segs, vocals_path, log=log)
             if vocals_path and os.path.exists(str(vocals_path)):

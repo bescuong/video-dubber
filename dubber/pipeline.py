@@ -142,24 +142,44 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                 "👉 Hãy kéo khung màu xanh trên màn hình xem trước đặt đúng vào vùng chứa phụ đề gốc rồi thử lại."
             )
     else:
-        # 1. Audio extraction & Demucs separation (cached)
+        # 1. Audio extraction & Demucs / BandIt v2 3-Stem separation (cached)
         ts = time.time()
         p = cb.stage(STAGE_SEPARATE)
         vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
+        sfx_p, music_p = wd / "sfx.wav", wd / "music.wav"
+        sep_mode = getattr(settings, "separator_mode", "demucs") or "demucs"
+
         if settings.separate_vocals:
-            if not (vocals_p.exists() and bg_p.exists()):
-                from .separate import separate
-                audio = media.load_audio(video, SR, 2)
-                p(0.05)
-                cb.check()
-                vocals, bg = separate(
-                    audio, log=cb.log, use_gpu=settings.use_gpu,
-                    progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
-                )
-                media.save_wav(vocals_p, vocals, SR)
-                media.save_wav(bg_p, bg, SR)
+            if sep_mode.startswith("bandit"):
+                if not (vocals_p.exists() and sfx_p.exists() and music_p.exists()):
+                    from . import bandit_sep
+                    audio = media.load_audio(video, SR, 2)
+                    p(0.05)
+                    cb.check()
+                    stems = bandit_sep.separate_3stems_array(
+                        audio, orig_sr=SR, log=cb.log,
+                        progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
+                    )
+                    media.save_wav(vocals_p, stems["speech"], SR)
+                    media.save_wav(music_p, stems["music"], SR)
+                    media.save_wav(sfx_p, stems["sfx"], SR)
+                    media.save_wav(bg_p, stems["music"] + stems["sfx"], SR)
+                else:
+                    cb.log("Dùng lại kết quả tách 3 kênh (Giọng · Nhạc · Tiếng động SFX) đã lưu")
             else:
-                cb.log("Dùng lại kết quả tách giọng & nhạc nền đã lưu")
+                if not (vocals_p.exists() and bg_p.exists()):
+                    from .separate import separate
+                    audio = media.load_audio(video, SR, 2)
+                    p(0.05)
+                    cb.check()
+                    vocals, bg = separate(
+                        audio, log=cb.log, use_gpu=settings.use_gpu,
+                        progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
+                    )
+                    media.save_wav(vocals_p, vocals, SR)
+                    media.save_wav(bg_p, bg, SR)
+                else:
+                    cb.log("Dùng lại kết quả tách giọng & nhạc nền đã lưu")
             asr_src = vocals_p
         else:
             asr_src = video
@@ -256,6 +276,19 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                 )
             else:
                 raise
+    elif getattr(settings, "translation_engine", "gemini") == "offline_llm":
+        from . import llm_engine
+        translations = llm_engine.translate_script_offline(
+            segments=segs,
+            src_lang_name=src_obj.name,
+            tgt_lang_name=tgt.name,
+            model_key=getattr(settings, "offline_llm_model", "qwen2.5-3b"),
+            style_code=getattr(settings, "translation_style", "auto_natural"),
+            custom_notes=getattr(settings, "translation_notes", ""),
+            log=cb.log,
+            progress=p,
+            cancelled=cb.cancelled,
+        )
     else:
         from .translate import translate
         translations = translate(
@@ -283,9 +316,16 @@ def _rms_active(x, thr=0.005):
 def _mix(dub, wd, info, settings, video, cb):
     n = len(dub)
     vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
+    sfx_p = wd / "sfx.wav"
+    sep_mode = getattr(settings, "separator_mode", "demucs") or "demucs"
+
     if not info.get("has_audio", True):
         bg = np.zeros((2, n), np.float32)
         vocals = np.zeros((2, n), np.float32)
+    elif settings.separate_vocals and sep_mode == "bandit_sfx_only" and sfx_p.exists() and vocals_p.exists():
+        cb.log("🔊 Chế độ chống bản quyền nhạc: giữ 100% tiếng động hiệu ứng (SFX), loại bỏ nhạc nền gốc.")
+        bg = media.load_audio(sfx_p, SR, 2)
+        vocals = media.load_audio(vocals_p, SR, 2)
     elif settings.separate_vocals and bg_p.exists() and vocals_p.exists():
         bg = media.load_audio(bg_p, SR, 2)
         vocals = media.load_audio(vocals_p, SR, 2)
@@ -476,9 +516,11 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         p(1.0)
         cb.check()
 
-    # 4. Generate Clean Synced ASS & SRT Subtitles
+    # 4. Generate Clean Synced ASS & SRT Subtitles (Standard / Karaoke / Bilingual)
     from .subtitles import build_ass, build_srt, Blurrer
-    (wd / "subs.srt").write_text(build_srt(segments), encoding="utf-8")
+    is_bilingual = getattr(settings, "sub_style_mode", "standard") == "bilingual"
+    srt_content = build_srt(segments, bilingual=is_bilingual)
+    (wd / "subs.srt").write_text(srt_content, encoding="utf-8")
     ass_name = "subs.ass"
     (wd / ass_name).write_text(
         build_ass(segments, samples, settings.ocr_fps, W, H, tgt.font, settings),
@@ -488,9 +530,13 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     # 5. Video Encode & Subtitle Burn (GPU hwaccel decode + Multi-threaded Blurrer + GPU NVENC/AMF/QSV encode!)
     ts = time.time()
     p = cb.stage(STAGE_RENDER)
+    reup_on = bool(getattr(settings, "reup_enabled", False))
     suffix = "sub" if mode == "ocr_sub_only" else "dub"
-    out = Path(output) if output else Path(video).with_name(f"{Path(video).stem}_{settings.target_lang}_{suffix}.mp4")
-    out = out.resolve()
+    if reup_on:
+        suffix += "_reup"
+    final_out = Path(output) if output else Path(video).with_name(f"{Path(video).stem}_{settings.target_lang}_{suffix}.mp4")
+    final_out = final_out.resolve()
+    out = (wd / "_pre_reup_stage.mp4") if reup_on else final_out
     encoder = _pick_encoder(settings.use_gpu, W, H)
     enc_flags = _enc_args(encoder, settings.video_crf, W, H, info["fps"])
     hwaccel = prof.ffmpeg_hwaccel if settings.use_gpu else ""
@@ -625,6 +671,78 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     if proc.returncode != 0:
         tail = (wd / "ffmpeg_render.log").read_text("utf-8", "ignore")[-2000:]
         raise RuntimeError("FFmpeg lỗi khi xuất video:\n" + tail)
+
+    # Optional Re-up Framing + Logo Watermark pass
+    if reup_on:
+        from . import reup
+        cb.log(f"🖼 Đang đóng khung Video Re-up ({settings.reup_aspect}, {settings.reup_layout})...")
+        reup.render_standalone_reup(
+            video_path=str(out),
+            out_path=str(final_out),
+            aspect_code=getattr(settings, "reup_aspect", "9:16"),
+            layout_code=getattr(settings, "reup_layout", "blur_pad"),
+            logo_path=getattr(settings, "reup_logo_path", ""),
+            logo_pos=getattr(settings, "reup_logo_pos", "top_right"),
+            logo_scale_pct=int(getattr(settings, "reup_logo_scale", 14)),
+            use_gpu=settings.use_gpu,
+            log=cb.log,
+        )
+        reup.record_reup_done(video, str(final_out))
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        out = final_out
+
+    # Optional Dual-Audio Track (Keep Original Audio as Track 2)
+    if getattr(settings, "keep_orig_audio_track", False) and info.get("has_audio") and need_tts:
+        dual_tmp = out.with_name(out.stem + "._dual_tmp.mp4")
+        try:
+            media.run([
+                "ffmpeg", "-y", "-v", "error", "-i", str(out), "-i", video,
+                "-map", "0:v:0", "-map", "0:a:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a:0", "copy", "-c:a:1", "aac", "-b:a:1", "160k",
+                "-metadata:s:a:0", f"title=Dubbed ({settings.target_lang})",
+                "-metadata:s:a:1", "title=Original Audio",
+                "-movflags", "+faststart", str(dual_tmp)
+            ])
+            if dual_tmp.is_file() and dual_tmp.stat().st_size > 1024:
+                dual_tmp.replace(out)
+                cb.log("🎧 Đã giữ nguyên âm thanh gốc làm Luồng âm thanh thứ 2 trong tệp MP4.")
+        except Exception:
+            dual_tmp.unlink(missing_ok=True)
+
+    # Optional Companion External .srt file
+    if getattr(settings, "save_external_srt", False):
+        ext_srt_p = out.with_suffix(f".{settings.target_lang}.srt")
+        ext_srt_p.write_text(srt_content, encoding="utf-8")
+        cb.log(f"📝 Đã lưu tệp phụ đề rời: {ext_srt_p.name}")
+
+    # Optional Companion .post.txt (Title, Description, Summary & Hashtags)
+    if getattr(settings, "reup_gen_post_txt", False):
+        from . import reup
+        ai_m = "offline_llm" if getattr(settings, "translation_engine", "gemini") == "offline_llm" else "gemini"
+        post_p = reup.write_post_companion_txt(
+            video_out_path=str(out),
+            title=Path(video).stem,
+            transcript_or_translation=[s.get("translation") or s.get("text", "") for s in segments],
+            target_lang=settings.target_lang,
+            ai_mode=ai_m,
+        )
+        cb.log(f"#️⃣ Đã tạo bài viết mô tả & hashtag đăng kênh: {Path(post_p).name}")
+
+    # Register output in unified Library
+    try:
+        from . import social_hub
+        social_hub.register_library_item(
+            file_path=str(out),
+            title=out.stem,
+            source_url=video,
+            kind="reup" if reup_on else "dubbed",
+        )
+    except Exception:
+        pass
+
     stage_times.append(f"Xuất video {time.time() - ts:.1f}s")
     p(1.0)
     cb.log(f"⏱ Thống kê tốc độ: {' · '.join(stage_times)}")

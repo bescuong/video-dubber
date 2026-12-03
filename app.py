@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "2.5.1"
+EMBEDDED_APP_VERSION = "3.0.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -78,7 +78,22 @@ def _boot_hotpatch_if_newer():
 _boot_hotpatch_if_newer()
 
 import dubber  # noqa: F401 - initializes Windows DLL directories first
-from dubber import auth, gemini_translate, hw_profile, media, omnivoice_tts, pipeline, updater
+from dubber import (
+    auth,
+    content_tools,
+    downloader,
+    ext_tools,
+    gemini_translate,
+    hw_profile,
+    llm_engine,
+    media,
+    omnivoice_tts,
+    pipeline,
+    reup,
+    studio_tabs,
+    updater,
+    voice_recorder,
+)
 from dubber.config import (
     LANGUAGES,
     NLLB_MODELS,
@@ -126,7 +141,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "2.5.1"
+APP_VERSION = "3.0.0"
 
 
 def _app_icon() -> QIcon:
@@ -1073,7 +1088,8 @@ class BatchTableWidget(QTableWidget):
 # MAIN STUDIO WINDOW
 # =============================================================================
 class MainWindow(QMainWindow):
-    logout_requested = Signal(str)  # emits optional reason message for LoginDialog
+    logout_requested = Signal(str)
+    ext_url_sig = Signal(str, str)  # emits optional reason message for LoginDialog
 
     def __init__(self):
         super().__init__()
@@ -1114,8 +1130,19 @@ class MainWindow(QMainWindow):
         self._auth_timer.timeout.connect(self._run_heartbeat_check)
         self._auth_timer.start()
 
-        # Silent startup update check after 2 seconds
+        # Silent startup update check after 2 seconds + silent yt-dlp auto-update + Chrome/Edge Extension Bridge
         QTimer.singleShot(2000, lambda: self._check_updates(silent=True))
+        self._ytdlp_upd_w = studio_tabs.GenericTaskWorker(
+            lambda log, progress, cancelled: ext_tools.update_ytdlp_async_safe(log=log)
+        )
+        self._ytdlp_upd_w.log_sig.connect(self._log)
+        QTimer.singleShot(4000, self._ytdlp_upd_w.start)
+
+        self.ext_url_sig.connect(self._on_extension_url_received)
+        self._ext_bridge = downloader.ExtensionBridgeServer(
+            lambda url, cpath: self.ext_url_sig.emit(url, cpath)
+        )
+        self._ext_bridge.start()
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self):
@@ -1213,12 +1240,22 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tab_single = QWidget()
         self.tab_batch = QWidget()
+        self.tab_downloader = studio_tabs.DownloaderTab(self)
+        self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
+        self.tab_social = studio_tabs.SocialEcosystemTab(self)
 
         self._build_single_tab(self.tab_single)
         self._build_batch_tab(self.tab_batch)
 
-        self.tabs.addTab(self.tab_single, "🎬 Xử lý 1 Video (Xem trước & Chỉnh sửa chi tiết)")
-        self.tabs.addTab(self.tab_batch, "📋 Chạy theo danh sách hàng loạt (Batch Queue)")
+        self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
+        self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
+        self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
+
+        self.tabs.addTab(self.tab_single, "🎬 Dịch & Lồng Tiếng Studio")
+        self.tabs.addTab(self.tab_downloader, "⬇ Tải Đa Nền Tảng (1.800+ Trang)")
+        self.tabs.addTab(self.tab_content, "✂️ Studio Dựng AI (Shorts · Recap · Sửa Lời · Tách Kênh)")
+        self.tabs.addTab(self.tab_social, "🌐 Đa Kênh (Săn Trend · Tài Khoản · Đăng Bài · Thống Kê)")
+        self.tabs.addTab(self.tab_batch, "📋 Hàng Loạt (Batch Queue)")
         main_layout.addWidget(self.tabs, 1)
 
     def _build_menu(self):
@@ -1277,8 +1314,12 @@ class MainWindow(QMainWindow):
         btn_browse.clicked.connect(self._browse_video)
 
         self.ed_input = QLineEdit()
-        self.ed_input.setPlaceholderText("Đường dẫn video gốc (.mp4, .mkv, .mov...) — có thể kéo thả trực tiếp vào khung xem trước")
-        self.ed_input.setReadOnly(True)
+        self.ed_input.setPlaceholderText("Chọn tệp video (.mp4, .mkv...) HOẶC dán trực tiếp link YouTube / TikTok / Douyin / Facebook rồi nhấn Enter!")
+        self.ed_input.returnPressed.connect(self._on_input_url_entered)
+
+        btn_load_link = QPushButton("🌐 Tải từ Link")
+        btn_load_link.setToolTip("Dán liên kết trực tuyến vào ô bên cạnh rồi bấm nút này để tải thẳng vào trình lồng tiếng")
+        btn_load_link.clicked.connect(self._on_input_url_entered)
 
         self.ed_output = QLineEdit()
         self.ed_output.setPlaceholderText("File xuất ra (tự động đặt cạnh video gốc)")
@@ -1287,6 +1328,7 @@ class MainWindow(QMainWindow):
 
         file_bar.addWidget(btn_browse)
         file_bar.addWidget(self.ed_input, 3)
+        file_bar.addWidget(btn_load_link)
         file_bar.addWidget(QLabel("Xuất ra:"))
         file_bar.addWidget(self.ed_output, 2)
         file_bar.addWidget(btn_out)
@@ -1547,9 +1589,17 @@ class MainWindow(QMainWindow):
 
         omni_p_row = QHBoxLayout()
         self.cb_omni_preset = QComboBox()
-        for pid, plabel, _inst, _gen in omnivoice_tts.OMNIVOICE_PRESETS:
-            self.cb_omni_preset.addItem(plabel, pid)
+        self._refresh_omni_presets_combo()
         self.cb_omni_preset.currentIndexChanged.connect(self._sync_tts_engine_ui)
+
+        self.btn_rec_my_voice = QPushButton("🎙 Thu giọng của tôi")
+        self.btn_rec_my_voice.setCursor(Qt.PointingHandCursor)
+        self.btn_rec_my_voice.setToolTip("Thu giọng nói cá nhân 10 giây qua Micro để lồng tiếng sang Tiếng Việt & 600+ ngoại ngữ")
+        self.btn_rec_my_voice.setStyleSheet(
+            "QPushButton { background: #fef2f2; color: #dc2626; font-weight: bold; border: 1px solid #fecaca; padding: 5px 10px; }"
+            "QPushButton:hover { background: #fee2e2; }"
+        )
+        self.btn_rec_my_voice.clicked.connect(self._open_voice_recorder_dialog)
 
         self.btn_preview_omni = QPushButton("🔊 Nghe thử giọng")
         self.btn_preview_omni.setCursor(Qt.PointingHandCursor)
@@ -1561,6 +1611,7 @@ class MainWindow(QMainWindow):
 
         omni_p_row.addWidget(QLabel("Kiểu giọng AI:"))
         omni_p_row.addWidget(self.cb_omni_preset, 1)
+        omni_p_row.addWidget(self.btn_rec_my_voice)
         omni_p_row.addWidget(self.btn_preview_omni)
         omni_v.addLayout(omni_p_row)
 
@@ -1611,21 +1662,32 @@ class MainWindow(QMainWindow):
         edge_v.addLayout(voice_row)
         tts_sec_v.addWidget(self.w_edge_box)
 
-        # Row 4: Demucs vocal separator (only applies in audio dubbing mode)
-        self.chk_demucs = QCheckBox("🎵 Giữ nguyên nhạc nền & tiếng động gốc (Tách giọng AI Demucs)")
+        # Row 4: Demucs 2-Stem vs BandIt v2 3-Stem (Speech / Music / SFX)
+        sep_row = QHBoxLayout()
+        self.chk_demucs = QCheckBox("🎵 Tách âm nền AI:")
         self.chk_demucs.setChecked(True)
-        tts_sec_v.addWidget(self.chk_demucs)
+        self.cb_sep_mode = QComboBox()
+        self.cb_sep_mode.addItem("⚡ Demucs AI — Giữ chung Nhạc nền + Tiếng động (Nhanh)", "demucs")
+        self.cb_sep_mode.addItem("🎼 BandIt v2 (3 Kênh) — Tách sâu Giữ cả Nhạc nền + Tiếng động SFX", "bandit_keep_both")
+        self.cb_sep_mode.addItem("🔊 BandIt v2 (Chống bản quyền nhạc) — Xóa Nhạc gốc, CHỈ GIỮ Tiếng động SFX!", "bandit_sfx_only")
+        sep_row.addWidget(self.chk_demucs)
+        sep_row.addWidget(self.cb_sep_mode, 1)
+        tts_sec_v.addLayout(sep_row)
 
         lay.addWidget(self.w_tts_section)
 
         sub_quick = QHBoxLayout()
         self.chk_blur = QCheckBox("🧹 Tự động xóa sạch phụ đề gốc")
         self.chk_blur.setChecked(True)
-        self.chk_burn = QCheckBox("📝 Chèn phụ đề mới đã dịch")
+        self.chk_burn = QCheckBox("📝 Chèn phụ đề mới:")
         self.chk_burn.setChecked(True)
+        self.cb_sub_style_mode = QComboBox()
+        self.cb_sub_style_mode.addItem("Chuẩn theo nhịp nói", "standard")
+        self.cb_sub_style_mode.addItem("🎤 Karaoke đổi màu từng chữ", "karaoke")
+        self.cb_sub_style_mode.addItem("🌐 Song ngữ 2 dòng (Dịch + Gốc)", "bilingual")
         sub_quick.addWidget(self.chk_blur)
         sub_quick.addWidget(self.chk_burn)
-        sub_quick.addStretch(1)
+        sub_quick.addWidget(self.cb_sub_style_mode, 1)
         lay.addLayout(sub_quick)
 
         lay.addStretch(1)
@@ -1740,18 +1802,57 @@ class MainWindow(QMainWindow):
         aud_row.addWidget(self.sp_speed)
         form.addRow("Nhịp & Âm lượng:", aud_row)
 
-        # AI Models & Translation Engine
+        # AI Models & Translation Engine (Gemini Online + Local Offline Qwen GGUF/Ollama + NLLB)
         eng_row = QHBoxLayout()
         self.cb_trans_engine = QComboBox()
-        self.cb_trans_engine.addItem("✨ Gemini AI (Dịch kịch bản chuẩn văn phong - Đề xuất)", "gemini")
-        self.cb_trans_engine.addItem("💻 NLLB-200 Offline (Dịch máy cục bộ không cần API)", "nllb")
+        self.cb_trans_engine.addItem("✨ Gemini AI Online (Dịch kịch bản chuẩn văn phong - Đề xuất)", "gemini")
+        self.cb_trans_engine.addItem("🖥 AI Offline trên máy (Qwen 2.5 GGUF / Ollama — Hỗ trợ cả Cắt Shorts & Tóm tắt)", "offline_llm")
+        self.cb_trans_engine.addItem("💻 NLLB-200 Offline (Chỉ dịch máy nhanh không cần API)", "nllb")
 
-        self.chk_gem_fallback = QCheckBox("Dự phòng NLLB nếu hết lượt Gemini")
+        self.cb_offline_llm = QComboBox()
+        self.cb_offline_llm.addItem("Qwen 2.5 3B (~1.9GB)", "qwen2.5-3b")
+        self.cb_offline_llm.addItem("Qwen 2.5 7B (~4.7GB)", "qwen2.5-7b")
+        self.cb_offline_llm.addItem("Ollama cục bộ", "ollama")
+
+        self.chk_gem_fallback = QCheckBox("Dự phòng NLLB")
         self.chk_gem_fallback.setChecked(True)
 
-        eng_row.addWidget(self.cb_trans_engine, 1)
+        eng_row.addWidget(self.cb_trans_engine, 2)
+        eng_row.addWidget(self.cb_offline_llm, 1)
         eng_row.addWidget(self.chk_gem_fallback)
-        form.addRow("Bộ máy dịch:", eng_row)
+        form.addRow("Bộ não AI:", eng_row)
+
+        # Re-up Framing, Watermark Logo, Dual Audio & External SRT
+        reup_row = QHBoxLayout()
+        self.chk_reup_on = QCheckBox("📱 Đóng khung Re-up:")
+        self.cb_reup_aspect = QComboBox()
+        for acode, albl in reup.ASPECT_PRESETS:
+            self.cb_reup_aspect.addItem(acode if acode != "original" else "Tỉ lệ gốc", acode)
+        self.cb_reup_aspect.setCurrentIndex(1)  # default 9:16
+        self.cb_reup_layout = QComboBox()
+        self.cb_reup_layout.addItem("Nền mờ", "blur_pad")
+        self.cb_reup_layout.addItem("Phóng đầy", "crop_fill")
+        self.cb_reup_layout.addItem("Hình trong hình (PiP)", "pip")
+        self.ed_reup_logo = QLineEdit()
+        self.ed_reup_logo.setPlaceholderText("Logo góc (.png)...")
+        btn_pick_logo = QPushButton("Logo...")
+        btn_pick_logo.clicked.connect(self._browse_reup_logo)
+        reup_row.addWidget(self.chk_reup_on)
+        reup_row.addWidget(self.cb_reup_aspect)
+        reup_row.addWidget(self.cb_reup_layout)
+        reup_row.addWidget(self.ed_reup_logo, 1)
+        reup_row.addWidget(btn_pick_logo)
+        form.addRow("Khung Re-up:", reup_row)
+
+        extra_out_row = QHBoxLayout()
+        self.chk_keep_track2 = QCheckBox("🎧 Giữ âm thanh gốc ở Luồng tiếng 2")
+        self.chk_save_ext_srt = QCheckBox("📝 Lưu kèm file phụ đề .srt rời")
+        self.chk_gen_post_txt = QCheckBox("#️⃣ Tự tạo file Tiêu đề/Mô tả/Hashtag (.post.txt)")
+        extra_out_row.addWidget(self.chk_keep_track2)
+        extra_out_row.addWidget(self.chk_save_ext_srt)
+        extra_out_row.addWidget(self.chk_gen_post_txt)
+        extra_out_row.addStretch(1)
+        form.addRow("Tiện ích xuất:", extra_out_row)
 
         mdl_row = QHBoxLayout()
         self.cb_whisper = QComboBox()
@@ -2526,14 +2627,17 @@ class MainWindow(QMainWindow):
             target_lang=self.cb_tgt.currentData(),
             whisper_model=self.cb_whisper.currentData(),
             translation_engine=self.cb_trans_engine.currentData(),
+            offline_llm_model=self.cb_offline_llm.currentData() or "qwen2.5-3b",
             translation_style=self.cb_trans_style.currentData(),
             translation_notes=self.ed_trans_notes.text().strip(),
             gemini_fallback_nllb=self.chk_gem_fallback.isChecked(),
             nllb_model=self.cb_nllb.currentData(),
             use_gpu=self.chk_gpu.isChecked(),
             separate_vocals=self.chk_demucs.isChecked(),
+            separator_mode=self.cb_sep_mode.currentData() or "demucs",
             original_vocals_volume=float(self.sp_orig_vol.value()),
             dub_volume=float(self.sp_dub_vol.value()),
+            keep_orig_audio_track=self.chk_keep_track2.isChecked(),
             max_speedup=float(self.sp_speed.value()),
             min_gap_ms=int(self.sp_gap_ms.value()),
             tts_engine=self.cb_tts_engine.currentData() or "omnivoice",
@@ -2544,6 +2648,8 @@ class MainWindow(QMainWindow):
             custom_voice=self.cb_voice_pick.currentData() or "",
             blur_old_subs=self.chk_blur.isChecked(),
             burn_new_subs=self.chk_burn.isChecked(),
+            sub_style_mode=self.cb_sub_style_mode.currentData() or "standard",
+            save_external_srt=self.chk_save_ext_srt.isChecked(),
             sub_region_left=float(l),
             sub_region_right=float(r),
             sub_region_top=float(t),
@@ -2553,7 +2659,75 @@ class MainWindow(QMainWindow):
             sub_font_size=int(self.sp_fontsize.value()),
             sub_place_on_old=self.chk_place_old.isChecked(),
             sub_bg_box=self.chk_sub_bg.isChecked(),
+            reup_enabled=self.chk_reup_on.isChecked(),
+            reup_aspect=self.cb_reup_aspect.currentData() or "9:16",
+            reup_layout=self.cb_reup_layout.currentData() or "blur_pad",
+            reup_logo_path=self.ed_reup_logo.text().strip(),
+            reup_gen_post_txt=self.chk_gen_post_txt.isChecked(),
         )
+
+    def _get_current_ai_prefs(self) -> tuple[str, str]:
+        eng = self.cb_trans_engine.currentData() or "gemini"
+        ai_m = "offline_llm" if eng == "offline_llm" else "gemini"
+        return ai_m, (self.cb_offline_llm.currentData() or "qwen2.5-3b")
+
+    def _refresh_omni_presets_combo(self):
+        cur = self.cb_omni_preset.currentData() if self.cb_omni_preset.count() else "design_auto"
+        self.cb_omni_preset.blockSignals(True)
+        self.cb_omni_preset.clear()
+        for pid, plabel, _inst, _gen in omnivoice_tts.OMNIVOICE_PRESETS:
+            self.cb_omni_preset.addItem(plabel, pid)
+        for sv in voice_recorder.list_saved_voices():
+            self.cb_omni_preset.addItem(f"🎙 Giọng của tôi: {sv['name']} ({sv.get('duration', 0):.1f}s)", f"myvoice:{sv['id']}")
+        idx = self.cb_omni_preset.findData(cur)
+        if idx >= 0:
+            self.cb_omni_preset.setCurrentIndex(idx)
+        self.cb_omni_preset.blockSignals(False)
+
+    def _open_voice_recorder_dialog(self):
+        dlg = studio_tabs.VoiceRecorderDialog(self)
+        dlg.voices_changed.connect(self._refresh_omni_presets_combo)
+        dlg.voices_changed.connect(self.tab_content._populate_recap_voices)
+        dlg.exec()
+
+    def _browse_reup_logo(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Chọn ảnh Logo chèn góc", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        if p:
+            self.ed_reup_logo.setText(p)
+
+    def _on_input_url_entered(self):
+        raw = self.ed_input.text().strip()
+        if not raw:
+            return
+        if raw.startswith(("http://", "https://")):
+            self._log(f"🌐 Đang tải trực tiếp video từ liên kết: {raw}...")
+            self._url_dl_w = studio_tabs.GenericTaskWorker(
+                lambda log, progress, cancelled: content_tools.resolve_input_media(raw, log=log, cancelled=cancelled)
+            )
+            self._url_dl_w.log_sig.connect(self._log)
+            self._url_dl_w.done_sig.connect(lambda res: self._load_video(res[0]))
+            self._url_dl_w.err_sig.connect(lambda e: QMessageBox.warning(self, "Tải liên kết", e))
+            self._url_dl_w.start()
+        elif os.path.isfile(raw):
+            self._load_video(raw)
+
+    def _receive_video_from_other_tab(self, path: str, auto_start: bool = False):
+        if os.path.isfile(path):
+            self.tabs.setCurrentWidget(self.tab_single)
+            self._load_video(path)
+            if auto_start:
+                QTimer.singleShot(300, lambda: self._start_worker("both"))
+
+    def _enqueue_urls_from_trending(self, urls: list, auto_action: str):
+        self.tabs.setCurrentWidget(self.tab_downloader)
+        self.tab_downloader.enqueue_urls_batch(urls, auto_action=auto_action)
+
+    def _on_extension_url_received(self, url: str, cookie_path: str):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.tabs.setCurrentWidget(self.tab_downloader)
+        self.tab_downloader.receive_external_url(url, cookie_path)
 
     def _validate_tts_settings(self, settings: Settings) -> bool:
         if getattr(settings, "process_mode", "dub_audio") == "ocr_sub_only":
@@ -2885,6 +3059,9 @@ class MainWindow(QMainWindow):
                     self.batch_worker.wait(1500)
 
         self._auth_timer.stop()
+        if hasattr(self, "_ext_bridge") and self._ext_bridge is not None:
+            self._ext_bridge.stop()
+        llm_engine.stop_offline_llm_server()
         if self._cap is not None:
             self._cap.release()
             self._cap = None

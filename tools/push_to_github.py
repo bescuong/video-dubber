@@ -97,6 +97,11 @@ def push_source_tree(token: str, commit_msg: str):
     rel_paths = list(TRACKED_FILES)
     for py_f in sorted((ROOT / "dubber").glob("*.py")):
         rel_paths.append(f"dubber/{py_f.name}")
+    ext_dir = ROOT / "browser_extension"
+    if ext_dir.is_dir():
+        for ef in sorted(ext_dir.iterdir()):
+            if ef.is_file():
+                rel_paths.append(f"browser_extension/{ef.name}")
 
     # Get latest commit on main
     ref = _gh_api(token, f"/repos/{REPO}/git/ref/heads/main")
@@ -158,6 +163,11 @@ def build_hotpatch_zip(version: str) -> bytes:
         zf.write(ROOT / "cli.py", "cli.py")
         for py_f in sorted((ROOT / "dubber").glob("*.py")):
             zf.write(py_f, f"dubber/{py_f.name}")
+        ext_dir = ROOT / "browser_extension"
+        if ext_dir.is_dir():
+            for ef in sorted(ext_dir.iterdir()):
+                if ef.is_file():
+                    zf.write(ef, f"browser_extension/{ef.name}")
         zf.writestr(
             "patch_manifest.json",
             json.dumps({"version": version, "built_at": time.time()}, indent=2),

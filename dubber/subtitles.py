@@ -980,18 +980,22 @@ def _split_into_rhythm_phrases(raw: str, st: float, en: float) -> list[list]:
     return out
 
 
-def _normalized_sub_intervals(segments: list[dict]) -> list[tuple[float, float, str]]:
-    """Extract (start, end, translation) synced to TTS timing, split long lines by speaking rhythm,
+def _normalized_sub_intervals(segments: list[dict], include_orig: bool = False) -> list[tuple]:
+    """Extract `(start, end, translation[, orig_text])` synced to TTS timing, split long lines by speaking rhythm,
     and strictly prevent any screen overlap."""
     items: list[list] = []
     for s in segments:
         raw = s.get("translation", "").strip()
+        orig = s.get("text", "").strip()
         if not raw:
             continue
         st = float(s.get("dub_start", s["start"]))
         en = float(s.get("dub_end", s["end"]))
         en = max(st + 0.25, en)
-        items.extend(_split_into_rhythm_phrases(raw, st, en))
+        if include_orig:
+            items.append([st, en, raw, orig])
+        else:
+            items.extend(_split_into_rhythm_phrases(raw, st, en))
 
     for i in range(len(items) - 1):
         if items[i][1] > items[i + 1][0] - 0.03:
@@ -1000,15 +1004,55 @@ def _normalized_sub_intervals(segments: list[dict]) -> list[tuple[float, float, 
                 items[i + 1][0] = items[i][1] + 0.02
                 items[i + 1][1] = max(items[i + 1][0] + 0.20, items[i + 1][1])
 
-    return [(st, en, txt) for st, en, txt in items]
+    if include_orig:
+        return [(x[0], x[1], x[2], x[3]) for x in items]
+    return [(x[0], x[1], x[2]) for x in items]
+
+
+def _build_karaoke_ass_text(wrapped_text: str, dur_sec: float) -> str:
+    """Convert wrapped subtitle line(s) into smooth ASS `{\\kf<cs>}` word-by-word Karaoke highlight tags."""
+    lines_raw = wrapped_text.split("\\N")
+    tokens = []  # (line_idx, word)
+    for l_idx, ln in enumerate(lines_raw):
+        words = [w for w in ln.split(" ") if w]
+        if not words and any(ord(c) > 0x2E80 for c in ln):
+            # CJK character-by-character karaoke when no spaces exist
+            words = list(ln)
+        for w in words:
+            tokens.append((l_idx, w))
+
+    if not tokens:
+        return _ass_escape(wrapped_text)
+
+    total_cs = max(len(tokens) * 6, int(round(max(0.20, dur_sec) * 100)))
+    weights = []
+    for _, w in tokens:
+        wt = max(1.5, float(len(w)))
+        if w.endswith((".", "?", "!", ",", ";", ":")):
+            wt += 1.8
+        weights.append(wt)
+    w_sum = sum(weights)
+
+    cs_alloc = [max(4, int(round(total_cs * (wt / w_sum)))) for wt in weights]
+    diff = total_cs - sum(cs_alloc)
+    cs_alloc[-1] = max(4, cs_alloc[-1] + diff)
+
+    rebuilt_lines: list[list[str]] = [[] for _ in lines_raw]
+    cjk_no_space = not (" " in wrapped_text) and any(ord(c) > 0x2E80 for c in wrapped_text)
+    for (l_idx, w), cs in zip(tokens, cs_alloc):
+        rebuilt_lines[l_idx].append(f"{{\\kf{cs}}}{_ass_escape(w)}")
+
+    sep = "" if cjk_no_space else " "
+    return "\\N".join(sep.join(parts) for parts in rebuilt_lines if parts)
 
 
 def build_ass(segments, samples, ocr_fps, W, H, font, settings):
-    """Build clean, rock-steady ASS subtitles aligned with detected old subs & user's movable ROI."""
+    """Build clean, rock-steady ASS subtitles (Standard, Word-by-Word Karaoke, or Bilingual)."""
     left, top, right, bottom = get_roi_fractions(settings)
     roi_cx = 0.5 * (left + right) * W
     roi_cy = 0.5 * (top + bottom) * H
     roi_w_frac = max(0.35, right - left)
+    style_mode = getattr(settings, "sub_style_mode", "standard") or "standard"
 
     all_cxs = []
     all_cys = []
@@ -1035,11 +1079,9 @@ def build_ass(segments, samples, ocr_fps, W, H, font, settings):
     if all_cys and settings.sub_place_on_old:
         global_cy = int(np.clip(round(float(np.median(all_cys))), H * 0.06, H * 0.94))
         med_cx = float(np.median(all_cxs))
-        # Snap to exact horizontal center if within ±8% of center, else keep user's custom horizontal spot
         if abs(med_cx - W * 0.5) >= 0.08 * W:
             global_cx = int(np.clip(round(med_cx), W * 0.14, W * 0.86))
     elif settings.sub_place_on_old:
-        # If no old blocks found but user moved ROI away from default bottom band, honor ROI center
         is_custom_roi = (abs(top - 0.72) > 0.04 or abs(bottom - 0.98) > 0.04 or left > 0.08 or right < 0.92)
         if is_custom_roi:
             global_cy = int(np.clip(round(roi_cy), H * 0.06, H * 0.94))
@@ -1058,6 +1100,14 @@ def build_ass(segments, samples, ocr_fps, W, H, font, settings):
     outline_colour = "&H55101014" if use_bg_box else "&H00000000"
     box_pad = max(6.0, global_fs * 0.22) if use_bg_box else outline
 
+    # In Karaoke mode: PrimaryColour is Gold Yellow (&H0000D7FF in BGR) as spoken, SecondaryColour is Crisp White (&H00FFFFFF) before spoken!
+    if style_mode == "karaoke":
+        prim_col = "&H0000D7FF"
+        sec_col = "&H00FFFFFF"
+    else:
+        prim_col = "&H00FFFFFF"
+        sec_col = "&H0000D7FF"
+
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -1070,7 +1120,7 @@ def build_ass(segments, samples, ocr_fps, W, H, font, settings):
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{font},{global_fs},&H00FFFFFF,&H000000FF,{outline_colour},{back_colour},"
+        f"Style: Default,{font},{global_fs},{prim_col},{sec_col},{outline_colour},{back_colour},"
         f"-1,0,0,0,100,100,0,0,{border_style},{box_pad:.1f},{0.0 if use_bg_box else shadow:.1f},"
         f"2,{margin_l},{margin_r},{margin_v},1",
         "",
@@ -1082,16 +1132,31 @@ def build_ass(segments, samples, ocr_fps, W, H, font, settings):
     max_chars = max(14, int(round(base_max * roi_w_frac)))
     pos_tag = f"{{\\an5\\pos({global_cx},{global_cy})}}" if global_cy is not None else ""
 
-    for st, en, raw in _normalized_sub_intervals(segments):
-        text = _wrap_text(raw, max_chars=max_chars)
-        lines.append(
-            f"Dialogue: 0,{_ass_time(st)},{_ass_time(en)},Default,,0,0,0,,{pos_tag}{_ass_escape(text)}"
-        )
+    if style_mode == "bilingual":
+        sub_fs = max(14, int(round(global_fs * 0.72)))
+        for st, en, dst_txt, src_txt in _normalized_sub_intervals(segments, include_orig=True):
+            top_line = _ass_escape(_wrap_text(dst_txt, max_chars=max_chars))
+            if src_txt and src_txt.strip().lower() != dst_txt.strip().lower():
+                bot_line = _ass_escape(_wrap_text(src_txt, max_chars=int(max_chars * 1.25)))
+                body = f"{top_line}\\N{{\\fs{sub_fs}\\c&H00DCE4EC&\\b0}}{bot_line}"
+            else:
+                body = top_line
+            lines.append(f"Dialogue: 0,{_ass_time(st)},{_ass_time(en)},Default,,0,0,0,,{pos_tag}{body}")
+    else:
+        for st, en, raw in _normalized_sub_intervals(segments, include_orig=False):
+            text = _wrap_text(raw, max_chars=max_chars)
+            if style_mode == "karaoke":
+                body = _build_karaoke_ass_text(text, en - st)
+            else:
+                body = _ass_escape(text)
+            lines.append(
+                f"Dialogue: 0,{_ass_time(st)},{_ass_time(en)},Default,,0,0,0,,{pos_tag}{body}"
+            )
 
     return "\n".join(lines) + "\n"
 
 
-def build_srt(segments):
+def build_srt(segments, bilingual: bool = False):
     def ts(t):
         ms = int(round(max(0, t) * 1000))
         h, ms = divmod(ms, 3600000)
@@ -1100,6 +1165,32 @@ def build_srt(segments):
         return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
     out = []
-    for n, (st, en, txt) in enumerate(_normalized_sub_intervals(segments), 1):
-        out.append(f"{n}\n{ts(st)} --> {ts(en)}\n{txt}\n")
+    if bilingual:
+        for n, (st, en, dst_t, src_t) in enumerate(_normalized_sub_intervals(segments, include_orig=True), 1):
+            pair = f"{dst_t}\n{src_t}" if (src_t and src_t.strip() != dst_t.strip()) else dst_t
+            out.append(f"{n}\n{ts(st)} --> {ts(en)}\n{pair}\n")
+    else:
+        for n, (st, en, txt) in enumerate(_normalized_sub_intervals(segments, include_orig=False), 1):
+            out.append(f"{n}\n{ts(st)} --> {ts(en)}\n{txt}\n")
     return "\n".join(out)
+
+
+def build_vtt(segments, bilingual: bool = False) -> str:
+    srt_txt = build_srt(segments, bilingual=bilingual)
+    vtt_lines = ["WEBVTT", ""]
+    for block in srt_txt.strip().split("\n\n"):
+        b_lines = block.splitlines()
+        if len(b_lines) >= 3 and "-->" in b_lines[1]:
+            vtt_lines.append(b_lines[1].replace(",", "."))
+            vtt_lines.extend(b_lines[2:])
+            vtt_lines.append("")
+    return "\n".join(vtt_lines)
+
+
+def build_lrc(segments) -> str:
+    out = []
+    for st, _en, txt in _normalized_sub_intervals(segments, include_orig=False):
+        m = int(st // 60)
+        s = st - m * 60
+        out.append(f"[{m:02d}:{s:05.2f}]{txt}")
+    return "\n".join(out) + "\n"

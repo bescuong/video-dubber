@@ -1,0 +1,841 @@
+"""5-in-1 Content Creation Studio Tools (Accepting BOTH Local Files & Online Links!):
+
+1. `✂️ Cắt Clip Ngắn AI` (Viral Shorts / Reels / TikTok Clipper with Karaoke/Line subs & Re-up frame)
+2. `🎞 Tóm Tắt Phim AI` (Movie Recap Generator with Scene Matching & Voice Narration)
+3. `📝 Sửa Video Theo Lời Nói` (Text-Based Video Editor + Auto Silence Cutter + Filler-Word Remover)
+4. `🖼 Tách Khung Hình GPU` (Interval / Scene-Change / Evenly-Spaced / Timestamps + Contact Grid)
+5. `📄 Trích Xuất Phụ Đề & Hashtag/Tóm Tắt` (SRT / VTT / ASS / LRC / Bilingual / Karaoke MP4)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from . import config, downloader, llm_engine, media, omnivoice_tts, pipeline, reup, subtitles, tts
+
+SR = 44100
+
+# Common Vietnamese & English spoken filler tokens when standing alone between pauses
+FILLER_WORDS_RE = re.compile(
+    r"^(?:ờ+|ừm+|ừ+|à+|ờm+|uh+|um+|erm+|hmm+|ơ+|kiểu như)$",
+    re.IGNORECASE,
+)
+
+
+def resolve_input_media(
+    source_or_url: str,
+    log: Optional[Callable[[str], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, str]:
+    """Accept either a local file path or an online URL; returns `(local_video_path, clean_title)`."""
+    src = (source_or_url or "").strip()
+    if src.startswith(("http://", "https://")):
+        if log:
+            log("🌐 Đang tải tệp nguồn từ liên kết trực tuyến để xử lý...")
+        tmp_dl_dir = Path(downloader.DownloaderSettings.load().save_dir)
+        tmp_dl_dir.mkdir(parents=True, exist_ok=True)
+        info = downloader.analyze_media_url(src, log=log, cancelled=cancelled)
+        spec = downloader.DownloadTaskSpec(
+            task_id=f"tool_{int(os.times().elapsed*1000)}",
+            url=src,
+            title=info.get("title", "Video"),
+            media_mode="video_mp4_h264",
+            quality_height=1080,
+            save_dir=str(tmp_dl_dir),
+            video_id_key=info.get("video_id_key", ""),
+        )
+        saved = downloader.execute_download_task(
+            spec,
+            on_log=log,
+            stop_flag=(lambda: "cancel" if (cancelled and cancelled()) else ""),
+        )
+        return saved, info.get("title") or Path(saved).stem
+
+    p = Path(src).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Không tìm thấy tệp nguồn: {src}")
+    return str(p), p.stem
+
+
+def _transcribe_cached(
+    video_path: str,
+    whisper_model: str = "medium",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+) -> Tuple[List[dict], str]:
+    """Transcribe local video/audio with caching by `(filepath, mtime, size, whisper_model)`."""
+    p = Path(video_path).resolve()
+    st = p.stat()
+    sig = hashlib.md5(f"{p}|{st.st_mtime_ns}|{st.st_size}|{whisper_model}".encode("utf-8")).hexdigest()[:16]
+    cache_dir = Path(tempfile.gettempdir()) / "VideoDubber_TranscriptCache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cfile = cache_dir / f"{sig}.json"
+    if cfile.is_file():
+        try:
+            d = json.loads(cfile.read_text(encoding="utf-8"))
+            if log:
+                log("⚡ Dùng lại bản nhận dạng lời nói đã lưu trong bộ nhớ đệm.")
+            return d["segments"], d.get("lang", "vi")
+        except Exception:
+            pass
+
+    # Check if sidecar .srt already exists right next to the movie/video
+    for srt_cand in (p.with_suffix(".srt"), p.with_suffix(".vi.srt"), p.with_suffix(".en.srt")):
+        if srt_cand.is_file():
+            segs = parse_srt_file(str(srt_cand))
+            if len(segs) >= 5:
+                if log:
+                    log(f"📝 Đọc trực tiếp phụ đề có sẵn cạnh video: {srt_cand.name} ({len(segs)} câu)")
+                return segs, "auto"
+
+    info = media.probe(str(p))
+    wav16 = cache_dir / f"{sig}_16k.wav"
+    media.run(["ffmpeg", "-v", "error", "-y", "-i", str(p), "-ac", "1", "-ar", "16000", str(wav16)])
+    from .transcribe import transcribe
+    segs, det_lang = transcribe(str(wav16), whisper_model, None, use_gpu, log or print, progress, info["duration"])
+    wav16.unlink(missing_ok=True)
+    cfile.write_text(json.dumps({"segments": segs, "lang": det_lang}, ensure_ascii=False), encoding="utf-8")
+    return segs, det_lang
+
+
+def parse_srt_file(srt_path: str) -> List[dict]:
+    raw = Path(srt_path).read_text(encoding="utf-8-sig", errors="replace")
+    segs = []
+    time_re = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
+    for block in re.split(r"\n\s*\n", raw.strip()):
+        lines = [x.strip() for x in block.splitlines() if x.strip()]
+        for i, ln in enumerate(lines):
+            m = time_re.search(ln)
+            if m:
+                g = [int(x) for x in m.groups()]
+                st = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
+                en = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+                txt = " ".join(lines[i + 1 :]).strip()
+                txt = re.sub(r"<[^>]+>", "", txt)
+                if txt:
+                    segs.append({"start": round(st, 3), "end": round(en, 3), "text": txt})
+                break
+    return segs
+
+
+# =============================================================================
+# TOOL 1: VIRAL SHORTS / REELS / TIKTOK CLIPPER
+# =============================================================================
+def find_viral_clips(
+    source_or_url: str,
+    duration_preset: str = "30-60",  # "15-30" | "30-60" | "60-90"
+    max_clips: int = 6,
+    whisper_model: str = "medium",
+    ai_mode: str = "gemini",
+    offline_model_key: str = "qwen2.5-3b",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, List[dict], List[dict]]:
+    """Analyze video & return `(local_video_path, all_segments, ranked_clips)`."""
+    local_v, _title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
+    segs, det_lang = _transcribe_cached(
+        local_v, whisper_model=whisper_model, use_gpu=use_gpu, log=log,
+        progress=(lambda f: progress(0.65 * f)) if progress else None,
+    )
+    if not segs:
+        raise RuntimeError("Không nhận dạng được lời nói nào trong video để chấm điểm cắt clip.")
+
+    parts = duration_preset.split("-")
+    min_d = float(parts[0]) if len(parts) == 2 else 30.0
+    max_d = float(parts[1]) if len(parts) == 2 else 60.0
+
+    if log:
+        log(f"🔥 Đang dùng AI chấm điểm tìm tối đa {max_clips} khoảnh khắc dễ viral ({min_d:.0f}–{max_d:.0f}s)...")
+    clips = llm_engine.score_viral_shorts(
+        segments=segs,
+        min_dur=min_d,
+        max_dur=max_d,
+        max_clips=max_clips,
+        target_lang=det_lang or "vi",
+        ai_mode=ai_mode,
+        offline_model_key=offline_model_key,
+        log=log,
+        cancelled=cancelled,
+    )
+    if progress:
+        progress(1.0)
+    return local_v, segs, clips
+
+
+def export_viral_clips(
+    video_path: str,
+    all_segments: List[dict],
+    selected_clips: List[dict],
+    burn_sub_mode: str = "karaoke",  # "none" | "line" | "karaoke"
+    reup_916: bool = True,
+    logo_path: str = "",
+    hide_old_sub_roi: Optional[Tuple[float, float, float, float]] = None,
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> List[str]:
+    """Cut & render selected short clips into `<VideoName> - clips/`."""
+    src_p = Path(video_path).resolve()
+    clips_dir = src_p.parent / f"{src_p.stem} - clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    info = media.probe(str(src_p))
+    W, H = info["width"], info["height"]
+    enc = pipeline._pick_encoder(use_gpu, W, H)
+
+    exported: List[str] = []
+    for idx, cl in enumerate(selected_clips, 1):
+        if cancelled and cancelled():
+            raise InterruptedError("Đã hủy cắt clip ngắn")
+        st = max(0.0, float(cl["start"]))
+        en = min(float(info["duration"]), float(cl["end"]))
+        dur = max(1.0, en - st)
+        safe_title = re.sub(r'[<>:"/\\|?*]+', "_", str(cl.get("title") or f"Clip {idx}")).strip()[:65]
+        out_file = clips_dir / f"{src_p.stem} - clip {idx} - {safe_title}.mp4"
+
+        if log:
+            log(f"✂️ Đang xuất Clip {idx}/{len(selected_clips)}: {safe_title} ({dur:.1f}s)...")
+
+        tmp_work = Path(tempfile.mkdtemp(prefix="vd_short_"))
+        try:
+            raw_cut = tmp_work / "cut.mp4"
+            enc_cut = pipeline._enc_args(enc, 20, W, H, info["fps"])
+            media.run([
+                "ffmpeg", "-y", "-v", "error", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}",
+                "-i", str(src_p), *enc_cut, "-c:a", "aac", "-b:a", "192k", str(raw_cut)
+            ])
+
+            cur_video = raw_cut
+            if hide_old_sub_roi or reup_916 or logo_path:
+                framed = tmp_work / "framed.mp4"
+                reup.render_standalone_reup(
+                    video_path=str(cur_video),
+                    out_path=str(framed),
+                    aspect_code="9:16" if reup_916 else "original",
+                    layout_code="blur_pad",
+                    logo_path=logo_path,
+                    hide_old_sub_roi=hide_old_sub_roi,
+                    hide_old_sub_mode="blur" if hide_old_sub_roi else "none",
+                    use_gpu=use_gpu,
+                )
+                cur_video = framed
+
+            if burn_sub_mode in ("line", "karaoke"):
+                clip_segs = []
+                for s in all_segments:
+                    if float(s["end"]) > st + 0.15 and float(s["start"]) < en - 0.15:
+                        cs = max(0.0, float(s["start"]) - st)
+                        ce = min(dur, float(s["end"]) - st)
+                        clip_segs.append({
+                            "start": cs,
+                            "end": ce,
+                            "text": s["text"],
+                            "translation": s.get("translation") or s["text"],
+                        })
+                if clip_segs:
+                    c_info = media.probe(str(cur_video))
+                    cfg_s = config.Settings(
+                        sub_style_mode="karaoke" if burn_sub_mode == "karaoke" else "standard",
+                        sub_place_on_old=False,
+                    )
+                    ass_txt = subtitles.build_ass(
+                        clip_segs, [], 4.0, c_info["width"], c_info["height"], "Arial", cfg_s
+                    )
+                    (tmp_work / "clip.ass").write_text(ass_txt, encoding="utf-8-sig")
+                    enc_f = pipeline._enc_args(enc, 20, c_info["width"], c_info["height"], c_info["fps"])
+                    subbed_p = tmp_work / "subbed.mp4"
+                    import subprocess
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error", "-i", str(cur_video),
+                            "-vf", "subtitles=clip.ass", *enc_f, "-c:a", "copy",
+                            "-movflags", "+faststart", str(subbed_p)
+                        ],
+                        cwd=str(tmp_work),
+                        check=True,
+                        creationflags=flags,
+                    )
+                    cur_video = subbed_p
+
+            shutil.copy2(cur_video, out_file)
+            exported.append(str(out_file))
+            try:
+                from . import social_hub
+                social_hub.register_library_item(str(out_file), title=out_file.stem, source_url=str(src_p), kind="clip")
+            except Exception:
+                pass
+        finally:
+            shutil.rmtree(tmp_work, ignore_errors=True)
+
+        if progress:
+            progress(idx / len(selected_clips))
+
+    return exported
+
+
+# =============================================================================
+# TOOL 2: AI MOVIE RECAP GENERATOR (`Tóm tắt phim...`)
+# =============================================================================
+def create_movie_recap(
+    source_or_url: str,
+    target_minutes: float = 4.0,
+    narrate_lang: str = "vi",
+    tts_engine_name: str = "omnivoice",
+    voice_preset_or_id: str = "male_deep",
+    whisper_model: str = "medium",
+    ai_mode: str = "gemini",
+    offline_model_key: str = "qwen2.5-3b",
+    burn_subs: bool = True,
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, List[dict]]:
+    """Create a complete narrated Movie Recap video `<Title> - recap.mp4`."""
+    local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
+    src_p = Path(local_v).resolve()
+    info = media.probe(str(src_p))
+    W, H = info["width"], info["height"]
+    dur = float(info["duration"])
+    target_sec = max(30.0, min(dur * 0.85, float(target_minutes) * 60.0))
+
+    segs, _det = _transcribe_cached(
+        str(src_p), whisper_model=whisper_model, use_gpu=use_gpu, log=log,
+        progress=(lambda f: progress(0.35 * f)) if progress else None,
+    )
+    if not segs:
+        raise RuntimeError("Bộ phim không có phụ đề hoặc lời thoại để AI tóm tắt cốt truyện.")
+
+    lang_obj = config.LANGUAGES.get(narrate_lang, config.LANGUAGES["vi"])
+    if log:
+        log(f"🧠 AI đang đọc toàn bộ mạch phim và viết kịch bản Tóm tắt phim (~{target_minutes:.1f} phút)...")
+    chapters = llm_engine.generate_movie_recap_script(
+        segments=segs,
+        movie_duration=dur,
+        target_recap_seconds=target_sec,
+        narrate_lang_name=lang_obj.name,
+        ai_mode=ai_mode,
+        offline_model_key=offline_model_key,
+        log=log,
+        cancelled=cancelled,
+    )
+    if not chapters:
+        raise RuntimeError("AI không sinh được phân đoạn tóm tắt phim.")
+    if progress:
+        progress(0.50)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="vd_recap_"))
+    enc = pipeline._pick_encoder(use_gpu, W, H)
+    enc_flags = pipeline._enc_args(enc, 20, W, H, info["fps"])
+
+    try:
+        # Synthesize narration per chapter to know exact spoken length of each beat!
+        part_files: List[Path] = []
+        recap_subs: List[dict] = []
+        timeline_cursor = 0.0
+
+        for idx, ch in enumerate(chapters):
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy làm Tóm tắt phim")
+            nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
+            if tts_engine_name == "omnivoice" and omnivoice_tts.is_omnivoice_available():
+                omnivoice_tts.synthesize_preview_omnivoice(
+                    text=ch["narration"],
+                    target_lang=narrate_lang,
+                    preset=voice_preset_or_id or "male_deep",
+                    out_wav=str(nar_wav),
+                    use_gpu=use_gpu,
+                    num_step=16,
+                    log=None,
+                )
+            else:
+                v_spec = voice_preset_or_id if "Neural" in (voice_preset_or_id or "") else lang_obj.voice_male
+                tts.synthesize_preview(ch["narration"], v_spec, str(nar_wav))
+
+            nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
+            beat_dur = max(1.5, len(nar_audio) / float(SR) + 0.30)
+            ch["spoken_duration"] = round(beat_dur, 2)
+
+            # Extract matching scene window from movie & time-fit smoothly to beat_dur
+            sst = float(ch["scene_start"])
+            sen = min(dur, max(sst + 2.5, float(ch["scene_end"])))
+            raw_scene_dur = sen - sst
+            pts_factor = beat_dur / raw_scene_dur  # stretch/compress visual slightly to match narration
+
+            part_mp4 = tmp_dir / f"part_{idx:03d}.mp4"
+            # Mix movie original audio softly at 12% underneath crisp narration
+            if info["has_audio"]:
+                orig_slice_wav = tmp_dir / f"orig_{idx:03d}.wav"
+                media.run([
+                    "ffmpeg", "-y", "-v", "error", "-ss", f"{sst:.3f}", "-t", f"{beat_dur:.3f}",
+                    "-i", str(src_p), "-ac", "2", "-ar", str(SR), str(orig_slice_wav)
+                ])
+                bg_a = media.load_audio(str(orig_slice_wav), SR, 2) * 0.12
+            else:
+                bg_a = np.zeros((2, int(beat_dur * SR)), dtype=np.float32)
+
+            n_samp = int(beat_dur * SR)
+            mix_a = np.zeros((2, n_samp), dtype=np.float32)
+            bg_take = min(n_samp, bg_a.shape[1])
+            mix_a[:, :bg_take] += bg_a[:, :bg_take]
+            nar_take = min(n_samp, len(nar_audio))
+            mix_a[:, :nar_take] += nar_audio[:nar_take][None, :] * 1.05
+            mix_a = np.clip(mix_a, -0.98, 0.98)
+            mix_wav = tmp_dir / f"mix_{idx:03d}.wav"
+            media.save_wav(str(mix_wav), mix_a, SR)
+
+            media.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{sst:.3f}", "-t", f"{raw_scene_dur:.3f}", "-i", str(src_p),
+                "-i", str(mix_wav),
+                "-vf", f"setpts={pts_factor:.5f}*PTS,fps={info['fps']:.3f}",
+                "-map", "0:v:0", "-map", "1:a:0",
+                *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4)
+            ])
+            part_files.append(part_mp4)
+            recap_subs.append({
+                "start": timeline_cursor,
+                "end": timeline_cursor + beat_dur - 0.12,
+                "text": ch["narration"],
+                "translation": ch["narration"],
+            })
+            timeline_cursor += beat_dur
+
+            if progress:
+                progress(0.50 + 0.42 * ((idx + 1) / len(chapters)))
+
+        concat_txt = tmp_dir / "concat.txt"
+        concat_txt.write_text(
+            "\n".join(f"file '{pf.name}'" for pf in part_files) + "\n", encoding="utf-8"
+        )
+        merged_mp4 = tmp_dir / "merged.mp4"
+        import subprocess
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", "concat.txt", "-c", "copy", "merged.mp4"],
+            cwd=str(tmp_dir), check=True, creationflags=flags,
+        )
+
+        out_recap = src_p.with_name(f"{title} - recap.mp4")
+        if burn_subs and recap_subs:
+            cfg_s = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
+            (tmp_dir / "recap.ass").write_text(
+                subtitles.build_ass(recap_subs, [], 4.0, W, H, lang_obj.font, cfg_s),
+                encoding="utf-8-sig",
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
+                    "-vf", "subtitles=recap.ass", *enc_flags, "-c:a", "copy",
+                    "-movflags", "+faststart", str(out_recap)
+                ],
+                cwd=str(tmp_dir), check=True, creationflags=flags,
+            )
+        else:
+            shutil.copy2(merged_mp4, out_recap)
+
+        try:
+            from . import social_hub
+            social_hub.register_library_item(str(out_recap), title=f"{title} - recap", source_url=str(src_p), kind="recap")
+        except Exception:
+            pass
+
+        if progress:
+            progress(1.0)
+        return str(out_recap), chapters
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# =============================================================================
+# TOOL 3: TEXT-BASED VIDEO EDITOR (`Sửa video theo lời nói...`)
+# =============================================================================
+def transcribe_for_text_edit(
+    source_or_url: str,
+    whisper_model: str = "medium",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, List[dict]]:
+    """Load or transcribe sentences for Text-Based Video Editing (persists saved edits beside local file)."""
+    local_v, _ = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
+    state_p = Path(local_v).with_suffix(".textedit.json")
+    if state_p.is_file():
+        try:
+            saved = json.loads(state_p.read_text(encoding="utf-8"))
+            if isinstance(saved, list) and saved:
+                if log:
+                    log(f"📂 Đã khôi phục phiên chỉnh sửa trước đó ({len(saved)} câu).")
+                return local_v, saved
+        except Exception:
+            pass
+
+    segs, _ = _transcribe_cached(local_v, whisper_model=whisper_model, use_gpu=use_gpu, log=log, progress=progress)
+    rows = []
+    for s in segs:
+        clean_t = s["text"].strip().strip(".,?!")
+        is_filler = bool(FILLER_WORDS_RE.match(clean_t))
+        rows.append({
+            "keep": True,
+            "start": float(s["start"]),
+            "end": float(s["end"]),
+            "text": s["text"],
+            "is_filler": is_filler,
+        })
+    save_text_edit_state(local_v, rows)
+    return local_v, rows
+
+
+def save_text_edit_state(video_path: str, rows: List[dict]):
+    try:
+        Path(video_path).with_suffix(".textedit.json").write_text(
+            json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def compute_kept_intervals(
+    rows: List[dict],
+    total_dur: float,
+    cut_silence_over_sec: float = 0.0,  # 0 = keep natural gaps, >0 = shrink gaps > X down to 0.33s
+    remove_fillers: bool = False,
+) -> List[Tuple[float, float, str]]:
+    """Build ordered `(start, end, text)` intervals from kept rows + silence/filler rules."""
+    active = []
+    for r in rows:
+        if not r.get("keep", True):
+            continue
+        txt = str(r.get("text") or "").strip()
+        if remove_fillers and FILLER_WORDS_RE.match(txt.strip(".,?!")):
+            continue
+        st = max(0.0, float(r["start"]))
+        en = min(total_dur, max(st + 0.12, float(r["end"])))
+        active.append((st, en, txt))
+
+    if not active:
+        return []
+
+    if cut_silence_over_sec <= 0:
+        # Merge adjacent kept sentences if gap is normal so we don't make unnecessary micro-cuts
+        merged = [[active[0][0], active[0][1], [active[0][2]]]]
+        for st, en, txt in active[1:]:
+            if st - merged[-1][1] <= 0.45:
+                merged[-1][1] = en
+                merged[-1][2].append(txt)
+            else:
+                merged.append([st, en, [txt]])
+        return [(m[0], m[1], " ".join(m[2])) for m in merged]
+
+    # Shrink silences longer than `cut_silence_over_sec` down to 0.33s (0.165s pad on each side)
+    pad = 0.165
+    intervals: List[Tuple[float, float, str]] = []
+    for st, en, txt in active:
+        s_pad = max(0.0, st - pad)
+        e_pad = min(total_dur, en + pad)
+        if intervals and s_pad <= intervals[-1][1]:
+            prev_s, _prev_e, prev_t = intervals[-1]
+            intervals[-1] = (prev_s, max(_prev_e, e_pad), f"{prev_t} {txt}".strip())
+        else:
+            intervals.append((s_pad, e_pad, txt))
+    return intervals
+
+
+def render_text_edited_video(
+    video_path: str,
+    rows: List[dict],
+    cut_silence_over_sec: float = 1.2,
+    remove_fillers: bool = True,
+    burn_sub_mode: str = "none",  # "none" | "line" | "karaoke"
+    save_srt: bool = False,
+    reup_aspect: str = "original",
+    logo_path: str = "",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> str:
+    """Render seamless `<Name> - edited.mp4` (never overwriting previous edits!)."""
+    src_p = Path(video_path).resolve()
+    save_text_edit_state(str(src_p), rows)
+    info = media.probe(str(src_p))
+    W, H = info["width"], info["height"]
+    dur = float(info["duration"])
+
+    intervals = compute_kept_intervals(rows, dur, cut_silence_over_sec, remove_fillers)
+    if not intervals:
+        raise RuntimeError("Bạn đã bỏ chọn toàn bộ các câu thoại — hãy giữ lại ít nhất 1 câu!")
+
+    # Check free disk space first
+    free_bytes = shutil.disk_usage(str(src_p.parent)).free
+    est_bytes = int(src_p.stat().st_size * (sum(e - s for s, e, _ in intervals) / max(1.0, dur)) * 1.3)
+    if free_bytes < est_bytes + 100 * 1024 * 1024:
+        raise RuntimeError("Ổ đĩa không đủ dung lượng trống để xuất video mới!")
+
+    # Unique non-overwriting output name (`Name - edited.mp4`, `Name - edited (2).mp4`...)
+    out_p = src_p.with_name(f"{src_p.stem} - edited.mp4")
+    idx_dup = 2
+    while out_p.exists():
+        out_p = src_p.with_name(f"{src_p.stem} - edited ({idx_dup}).mp4")
+        idx_dup += 1
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="vd_txtedit_"))
+    enc = pipeline._pick_encoder(use_gpu, W, H)
+    enc_flags = pipeline._enc_args(enc, 20, W, H, info["fps"])
+
+    try:
+        part_files: List[Path] = []
+        new_subs: List[dict] = []
+        cursor = 0.0
+
+        for i, (st, en, txt) in enumerate(intervals):
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy xuất video")
+            seg_d = max(0.15, en - st)
+            pf = tmp_dir / f"seg_{i:04d}.mp4"
+            media.run([
+                "ffmpeg", "-y", "-v", "error", "-ss", f"{st:.3f}", "-t", f"{seg_d:.3f}",
+                "-i", str(src_p), *enc_flags, "-c:a", "aac", "-b:a", "192k", str(pf)
+            ])
+            part_files.append(pf)
+            new_subs.append({"start": cursor, "end": cursor + seg_d, "text": txt, "translation": txt})
+            cursor += seg_d
+            if progress:
+                progress(0.80 * ((i + 1) / len(intervals)))
+
+        (tmp_dir / "list.txt").write_text(
+            "\n".join(f"file '{pf.name}'" for pf in part_files) + "\n", encoding="utf-8"
+        )
+        import subprocess
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        joined = tmp_dir / "joined.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "joined.mp4"],
+            cwd=str(tmp_dir), check=True, creationflags=flags,
+        )
+
+        cur_v = joined
+        if reup_aspect != "original" or logo_path:
+            framed = tmp_dir / "framed.mp4"
+            reup.render_standalone_reup(
+                str(cur_v), str(framed), aspect_code=reup_aspect, layout_code="blur_pad",
+                logo_path=logo_path, use_gpu=use_gpu, log=log,
+            )
+            cur_v = framed
+
+        if burn_sub_mode in ("line", "karaoke"):
+            c_info = media.probe(str(cur_v))
+            cfg_s = config.Settings(
+                sub_style_mode="karaoke" if burn_sub_mode == "karaoke" else "standard",
+                sub_place_on_old=False,
+            )
+            (tmp_dir / "edit.ass").write_text(
+                subtitles.build_ass(new_subs, [], 4.0, c_info["width"], c_info["height"], "Arial", cfg_s),
+                encoding="utf-8-sig",
+            )
+            subbed = tmp_dir / "subbed.mp4"
+            enc_f = pipeline._enc_args(enc, 20, c_info["width"], c_info["height"], c_info["fps"])
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-i", str(cur_v),
+                    "-vf", "subtitles=edit.ass", *enc_f, "-c:a", "copy",
+                    "-movflags", "+faststart", str(subbed)
+                ],
+                cwd=str(tmp_dir), check=True, creationflags=flags,
+            )
+            cur_v = subbed
+
+        shutil.copy2(cur_v, out_p)
+        if save_srt:
+            out_p.with_suffix(".srt").write_text(subtitles.build_srt(new_subs), encoding="utf-8")
+
+        try:
+            from . import social_hub
+            social_hub.register_library_item(str(out_p), title=out_p.stem, source_url=str(src_p), kind="edited")
+        except Exception:
+            pass
+
+        if progress:
+            progress(1.0)
+        return str(out_p)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# =============================================================================
+# TOOL 4: GPU FRAME EXTRACTOR (`Tách hình từ video`)
+# =============================================================================
+def extract_video_frames(
+    source_or_url: str,
+    mode: str = "every_n_sec",   # "every_n_sec" | "scene_change" | "even_count" | "timestamps"
+    interval_sec: float = 5.0,
+    even_count: int = 12,
+    timestamps_str: str = "",
+    img_format: str = "jpg",     # "jpg" | "png" | "webp"
+    max_height: int = 1080,      # 720 | 1080 | 2160
+    make_contact_grid: bool = True,
+    out_root_dir: str = "",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, int]:
+    """Extract crisp frames from video + optional contact sheet grid image."""
+    local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
+    src_p = Path(local_v).resolve()
+    info = media.probe(str(src_p))
+    dur = max(0.5, float(info["duration"]))
+
+    base_out = Path(out_root_dir) if out_root_dir else src_p.parent
+    folder = base_out / f"{title}_frames"
+    folder.mkdir(parents=True, exist_ok=True)
+    ext = img_format.lower().strip(".")
+
+    hw = ["-hwaccel", "auto"] if use_gpu else []
+    scale_vf = f"scale=-2:'min({max_height},ih)'"
+
+    if mode == "timestamps":
+        pts = []
+        for tok in re.split(r"[,;\s]+", timestamps_str.strip()):
+            if not tok:
+                continue
+            parts = [float(x) for x in tok.split(":")]
+            sec = parts[0] if len(parts) == 1 else (parts[0] * 60 + parts[1] if len(parts) == 2 else parts[0] * 3600 + parts[1] * 60 + parts[2])
+            pts.append(max(0.0, min(dur, sec)))
+        for idx, sec in enumerate(pts, 1):
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy tách ảnh")
+            out_img = folder / f"frame_{idx:03d}_{int(sec//60):02d}m{int(sec%60):02d}s.{ext}"
+            media.run(["ffmpeg", "-y", "-v", "error", *hw, "-ss", f"{sec:.3f}", "-i", str(src_p), "-frames:v", "1", "-vf", scale_vf, str(out_img)])
+    elif mode == "scene_change":
+        vf = f"select='gt(scene,0.28)',{scale_vf}"
+        media.run([
+            "ffmpeg", "-y", "-v", "error", *hw, "-i", str(src_p),
+            "-vf", vf, "-vsync", "vfr", str(folder / f"scene_%04d.{ext}")
+        ])
+    else:
+        step = max(0.2, interval_sec if mode == "every_n_sec" else (dur / max(1, even_count)))
+        vf = f"fps=1/{step:.4f},{scale_vf}"
+        media.run([
+            "ffmpeg", "-y", "-v", "error", *hw, "-i", str(src_p),
+            "-vf", vf, str(folder / f"frame_%04d.{ext}")
+        ])
+
+    imgs = sorted([p for p in folder.glob(f"*.{ext}") if not p.stem.endswith("_grid")])
+    if make_contact_grid and len(imgs) >= 2:
+        sample_imgs = imgs[:36]
+        cols = min(4, len(sample_imgs))
+        rows_n = int(math.ceil(len(sample_imgs) / cols))
+        tw, th = 420, 236
+        canvas = np.full((rows_n * th, cols * tw, 3), 18, dtype=np.uint8)
+        for k, ip in enumerate(sample_imgs):
+            im = cv2.imdecode(np.fromfile(str(ip), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if im is None:
+                continue
+            resized = cv2.resize(im, (tw - 6, th - 6), interpolation=cv2.INTER_AREA)
+            r_i, c_i = divmod(k, cols)
+            y0, x0 = r_i * th + 3, c_i * tw + 3
+            canvas[y0 : y0 + th - 6, x0 : x0 + tw - 6] = resized
+        grid_p = folder / f"00_Tong_hop_luoi_anh_grid.{ext}"
+        ok, enc_buf = cv2.imencode(f".{ext}", canvas)
+        if ok:
+            grid_p.write_bytes(enc_buf.tobytes())
+
+    return str(folder), len(imgs)
+
+
+# =============================================================================
+# TOOL 5: SUBTITLE EXTRACTOR (SRT/VTT/ASS/LRC/BILINGUAL/KARAOKE) & SUMMARY
+# =============================================================================
+def extract_subtitles_tool(
+    source_or_url: str,
+    out_format: str = "srt",     # "srt" | "vtt" | "ass" | "lrc" | "karaoke_mp4"
+    translate_to: str = "",      # "" = keep original language, or "vi", "en"...
+    bilingual: bool = False,
+    whisper_model: str = "medium",
+    ai_mode: str = "gemini",
+    offline_model_key: str = "qwen2.5-3b",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> str:
+    local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
+    src_p = Path(local_v).resolve()
+    segs, det_lang = _transcribe_cached(
+        str(src_p), whisper_model=whisper_model, use_gpu=use_gpu, log=log,
+        progress=(lambda f: progress(0.55 * f)) if progress else None,
+    )
+    if not segs:
+        raise RuntimeError("Không tìm thấy lời nói hoặc phụ đề trong video.")
+
+    if translate_to and translate_to != det_lang:
+        src_obj = config.LANGUAGES.get(det_lang, config.LANGUAGES["en"])
+        tgt_obj = config.LANGUAGES.get(translate_to, config.LANGUAGES["vi"])
+        if ai_mode == "gemini":
+            from . import auth, gemini_translate
+            raw_k = auth.get_account_gemini_key()
+            trans = gemini_translate.translate_script_with_gemini(
+                segs, src_obj.name, tgt_obj.name, raw_k, log=log or print, cancelled=cancelled
+            )
+        else:
+            trans = llm_engine.translate_script_offline(
+                segs, src_obj.name, tgt_obj.name, model_key=offline_model_key, log=log, cancelled=cancelled
+            )
+        for s, t in zip(segs, trans):
+            s["translation"] = t
+    else:
+        for s in segs:
+            s["translation"] = s["text"]
+
+    if out_format == "karaoke_mp4":
+        info = media.probe(str(src_p))
+        cfg_k = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
+        ass_txt = subtitles.build_ass(segs, [], 4.0, info["width"], info["height"], "Arial", cfg_k)
+        ass_out = src_p.with_name(f"{title}.karaoke.ass")
+        mp4_out = src_p.with_name(f"{title}.karaoke.mp4")
+        ass_out.write_text(ass_txt, encoding="utf-8-sig")
+        enc = pipeline._pick_encoder(use_gpu, info["width"], info["height"])
+        enc_f = pipeline._enc_args(enc, 20, info["width"], info["height"], info["fps"])
+        import subprocess
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(src_p),
+                "-vf", f"subtitles={ass_out.name}", *enc_f, "-c:a", "copy",
+                "-movflags", "+faststart", str(mp4_out)
+            ],
+            cwd=str(src_p.parent), check=True, creationflags=flags,
+        )
+        if progress:
+            progress(1.0)
+        return str(mp4_out)
+
+    out_file = src_p.with_name(f"{title}.{out_format}")
+    if out_format == "vtt":
+        out_file.write_text(subtitles.build_vtt(segs, bilingual=bilingual), encoding="utf-8")
+    elif out_format == "lrc":
+        out_file.write_text(subtitles.build_lrc(segs), encoding="utf-8")
+    elif out_format == "ass":
+        cfg_a = config.Settings(sub_style_mode="bilingual" if bilingual else "standard", sub_place_on_old=False)
+        out_file.write_text(subtitles.build_ass(segs, [], 4.0, 1920, 1080, "Arial", cfg_a), encoding="utf-8-sig")
+    else:
+        out_file.write_text(subtitles.build_srt(segs, bilingual=bilingual), encoding="utf-8")
+
+    if progress:
+        progress(1.0)
+    return str(out_file)

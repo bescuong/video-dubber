@@ -211,19 +211,22 @@ class Settings:
     source_lang: str = "auto"            # "auto" or key of LANGUAGES
     target_lang: str = "vi"
     whisper_model: str = "medium"
-    translation_engine: str = "gemini"   # "gemini" (AI Context Script) | "nllb" (Offline MT)
+    translation_engine: str = "gemini"   # "gemini" (AI Context Script) | "offline_llm" (Local Qwen GGUF/Ollama) | "nllb" (Offline MT)
+    offline_llm_model: str = "qwen2.5-3b" # "qwen2.5-3b" | "qwen2.5-7b" | "ollama"
     translation_style: str = "auto_natural"  # key of gemini_translate.TRANSLATION_STYLES
     translation_notes: str = ""          # custom pronoun/glossary instructions
     gemini_fallback_nllb: bool = True    # fallback to NLLB only if all 8 Gemini models exhaust quota
     nllb_model: str = "facebook/nllb-200-distilled-600M"
     use_gpu: bool = True
-    separate_vocals: bool = True         # Demucs: keep background music/effects
+    separate_vocals: bool = True         # Keep background music/effects
+    separator_mode: str = "demucs"       # "demucs" (2-stem) | "bandit_keep_both" (3-stem Music+SFX) | "bandit_sfx_only" (3-stem SFX only, remove music!)
     original_vocals_volume: float = 0.0  # 0..1, keep a bit of original voice
     dub_volume: float = 1.05
+    keep_orig_audio_track: bool = False  # Keep original audio as secondary audio stream (Track 2) in MP4
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)
     min_gap_ms: int = 240                # natural 240ms breath pause between consecutive sentences
     tts_engine: str = "omnivoice"        # "omnivoice" | "edge"
-    omnivoice_preset: str = "design_auto" # default native clear voice design (zero foreign clone muffle!)
+    omnivoice_preset: str = "design_auto" # default native clear voice design, or "myvoice:<id>" from Voice Recorder!
     omnivoice_ref_audio: str = ""        # custom .wav/.mp3 path when omnivoice_preset == "clone_file"
     omnivoice_steps: int = 16            # OmniVoice diffusion steps: 16 (fast crisp) | 24 (high) | 32 (ultra)
     voice_mode: str = "auto_character"   # auto_character | auto | male | female | custom (Edge TTS)
@@ -231,6 +234,8 @@ class Settings:
     # subtitles
     blur_old_subs: bool = True
     burn_new_subs: bool = True
+    sub_style_mode: str = "standard"     # "standard" | "karaoke" (word-by-word gold highlight) | "bilingual" (Translated + Source)
+    save_external_srt: bool = False      # Save companion Title.<lang>.srt alongside rendered video
     sub_region_left: float = 0.02        # horizontal left edge of movable ROI (0..1)
     sub_region_right: float = 0.98       # horizontal right edge of movable ROI (0..1)
     sub_region_top: float = 0.72         # vertical top edge of movable ROI (0..1)
@@ -240,6 +245,14 @@ class Settings:
     sub_font_size: int = 0               # 0 = auto consistent size
     sub_place_on_old: bool = True        # align unified subtitle Y-band with old subs
     sub_bg_box: bool = False             # semi-transparent dark backdrop behind new subtitle text
+    # Re-up framing & post copy
+    reup_enabled: bool = False           # Apply Re-up frame/PiP/logo in the same pass
+    reup_aspect: str = "9:16"            # "original" | "9:16" | "1:1" | "4:5" | "16:9"
+    reup_layout: str = "blur_pad"        # "blur_pad" | "crop_fill" | "pip"
+    reup_logo_path: str = ""             # Optional PNG/JPG watermark logo
+    reup_logo_pos: str = "top_right"     # "top_right" | "top_left" | "bottom_right" | "bottom_left"
+    reup_logo_scale: int = 14            # Logo width % of canvas (5..40)
+    reup_gen_post_txt: bool = False      # Auto-generate Title.post.txt (Title, Summary, Description & Hashtags)
     video_crf: int = 20
 
     def to_dict(self):

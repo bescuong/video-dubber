@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Video Dubber Studio — Trình Tải & Dịch Video 1 Chạm",
+  "version": "3.0.0",
+  "description": "Gửi liên kết video, bài đăng hoặc ảnh kèm phiên đăng nhập từ Chrome/Edge/Brave sang ứng dụng Video Dubber Studio.",
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "cookies"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gửi sang Video Dubber Studio"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
