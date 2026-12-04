@@ -2,5 +2,6 @@
   "version": "3.1.1",
   "repo": "bescuong/video-dubber",
   "notes": "Bản vá v3.1.1 — Khắc phục lỗi tạo giọng trong Tóm Tắt Phim AI (Movie Recap) & Tinh chỉnh bố cục nút không bị khuất chữ:\n- Khắc phục triệt để lỗi 'module dubber.omnivoice_tts has no attribute synthesize_preview_omnivoice' khi chạy công cụ Tóm Tắt Phim AI.\n- Bổ sung thêm tùy chọn giọng Edge TTS siêu nhanh (nhẹ VRAM cho card 3GB–4GB) ngay trong Tóm Tắt Phim AI.\n- Tách thanh chọn tệp phim và tùy chọn Tóm tắt phim / Cắt Shorts thành 2 hàng thoáng rộng, hiển thị đầy đủ 100% chữ trên nút và nhãn menu.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.1/VideoDubber_HotPatch_v3.1.1.zip"
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.1/VideoDubber_HotPatch_v3.1.1.zip",
+  "sha256": "ec8d7a53b6c125e6307933192796a750bd2edf9f6e29f320e5584aaafe29832f"
 }
