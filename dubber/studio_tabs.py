@@ -78,6 +78,16 @@ def _play_media_default(path_str: str):
         os.startfile(path_str)  # type: ignore[attr-defined]
 
 
+_LIVE_QTHREADS: set[QThread] = set()
+
+
+def keep_qthread_alive(th: QThread):
+    """Hold a strong Python reference to `th` until Qt's C++ OS thread has completely finished exiting,
+    preventing `qFatal('QThread: Destroyed while thread is still running')` crashes."""
+    _LIVE_QTHREADS.add(th)
+    th.finished.connect(lambda t=th: QTimer.singleShot(600, lambda: _LIVE_QTHREADS.discard(t)))
+
+
 class GenericTaskWorker(QThread):
     """Reusable background QThread for non-blocking studio tasks."""
     log_sig = Signal(str)
@@ -87,6 +97,7 @@ class GenericTaskWorker(QThread):
 
     def __init__(self, fn: Callable, *args, **kwargs):
         super().__init__()
+        keep_qthread_alive(self)
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
@@ -485,6 +496,7 @@ class _DownloadItemThread(QThread):
 
     def __init__(self, task: downloader.DownloadTaskSpec, cfg: downloader.DownloaderSettings):
         super().__init__()
+        keep_qthread_alive(self)
         self.task = task
         self.cfg = cfg
         self._stop_mode = ""  # "" | "cancel" | "stop_save"
@@ -535,15 +547,24 @@ class DownloaderTab(QWidget):
         self._ext_cookie_path = cookie_path
         self._analyze_clicked()
 
-    def enqueue_urls_batch(self, urls: List[str], auto_action: str = "none"):
-        for u in urls:
+    def enqueue_urls_batch(self, items_or_urls: List, auto_action: str = "none"):
+        for entry in items_or_urls:
+            if isinstance(entry, dict):
+                u = str(entry.get("url") or "").strip()
+                t_title = str(entry.get("title") or u).strip()
+            else:
+                u = str(entry).strip()
+                t_title = u
+            if not u:
+                continue
             tid = f"dl_{int(time.time()*1000)}_{len(self.tasks)}"
             t = downloader.DownloadTaskSpec(
                 task_id=tid,
                 url=u,
-                title=u,
+                title=t_title,
+                custom_filename=t_title if t_title != u else "",
                 media_mode=self.cb_mode.currentData() or "video_mp4_h264",
-                quality_height=int(self.cb_quality.currentData() or 1080),
+                quality_height=int(self.cb_quality.currentData() if self.cb_quality.currentData() is not None else 1080),
                 save_dir=self.ed_save_dir.text().strip() or self.cfg.save_dir,
                 auto_action_after=auto_action,
             )
@@ -767,6 +788,10 @@ class DownloaderTab(QWidget):
         qv.addWidget(self.tbl_q, 1)
 
         q_bar = QHBoxLayout()
+        btn_resume_q = QPushButton("▶ Chạy / Thử lại")
+        btn_resume_q.setStyleSheet("QPushButton { background:#ecfdf5; color:#059669; border:1px solid #a7f3d0; font-weight:bold; }")
+        btn_resume_q.clicked.connect(self._resume_or_retry_selected)
+
         btn_dub_sel = QPushButton("🎙 Đẩy sang Lồng tiếng")
         btn_dub_sel.setStyleSheet("QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; }")
         btn_dub_sel.clicked.connect(self._send_selected_to_dub)
@@ -774,7 +799,7 @@ class DownloaderTab(QWidget):
         btn_reup_sel = QPushButton("📱 Đóng khung Re-up 9:16")
         btn_reup_sel.clicked.connect(self._reup_selected)
 
-        btn_stop_live = QPushButton("⏹ Dừng & Lưu Live")
+        btn_stop_live = QPushButton("⏹ Dừng && Lưu Live")
         btn_stop_live.clicked.connect(lambda: self._stop_selected("stop_save"))
 
         btn_cancel = QPushButton("✖ Hủy mục chọn")
@@ -788,6 +813,7 @@ class DownloaderTab(QWidget):
 
         self.chk_shutdown = QCheckBox("⏻ Tắt máy khi xong")
 
+        q_bar.addWidget(btn_resume_q)
         q_bar.addWidget(btn_dub_sel)
         q_bar.addWidget(btn_reup_sel)
         q_bar.addWidget(btn_stop_live)
@@ -953,7 +979,9 @@ class DownloaderTab(QWidget):
                 t.progress = pct
                 t.speed_text = spd
                 if r < self.tbl_q.rowCount():
-                    self.tbl_q.item(r, 4).setText(f"{pct:.1f}%  ({spd})")
+                    it = self.tbl_q.item(r, 4)
+                    if it is not None:
+                        it.setText(f"{pct:.1f}%  ({spd})")
                 break
 
     def _on_task_done(self, tid: str, saved_path: str):
@@ -1037,6 +1065,22 @@ class DownloaderTab(QWidget):
             elif t.status == "queued":
                 t.status = "cancelled"
         self._refresh_queue_table()
+
+    def _resume_or_retry_selected(self):
+        idxs = self._selected_task_indices()
+        if idxs:
+            for r in idxs:
+                if self.tasks[r].status in ("error", "cancelled", "queued"):
+                    self.tasks[r].status = "queued"
+                    self.tasks[r].error_msg = ""
+        else:
+            for t in self.tasks:
+                if t.status in ("error", "queued"):
+                    t.status = "queued"
+                    t.error_msg = ""
+        downloader.save_persistent_queue(self.tasks)
+        self._refresh_queue_table()
+        self._pump_queue()
 
     def _clear_finished(self):
         self.tasks = [t for t in self.tasks if t.status in ("queued", "downloading")]
@@ -2031,17 +2075,18 @@ class SocialEcosystemTab(QWidget):
             self.tbl_tr.setItem(r, 6, QTableWidgetItem(f"{d//60}:{d%60:02d}"))
 
     def _queue_trending(self, action: str):
-        urls = [
-            self._trending_items[r]["url"]
+        picked = [
+            {"url": self._trending_items[r]["url"], "title": self._trending_items[r].get("title", "")}
             for r in range(self.tbl_tr.rowCount())
-            if self.tbl_tr.item(r, 0).checkState() == Qt.Checked
+            if self.tbl_tr.item(r, 0) and self.tbl_tr.item(r, 0).checkState() == Qt.Checked
         ]
-        if not urls and self.tbl_tr.currentRow() >= 0:
-            urls = [self._trending_items[self.tbl_tr.currentRow()]["url"]]
-        if not urls:
+        if not picked and self.tbl_tr.currentRow() >= 0:
+            it = self._trending_items[self.tbl_tr.currentRow()]
+            picked = [{"url": it["url"], "title": it.get("title", "")}]
+        if not picked:
             QMessageBox.information(self, "Chọn video", "Hãy tích chọn ít nhất 1 video nổi bật trong bảng.")
             return
-        self.enqueue_download_urls.emit(urls, action)
+        self.enqueue_download_urls.emit(picked, action)
 
     # ---- 4B: Multi-Account Browser Sign-In ----
     def _build_accounts_ui(self) -> QWidget:

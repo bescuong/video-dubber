@@ -471,6 +471,88 @@ def _convert_to_universal_mp4_h264(src_file: Path, use_gpu: bool = True, log: Op
     return src_file
 
 
+def _download_bilibili_html5_fallback(
+    url: str,
+    save_dir: Path,
+    custom_filename: str = "",
+    on_progress: Optional[Callable[[float, str], None]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+    stop_flag: Optional[Callable[[], str]] = None,
+) -> str:
+    """Direct Bilibili guest-session MP4 downloader (`spi` buvid3/buvid4 + `platform=html5`) when
+    Bilibili's Akamai DASH mirror rejects international IPs with HTTP 403."""
+    m_bv = re.search(r"(BV[0-9A-Za-z]{10})", url)
+    if not m_bv:
+        raise RuntimeError("Không tìm thấy mã BV trong liên kết Bilibili.")
+    bvid = m_bv.group(1)
+
+    if on_log:
+        on_log(f"🌐 Đang khởi tạo phiên khách Bilibili (buvid) để tải trực tiếp {bvid}...")
+
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    base_hdr = {"User-Agent": ua, "Referer": f"https://www.bilibili.com/video/{bvid}/"}
+    ctx = ext_tools._ssl_contexts_for(url)[0]
+
+    with urllib.request.urlopen(
+        urllib.request.Request("https://api.bilibili.com/x/frontend/finger/spi", headers=base_hdr),
+        timeout=12, context=ctx,
+    ) as r_spi:
+        spi = json.loads(r_spi.read().decode("utf-8")).get("data", {})
+    ck = f"buvid3={spi.get('b_3', '')}; buvid4={spi.get('b_4', '')}"
+    api_hdr = {**base_hdr, "Cookie": ck}
+
+    with urllib.request.urlopen(
+        urllib.request.Request(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", headers=api_hdr),
+        timeout=12, context=ctx,
+    ) as r_v:
+        vdata = json.loads(r_v.read().decode("utf-8")).get("data") or {}
+
+    cid = vdata.get("cid")
+    if not cid:
+        raise RuntimeError("Không đọc được thông tin luồng phát từ Bilibili.")
+    raw_title = custom_filename.strip() or vdata.get("title") or bvid
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_title).strip(" ._")[:110] or bvid
+
+    play_url = (
+        f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}"
+        "&qn=80&fnval=1&platform=html5&high_quality=1"
+    )
+    with urllib.request.urlopen(urllib.request.Request(play_url, headers=api_hdr), timeout=12, context=ctx) as r_p:
+        pdata = json.loads(r_p.read().decode("utf-8")).get("data") or {}
+    durls = pdata.get("durl") or []
+    if not durls or not durls[0].get("url"):
+        raise RuntimeError("Bilibili không trả về luồng MP4 trực tiếp cho video này.")
+
+    stream_url = durls[0]["url"]
+    out_file = save_dir / f"{safe_title}.mp4"
+    tmp_part = save_dir / f"{safe_title}.mp4.part"
+
+    t0 = time.time()
+    downloaded = 0
+    with urllib.request.urlopen(urllib.request.Request(stream_url, headers=base_hdr), timeout=45, context=ctx) as resp:
+        total = int(resp.headers.get("Content-Length", "0") or 0)
+        with open(tmp_part, "wb") as out_f:
+            while True:
+                if stop_flag and stop_flag() == "cancel":
+                    raise InterruptedError("Đã hủy lượt tải")
+                buf = resp.read(256 * 1024)
+                if not buf:
+                    break
+                out_f.write(buf)
+                downloaded += len(buf)
+                if on_progress and total > 0:
+                    spd_mb = (downloaded / (1024 * 1024)) / max(0.1, time.time() - t0)
+                    on_progress(min(98.0, downloaded * 100.0 / total), f"{spd_mb:.1f} MB/s")
+
+    if out_file.exists():
+        out_file.unlink(missing_ok=True)
+    tmp_part.replace(out_file)
+    return str(out_file)
+
+
 def execute_download_task(
     task: DownloadTaskSpec,
     cfg: Optional[DownloaderSettings] = None,
@@ -529,11 +611,17 @@ def execute_download_task(
     # 2. Video / Audio / Livestream via yt-dlp (+ optional aria2c turbo)
     ytdlp = ext_tools.ensure_ytdlp(nightly=cfg.ytdlp_nightly, log=_emit_log)
     ff_dir = ext_tools.find_ffmpeg_dir()
-    aria2_exe = ext_tools.ensure_aria2(log=_emit_log) if (cfg.use_aria2 and not task.live_from_start and not task.clip_start) else None
+    is_bilibili = any(d in task.url.lower() for d in ("bilibili.com", "b23.tv"))
+    # Bilibili Akamai CDN rejects multi-connection aria2 without Referer/Cookie; skip aria2 on Bilibili
+    aria2_exe = (
+        ext_tools.ensure_aria2(log=_emit_log)
+        if (cfg.use_aria2 and not is_bilibili and not task.live_from_start and not task.clip_start)
+        else None
+    )
 
     def _run_ytdlp_once(allow_aria2: bool) -> str:
         if task.custom_filename.strip():
-            safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", task.custom_filename.strip())
+            safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", task.custom_filename.strip())[:110]
             out_tmpl = str(save_dir / f"{safe_stem}.%(ext)s")
         else:
             out_tmpl = str(save_dir / cfg.filename_template)
@@ -543,6 +631,7 @@ def execute_download_task(
             str(ytdlp),
             "--newline",
             "--no-playlist",
+            "--windows-filenames",
             "--concurrent-fragments", str(max(1, cfg.concurrent_fragments)),
             "-o", out_tmpl,
             "--print-to-file", "after_move:filepath", str(print_after_file),
@@ -674,7 +763,24 @@ def execute_download_task(
     except Exception:
         if aria2_exe:
             _emit_log("ℹ Trang web từ chối đa kết nối aria2 ➜ Tự động thử lại bằng kết nối tiêu chuẩn...")
-            final_path = _run_ytdlp_once(allow_aria2=False)
+            try:
+                final_path = _run_ytdlp_once(allow_aria2=False)
+            except InterruptedError:
+                raise
+            except Exception:
+                if is_bilibili and task.media_mode != "audio":
+                    final_path = _download_bilibili_html5_fallback(
+                        task.url, save_dir, task.custom_filename or task.title,
+                        on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
+                    )
+                else:
+                    raise
+        elif is_bilibili and task.media_mode != "audio":
+            _emit_log("ℹ Máy chủ DASH Bilibili chặn IP quốc tế (403) ➜ Tự động chuyển sang luồng HTML5 trực tiếp...")
+            final_path = _download_bilibili_html5_fallback(
+                task.url, save_dir, task.custom_filename or task.title,
+                on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
+            )
         else:
             raise
 

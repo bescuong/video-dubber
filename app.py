@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.1.1"
+EMBEDDED_APP_VERSION = "3.1.2"
 
 
 def _boot_hotpatch_if_newer():
@@ -142,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.1.2"
 
 
 def _app_icon() -> QIcon:
@@ -168,6 +168,10 @@ class SessionVerifyWorker(QThread):
     """Non-blocking live account status check against Firebase Auth & Firestore."""
     result_sig = Signal(bool, str)
 
+    def __init__(self):
+        super().__init__()
+        studio_tabs.keep_qthread_alive(self)
+
     def run(self):
         try:
             ok, msg = auth.verify_session_online()
@@ -191,6 +195,7 @@ class VoicePreviewWorker(QThread):
         omni_steps: int = 16,
     ):
         super().__init__()
+        studio_tabs.keep_qthread_alive(self)
         self.engine = engine
         self.voice_or_preset = voice_or_preset
         self.text = text
@@ -370,6 +375,7 @@ class PipelineWorker(QThread):
 
     def __init__(self, mode: str, video: str, settings: Settings, segments=None, output: str = None):
         super().__init__()
+        studio_tabs.keep_qthread_alive(self)
         self.mode = mode  # "analyze" | "render" | "both"
         self.video = video
         self.settings = settings

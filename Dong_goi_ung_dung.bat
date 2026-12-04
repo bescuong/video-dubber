@@ -40,7 +40,7 @@ if defined ISCC_PATH (
         echo ====================================================
         echo   HOÀN TẤT!
         echo   1. Thư mục chạy trực tiếp: dist\VideoDubber\VideoDubber.exe
-        echo   2. File cài đặt Setup:     Output\VideoDubber_v3.1.0_Setup.exe
+        echo   2. File cài đặt Setup:     Output\VideoDubber_v3.1.2_Setup.exe
         echo ====================================================
     )
 ) else (

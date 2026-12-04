@@ -1,7 +1,6 @@
 {
-  "version": "3.1.1",
+  "version": "3.1.2",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản vá v3.1.1 — Khắc phục lỗi tạo giọng trong Tóm Tắt Phim AI (Movie Recap) & Tinh chỉnh bố cục nút không bị khuất chữ:\n- Khắc phục triệt để lỗi 'module dubber.omnivoice_tts has no attribute synthesize_preview_omnivoice' khi chạy công cụ Tóm Tắt Phim AI.\n- Bổ sung thêm tùy chọn giọng Edge TTS siêu nhanh (nhẹ VRAM cho card 3GB–4GB) ngay trong Tóm Tắt Phim AI.\n- Tách thanh chọn tệp phim và tùy chọn Tóm tắt phim / Cắt Shorts thành 2 hàng thoáng rộng, hiển thị đầy đủ 100% chữ trên nút và nhãn menu.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.1/VideoDubber_HotPatch_v3.1.1.zip",
-  "sha256": "ec8d7a53b6c125e6307933192796a750bd2edf9f6e29f320e5584aaafe29832f"
+  "notes": "Bản vá v3.1.2 — Khắc phục vĩnh viễn lỗi tự thoát ứng dụng khi Tải từ Đa Kênh & Mở khóa tải Bilibili không cần tài khoản:\n- Khóa chặt vòng đời luồng nền QThread (`keep_qthread_alive`): chấm dứt 100% hiện tượng Qt tự đóng ứng dụng (`QThread: Destroyed while thread is still running`) khi một lượt tải hoàn tất hoặc gặp lỗi mạng.\n- Tích hợp bộ khởi tạo phiên khách Bilibili (`buvid3/buvid4` + luồng HTML5 trực tiếp): tải mượt video Bilibili từ bảng Săn Video Thịnh Hành mà không còn bị lỗi HTTP 403 chặn IP quốc tế, giữ nguyên tiêu đề gốc và tự động đẩy thẳng sang Dịch & Lồng tiếng.\n- Thêm nút '▶ Chạy / Thử lại' ngay dưới Hàng đợi tải để tiếp tục các lượt tải dở dang chỉ với 1 chạm.",
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.2/VideoDubber_HotPatch_v3.1.2.zip"
 }
