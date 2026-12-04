@@ -53,7 +53,7 @@ PLATFORMS: Dict[str, dict] = {
         "label": "TikTok",
         "login_url": "https://www.tiktok.com/login",
         "upload_url": "https://www.tiktok.com/tiktokstudio/upload",
-        "domains": ("tiktok.com",),
+        "domains": ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
     },
     "facebook": {
         "label": "Facebook",
@@ -71,7 +71,7 @@ PLATFORMS: Dict[str, dict] = {
         "label": "Douyin (抖音)",
         "login_url": "https://www.douyin.com/",
         "upload_url": "https://creator.douyin.com/creator-micro/content/upload",
-        "domains": ("douyin.com",),
+        "domains": ("douyin.com", "iesdouyin.com", "v.douyin.com"),
     },
     "bilibili": {
         "label": "Bilibili",
@@ -440,6 +440,382 @@ def save_tracked_fb_pages(pages: List[str]):
     FB_PAGES_FILE.write_text(json.dumps(pages, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def get_or_create_platform_profile(platform_key: str) -> Tuple[Path, Path, str]:
+    """Return `(profile_dir, cookie_file_path, acc_id)` for an existing account or persistent auto-profile."""
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    COOKIES_DIR.mkdir(parents=True, exist_ok=True)
+    accs = list_accounts()
+    plat_accs = [a for a in accs if a.get("platform") == platform_key]
+    chosen = next((a for a in plat_accs if a.get("is_default")), plat_accs[0] if plat_accs else None)
+    if chosen and chosen.get("profile_dir"):
+        acc_id = chosen["id"]
+        prof_dir = Path(chosen["profile_dir"])
+        cookie_path = Path(chosen.get("cookie_file") or (COOKIES_DIR / f"{acc_id}.txt"))
+    else:
+        acc_id = f"{platform_key}_auto"
+        prof_dir = PROFILES_DIR / acc_id
+        cookie_path = COOKIES_DIR / f"{acc_id}.txt"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    return prof_dir, cookie_path, acc_id
+
+
+def save_captured_cookies_for_platform(
+    platform_key: str,
+    acc_id: str,
+    prof_dir: Path,
+    cookie_path: Path,
+    captured_cookies: List[dict],
+) -> str:
+    """Write Netscape `cookies.txt` and ensure an active session entry exists in `social_accounts.json`."""
+    if not captured_cookies:
+        return ""
+    COOKIES_DIR.mkdir(parents=True, exist_ok=True)
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in captured_cookies:
+        dom = str(c.get("domain") or "")
+        if not dom:
+            continue
+        inc = "TRUE" if dom.startswith(".") else "FALSE"
+        path = str(c.get("path") or "/")
+        sec = "TRUE" if c.get("secure") else "FALSE"
+        exp = int(c.get("expires") or (time.time() + 30 * 86400))
+        if exp < 0:
+            exp = int(time.time() + 7 * 86400)
+        lines.append(f"{dom}\t{inc}\t{path}\t{sec}\t{exp}\t{c.get('name','')}\t{c.get('value','')}")
+    cookie_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    if len(captured_cookies) >= 3:
+        pinfo = PLATFORMS.get(platform_key, PLATFORMS["douyin"])
+        accs = list_accounts()
+        existing = next((a for a in accs if a.get("id") == acc_id), None)
+        has_default = any(a.get("platform") == platform_key and a.get("is_default") for a in accs)
+        if existing:
+            existing["cookie_file"] = str(cookie_path)
+            existing["profile_dir"] = str(prof_dir)
+            existing["needs_relogin"] = False
+            existing["updated_at"] = int(time.time())
+        else:
+            accs.append({
+                "id": acc_id,
+                "platform": platform_key,
+                "platform_label": pinfo["label"],
+                "uid": "",
+                "display_name": f"{pinfo['label']} — Phiên trình duyệt tự động",
+                "profile_dir": str(prof_dir),
+                "cookie_file": str(cookie_path),
+                "channel_url": "",
+                "is_default": not has_default,
+                "needs_relogin": False,
+                "updated_at": int(time.time()),
+            })
+        _save_accounts(accs)
+    return str(cookie_path)
+
+
+def _parse_metric_number(text: str) -> int:
+    """Parse shorthand counts such as '113.8万', '1.2亿', '45.2K', '3.1M', '12,450' into int."""
+    if not text:
+        return 0
+    s = str(text).strip().replace(",", "").replace(" ", "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([万亿WwKkMmBb]?)", s)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2)
+    mult = {
+        "万": 10_000, "w": 10_000, "W": 10_000,
+        "亿": 100_000_000,
+        "k": 1_000, "K": 1_000,
+        "m": 1_000_000, "M": 1_000_000,
+        "b": 1_000_000_000, "B": 1_000_000_000,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+def _parse_duration_str(text: str) -> float:
+    if not text:
+        return 0.0
+    m = re.search(r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})", str(text))
+    if not m:
+        return 0.0
+    h = int(m.group(1) or 0)
+    mn = int(m.group(2) or 0)
+    sc = int(m.group(3) or 0)
+    return float(h * 3600 + mn * 60 + sc)
+
+
+def _register_douyin_ttwid() -> str:
+    """Register an official ByteDance `ttwid` web cookie for Douyin public Hot Search API."""
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    payload = json.dumps({
+        "region": "cn",
+        "aid": 1768,
+        "needFid": False,
+        "service": "www.ixigua.com",
+        "migrate_info": {"ticket": "", "source": "node"},
+        "cbUrlProtocol": "https",
+        "union": True,
+    }).encode("utf-8")
+    url = "https://ttwid.bytedance.com/ttwid/union/register/"
+    ctx = ext_tools._ssl_contexts_for(url)[0]
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": ua},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+        for c in (resp.headers.get_all("Set-Cookie") or []):
+            if "ttwid=" in c:
+                return c.split("ttwid=", 1)[1].split(";", 1)[0]
+    return ""
+
+
+def _fetch_douyin_hot_billboard(
+    query: str = "",
+    max_results: int = 30,
+    min_views: int = 0,
+    log: Optional[Callable[[str], None]] = None,
+) -> List[dict]:
+    """Fetch real-time Douyin Hot Search Billboard (`抖音热榜` — 50 live trending items) in <1s."""
+    if log:
+        log("🔥 Đang đọc Bảng Xếp Hạng Thịnh Hành thời gian thực trên Douyin (抖音热榜)...")
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    raw_words: List[dict] = []
+    try:
+        ttwid = _register_douyin_ttwid()
+        api_url = (
+            "https://www.douyin.com/aweme/v1/web/hot/search/list/"
+            "?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1"
+        )
+        ctx = ext_tools._ssl_contexts_for(api_url)[0]
+        hdr = {"User-Agent": ua, "Referer": "https://www.douyin.com/hot"}
+        if ttwid:
+            hdr["Cookie"] = f"ttwid={ttwid}"
+        with urllib.request.urlopen(urllib.request.Request(api_url, headers=hdr), timeout=12, context=ctx) as r:
+            hdata = json.loads(r.read().decode("utf-8")).get("data") or {}
+        raw_words = list(hdata.get("word_list") or []) + list(hdata.get("trending_list") or [])
+    except Exception:
+        # Secondary public ByteDance mobile billboard mirror
+        fb_url = "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"
+        ctx = ext_tools._ssl_contexts_for(fb_url)[0]
+        with urllib.request.urlopen(urllib.request.Request(fb_url, headers={"User-Agent": ua}), timeout=10, context=ctx) as r2:
+            raw_words = json.loads(r2.read().decode("utf-8")).get("word_list") or []
+
+    q_low = query.strip().lower()
+    seen_w = set()
+    out: List[dict] = []
+    for idx, w in enumerate(raw_words, 1):
+        word = str(w.get("word") or "").strip()
+        if not word or word in seen_w:
+            continue
+        if q_low and q_low not in word.lower():
+            continue
+        seen_w.add(word)
+        hot_val = int(w.get("hot_value") or 0)
+        if hot_val < min_views:
+            continue
+        pos = w.get("position") or idx
+        vid_cnt = int(w.get("video_count") or w.get("discuss_video_count") or 0)
+        cover_urls = (w.get("word_cover") or {}).get("url_list") or []
+        out.append({
+            "title": f"🔥 [Top #{pos}] {word}",
+            "url": f"https://www.douyin.com/search/{urllib.parse.quote(word)}?type=video",
+            "uploader": f"Douyin Hot 抖音热榜 ({vid_cnt} video)" if vid_cnt else "Douyin Hot 抖音热榜",
+            "views": hot_val,
+            "likes": 0,
+            "comments": 0,
+            "shares": 0,
+            "duration": 0.0,
+            "timestamp": int(w.get("event_time") or time.time()),
+            "thumbnail": cover_urls[0] if cover_urls else "",
+            "platform": PLATFORMS["douyin"]["label"],
+        })
+        if len(out) >= max_results * 2:
+            break
+    return out
+
+
+def discover_via_visible_browser(
+    platform_key: str,
+    query: str = "",
+    max_results: int = 20,
+    min_views: int = 0,
+    min_likes: int = 0,
+    log: Optional[Callable[[str], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> List[dict]:
+    """Open a visible isolated Edge/Chrome window on Douyin or TikTok so the user can view/confirm
+    any first-time prompt directly in the UI while the app collects rendered video cards & fresh cookies."""
+    browser_exe = find_chromium_browser()
+    if not browser_exe:
+        raise RuntimeError("Không tìm thấy trình duyệt Microsoft Edge hoặc Google Chrome trên máy!")
+
+    pinfo = PLATFORMS.get(platform_key, PLATFORMS["douyin"])
+    prof_dir, cookie_path, acc_id = get_or_create_platform_profile(platform_key)
+    port = _pick_free_port()
+    q = query.strip()
+
+    if q.startswith(("http://", "https://")):
+        start_url = q
+    elif platform_key == "douyin":
+        start_url = f"https://www.douyin.com/search/{urllib.parse.quote(q)}?type=video" if q else "https://www.douyin.com/discover"
+    else:
+        start_url = f"https://www.tiktok.com/search/video?q={urllib.parse.quote(q)}" if q else "https://www.tiktok.com/explore"
+
+    if log:
+        log(
+            f"🌐 Đang mở cửa sổ {pinfo['label']} để quét danh sách video thật & làm mới Cookie...\n"
+            "👉 Nếu lần đầu mở trang hiện bảng đăng nhập hoặc xác minh, bạn chỉ cần đóng popup / xác nhận trên cửa sổ trình duyệt — ứng dụng sẽ tự lấy video ngay khi danh sách hiện ra!"
+        )
+
+    cmd = [
+        browser_exe,
+        f"--user-data-dir={prof_dir}",
+        f"--remote-debugging-port={port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--mute-audio",
+        "--new-window",
+        start_url,
+    ]
+    proc = subprocess.Popen(cmd)
+
+    js_extract = r"""
+    (() => {
+        const out = [];
+        const seen = new Set();
+        const anchors = Array.from(document.querySelectorAll('a[href]'));
+        for (const a of anchors) {
+            const href = a.getAttribute('href') || '';
+            const full = a.href || href;
+            let vid = '';
+            let vurl = '';
+            let mDy = full.match(/douyin\.com\/video\/(\d{18,20})/) || href.match(/\/video\/(\d{18,20})/) || full.match(/[?&]modal_id=(\d{18,20})/);
+            let mTk = full.match(/tiktok\.com\/(@[^/?#]+)\/video\/(\d{17,20})/);
+            if (mDy) {
+                vid = mDy[1];
+                vurl = 'https://www.douyin.com/video/' + vid;
+            } else if (mTk) {
+                vid = mTk[2];
+                vurl = 'https://www.tiktok.com/' + mTk[1] + '/video/' + vid;
+            }
+            if (!vid || seen.has(vid)) continue;
+            seen.add(vid);
+            let card = a.closest('li, [data-e2e], article, div[class*="card"], div[class*="Card"]') || a;
+            let rawText = (card.innerText || a.innerText || '').trim();
+            let lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            let dur = '';
+            let metric = '';
+            let author = '';
+            let titleParts = [];
+            for (const ln of lines) {
+                if (!dur && /^(?:\d{1,2}:)?\d{1,2}:\d{2}$/.test(ln)) { dur = ln; continue; }
+                if (!metric && /^\d+(?:\.\d+)?[万亿WwKkMmBb]?$/.test(ln)) { metric = ln; continue; }
+                if (!author && ln.startsWith('@')) { author = ln; continue; }
+                if (ln.length > 2) titleParts.push(ln);
+            }
+            const img = card.querySelector('img');
+            out.push({
+                id: vid,
+                url: vurl,
+                title: titleParts.join(' · ').slice(0, 140) || ('Video #' + vid),
+                author: author,
+                metric: metric,
+                dur: dur,
+                thumb: img ? (img.src || '') : ''
+            });
+        }
+        return JSON.stringify(out);
+    })()
+    """
+
+    collected: Dict[str, dict] = {}
+    captured_cookies: List[dict] = []
+    enough_ticks = 0
+    t0 = time.time()
+
+    try:
+        while proc.poll() is None:
+            if cancelled and cancelled():
+                proc.terminate()
+                raise InterruptedError("Đã hủy quét video nổi bật")
+            if time.time() - t0 > 120:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1.5) as r:
+                    tabs = json.loads(r.read().decode("utf-8"))
+                page_tabs = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                if page_tabs:
+                    ws_u = page_tabs[0]["webSocketDebuggerUrl"]
+                    ck_res = _cdp_call(ws_u, "Network.getAllCookies", timeout=3.0)
+                    if ck_res.get("cookies"):
+                        captured_cookies = ck_res["cookies"]
+
+                    ev = _cdp_call(ws_u, "Runtime.evaluate", {"expression": js_extract, "returnByValue": True}, timeout=4.0)
+                    val_str = ((ev.get("result") or {}).get("value")) or "[]"
+                    cards = json.loads(val_str)
+                    for c in cards:
+                        collected[c["id"]] = c
+
+                    if len(collected) > 0 and log:
+                        log(f"🔍 Đã tìm thấy {len(collected)} video thật trên {pinfo['label']}...")
+
+                    # Gently scroll once if we have some videos but fewer than target
+                    if 0 < len(collected) < max_results:
+                        _cdp_call(ws_u, "Runtime.evaluate", {"expression": "window.scrollBy(0, 900);"}, timeout=2.0)
+
+                    if len(collected) >= min(max_results, 14):
+                        enough_ticks += 1
+                        if enough_ticks >= 2:
+                            try:
+                                _cdp_call(ws_u, "Browser.close", timeout=2.0)
+                            except Exception:
+                                pass
+                            break
+            except Exception:
+                pass
+            time.sleep(1.2)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    if captured_cookies:
+        save_captured_cookies_for_platform(platform_key, acc_id, prof_dir, cookie_path, captured_cookies)
+
+    items: List[dict] = []
+    now_ts = int(time.time())
+    for idx, c in enumerate(collected.values()):
+        cnt = _parse_metric_number(c.get("metric", ""))
+        likes = cnt if platform_key == "douyin" else 0
+        views = cnt if platform_key != "douyin" else max(cnt * 15, cnt)
+        if views < min_views or likes < min_likes:
+            continue
+        items.append({
+            "title": c.get("title") or f"Video {pinfo['label']}",
+            "url": c["url"],
+            "uploader": c.get("author") or pinfo["label"],
+            "views": views,
+            "likes": likes,
+            "comments": 0,
+            "shares": 0,
+            "duration": _parse_duration_str(c.get("dur", "")),
+            "timestamp": now_ts - idx,
+            "thumbnail": c.get("thumb", ""),
+            "platform": pinfo["label"],
+        })
+    return items
+
+
 def discover_trending_videos(
     platform: str = "youtube",          # youtube | tiktok | douyin | bilibili | facebook | instagram
     query_or_category: str = "",        # keyword, hashtag, page URL, or country code (VN/US/JP/KR)
@@ -447,22 +823,47 @@ def discover_trending_videos(
     min_likes: int = 0,
     max_results: int = 20,
     sort_by: str = "views",             # "views" | "likes" | "newest"
+    use_browser_scan: bool = False,     # True = scan live video cards directly via visible isolated browser
     log: Optional[Callable[[str], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> List[dict]:
     """Fetch popular/trending videos with real view/like counts & filtering."""
     items: List[dict] = []
+    q = query_or_category.strip()
 
-    # Fast native API path for Bilibili Popular Chart
-    if platform == "bilibili" and not query_or_category.strip():
+    # 1. Explicit visible-browser scan (or direct Douyin channel/video search)
+    if use_browser_scan and platform in ("douyin", "tiktok"):
+        items = discover_via_visible_browser(
+            platform, q, max_results=max_results, min_views=min_views, min_likes=min_likes, log=log, cancelled=cancelled
+        )
+
+    # 2. Fast native API path for Douyin Hot Billboard (`抖音热榜` — <1s, zero login)
+    if not items and platform == "douyin":
+        if q.startswith(("http://", "https://")):
+            items = discover_via_visible_browser(
+                "douyin", q, max_results=max_results, min_views=min_views, min_likes=min_likes, log=log, cancelled=cancelled
+            )
+        else:
+            try:
+                items = _fetch_douyin_hot_billboard(q, max_results=max_results, min_views=min_views, log=log)
+            except Exception as e:
+                if log:
+                    log(f"ℹ Bảng Hot Douyin bận ({e}) ➜ Chuyển sang quét bằng trình duyệt...")
+            # If user searched a custom keyword not in top 50 billboard, scan Douyin video search via visible browser
+            if not items and q and q.upper() not in ("CN", "HOT", "DOUYIN"):
+                items = discover_via_visible_browser(
+                    "douyin", q, max_results=max_results, min_views=min_views, min_likes=min_likes, log=log, cancelled=cancelled
+                )
+
+    # 3. Fast native API path for Bilibili Popular Chart
+    if not items and platform == "bilibili" and not q:
         try:
             if log:
                 log("🔥 Đang đọc bảng xếp hạng Video Nổi Bật trên Bilibili...")
-            req = urllib.request.Request(
-                f"https://api.bilibili.com/x/web-interface/popular?ps={min(50, max_results*2)}&pn=1",
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
+            b_url = f"https://api.bilibili.com/x/web-interface/popular?ps={min(50, max_results*2)}&pn=1"
+            ctx = ext_tools._ssl_contexts_for(b_url)[0]
+            req = urllib.request.Request(b_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
                 bdata = json.loads(r.read().decode("utf-8"))
             for v in bdata.get("data", {}).get("list", []):
                 stat = v.get("stat", {})
@@ -488,9 +889,8 @@ def discover_trending_videos(
             if log:
                 log(f"ℹ API Bilibili bận ({e}) ➜ Chuyển sang quét bằng yt-dlp...")
 
-    if not items:
+    if not items and platform != "douyin":
         ytdlp = ext_tools.ensure_ytdlp(log=log, cancelled=cancelled)
-        q = query_or_category.strip()
         fetch_n = max(max_results, min(50, max_results * 2))
 
         target_urls: List[str] = []
@@ -504,8 +904,11 @@ def discover_trending_videos(
                 kw = {"VN": "xu hướng thịnh hành Việt Nam", "US": "trending viral videos", "JP": "急上昇 人気動画", "KR": "인기 급상승 동영상"}.get(region, f"trending {region}")
                 target_urls = [f"ytsearch{fetch_n}:{kw}"]
         elif platform == "tiktok":
-            tag = q.lstrip("#@") or "xuhuong"
-            target_urls = [f"https://www.tiktok.com/tag/{urllib.parse.quote(tag)}"]
+            if q.startswith("@"):
+                target_urls = [f"https://www.tiktok.com/{q}"]
+            else:
+                tag = q.lstrip("#") or "xuhuong"
+                target_urls = [f"https://www.tiktok.com/tag/{urllib.parse.quote(tag)}"]
         elif platform == "bilibili":
             target_urls = [f"bilisearch{fetch_n}:{q or '热门'}"]
         elif platform == "facebook":
@@ -520,8 +923,6 @@ def discover_trending_videos(
         elif platform == "instagram":
             tag = q.lstrip("#@") or "reels"
             target_urls = [f"https://www.instagram.com/{tag}/reels/"]
-        elif platform == "douyin":
-            target_urls = [q if q.startswith("http") else "https://www.douyin.com/hot"]
 
         cfile = get_default_cookie_for_url(f"https://www.{platform}.com")
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -574,6 +975,12 @@ def discover_trending_videos(
                     })
                 except Exception:
                     continue
+
+        # Upstream yt-dlp `tiktok:tag` is currently broken; fall back seamlessly to visible browser scan
+        if not items and platform == "tiktok" and not q.startswith("@"):
+            items = discover_via_visible_browser(
+                "tiktok", q, max_results=max_results, min_views=min_views, min_likes=min_likes, log=log, cancelled=cancelled
+            )
 
     if sort_by == "likes":
         items.sort(key=lambda x: (x["likes"], x["views"]), reverse=True)

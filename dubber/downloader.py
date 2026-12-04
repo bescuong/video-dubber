@@ -289,10 +289,16 @@ def analyze_media_url(
         except Exception:
             pass
         err_tail = (proc.stderr or proc.stdout or "Không đọc được liên kết").strip().splitlines()[-1:]
+        if any(d in url.lower() for d in ("douyin.com", "iesdouyin.com")):
+            raise RuntimeError(
+                "Douyin (抖音) yêu cầu phiên trình duyệt thật (Fresh Cookies) để đọc chi tiết video.\n"
+                "👉 Bạn có thể bấm thẳng nút '⬇ Tải Ngay' (ứng dụng sẽ tự mở phiên trình duyệt Douyin để lấy luồng tải), "
+                "hoặc thêm tài khoản tại '🌐 Đa Kênh & Xu Hướng' ➔ '🔐 Tài Khoản Các Trang' ➔ 'Douyin (抖音)'!"
+            )
         raise RuntimeError(
             f"Không phân tích được liên kết: {err_tail[0] if err_tail else 'Lỗi không xác định'}\n"
             "👉 Nếu đây là bài đăng riêng tư / giới hạn độ tuổi hoặc YouTube yêu cầu xác minh, "
-            "hãy đăng nhập tài khoản trong thẻ '🌐 Đa Kênh & Săn Trend' (hoặc gửi từ Tiện ích trình duyệt)."
+            "hãy đăng nhập tài khoản trong thẻ '🌐 Đa Kênh & Xu Hướng' (hoặc gửi từ Tiện ích trình duyệt)."
         )
 
     info = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -553,6 +559,219 @@ def _download_bilibili_html5_fallback(
     return str(out_file)
 
 
+def _download_douyin_browser_fallback(
+    url: str,
+    save_dir: Path,
+    custom_filename: str = "",
+    on_progress: Optional[Callable[[float, str], None]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+    stop_flag: Optional[Callable[[], str]] = None,
+) -> Tuple[str, str, str]:
+    """Open Douyin in the user's isolated visible Edge/Chrome profile to obtain fresh cookies,
+    resolve Hot Topic / short-share URLs to canonical `/video/<id>`, and stream `<video>` MP4 directly.
+    Returns `(saved_mp4_path_or_empty, fresh_cookie_file, resolved_video_url)`."""
+    from . import social_hub
+
+    browser_exe = social_hub.find_chromium_browser()
+    if not browser_exe:
+        raise RuntimeError(
+            "Không tìm thấy trình duyệt Microsoft Edge hoặc Chrome để xác thực Cookie Douyin."
+        )
+
+    prof_dir, cookie_path, acc_id = social_hub.get_or_create_platform_profile("douyin")
+    port = social_hub._pick_free_port()
+
+    if on_log:
+        on_log(
+            "🌐 Đang mở phiên trình duyệt Douyin để làm mới Cookie & lấy luồng video gốc...\n"
+            "👉 Nếu lần đầu mở Douyin hiện bảng đăng nhập hoặc xác minh, bạn chỉ cần đóng popup / xác nhận trực tiếp trên cửa sổ trình duyệt!"
+        )
+
+    cmd = [
+        browser_exe,
+        f"--user-data-dir={prof_dir}",
+        f"--remote-debugging-port={port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--mute-audio",
+        "--new-window",
+        security.validate_safe_http_url(url),
+    ]
+    proc = subprocess.Popen(cmd)
+
+    js_probe = r"""
+    (() => {
+        const href = location.href || '';
+        const isTopicOrSearch = /douyin\.com\/(search|hot)\b/.test(href) && !/[?&]modal_id=\d{18,20}/.test(href);
+        let firstCardVid = '';
+        if (isTopicOrSearch) {
+            for (const a of document.querySelectorAll('a[href]')) {
+                const h = a.href || a.getAttribute('href') || '';
+                const m = h.match(/\/video\/(\d{18,20})/) || h.match(/[?&]modal_id=(\d{18,20})/);
+                if (m) { firstCardVid = m[1]; break; }
+            }
+        }
+        const mCur = href.match(/\/video\/(\d{18,20})/) || href.match(/[?&]modal_id=(\d{18,20})/);
+        const curVid = mCur ? mCur[1] : '';
+        const srcs = [];
+        for (const v of document.querySelectorAll('video')) {
+            if (v.currentSrc && /^https?:\/\//.test(v.currentSrc)) srcs.push(v.currentSrc);
+            if (v.src && /^https?:\/\//.test(v.src)) srcs.push(v.src);
+            for (const s of v.querySelectorAll('source')) {
+                if (s.src && /^https?:\/\//.test(s.src)) srcs.push(s.src);
+            }
+        }
+        const hasVideoEl = document.querySelectorAll('video').length > 0;
+        return JSON.stringify({
+            href: href,
+            isTopicOrSearch: isTopicOrSearch,
+            firstCardVid: firstCardVid,
+            curVid: curVid,
+            srcs: Array.from(new Set(srcs)),
+            hasVideoEl: hasVideoEl,
+            title: document.title || '',
+            ua: navigator.userAgent || ''
+        });
+    })()
+    """
+
+    captured_cookies: List[dict] = []
+    media_srcs: List[str] = []
+    resolved_url = url
+    page_title = ""
+    browser_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    navigated_topic = False
+    video_ready_ticks = 0
+    t0 = time.time()
+
+    try:
+        while proc.poll() is None:
+            if stop_flag and stop_flag() == "cancel":
+                proc.terminate()
+                raise InterruptedError("Đã hủy lượt tải")
+            if time.time() - t0 > 120:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1.5) as r:
+                    tabs = json.loads(r.read().decode("utf-8"))
+                page_tabs = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                if page_tabs:
+                    ws_u = page_tabs[0]["webSocketDebuggerUrl"]
+                    ck_res = social_hub._cdp_call(ws_u, "Network.getAllCookies", timeout=3.0)
+                    if ck_res.get("cookies"):
+                        captured_cookies = ck_res["cookies"]
+
+                    ev = social_hub._cdp_call(ws_u, "Runtime.evaluate", {"expression": js_probe, "returnByValue": True}, timeout=3.5)
+                    pinfo = json.loads(((ev.get("result") or {}).get("value")) or "{}")
+                    if pinfo.get("ua"):
+                        browser_ua = pinfo["ua"]
+
+                    if pinfo.get("isTopicOrSearch") and pinfo.get("firstCardVid") and not navigated_topic:
+                        navigated_topic = True
+                        target_v = f"https://www.douyin.com/video/{pinfo['firstCardVid']}"
+                        resolved_url = target_v
+                        if on_log:
+                            on_log(f"🎯 Đã chọn video dẫn đầu xu hướng Douyin: {target_v}")
+                        social_hub._cdp_call(ws_u, "Page.navigate", {"url": target_v}, timeout=3.0)
+                        time.sleep(1.5)
+                        continue
+
+                    if pinfo.get("curVid"):
+                        resolved_url = f"https://www.douyin.com/video/{pinfo['curVid']}"
+                    if pinfo.get("title"):
+                        clean_t = re.sub(r"\s*-\s*抖音.*$", "", pinfo["title"]).strip()
+                        if clean_t and clean_t != "抖音":
+                            page_title = clean_t
+
+                    if pinfo.get("srcs"):
+                        media_srcs = pinfo["srcs"]
+                        try:
+                            social_hub._cdp_call(ws_u, "Browser.close", timeout=2.0)
+                        except Exception:
+                            pass
+                        break
+                    elif pinfo.get("hasVideoEl") and pinfo.get("curVid"):
+                        video_ready_ticks += 1
+                        if video_ready_ticks >= 5:
+                            try:
+                                social_hub._cdp_call(ws_u, "Browser.close", timeout=2.0)
+                            except Exception:
+                                pass
+                            break
+            except Exception:
+                pass
+            time.sleep(1.0)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    fresh_cfile = ""
+    if captured_cookies:
+        fresh_cfile = social_hub.save_captured_cookies_for_platform(
+            "douyin", acc_id, prof_dir, cookie_path, captured_cookies
+        )
+
+    cookie_hdr = "; ".join(
+        f"{c.get('name')}={c.get('value')}"
+        for c in captured_cookies
+        if c.get("name") and c.get("value") is not None
+    )
+    raw_stem = custom_filename.strip() or page_title or f"douyin_{int(time.time())}"
+    raw_stem = re.sub(r"^🔥\s*\[Top\s*#\d+\]\s*", "", raw_stem).strip()
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_stem).strip(" ._")[:110] or "douyin_video"
+
+    for s_url in media_srcs:
+        try:
+            ctx = ext_tools._ssl_contexts_for(s_url)[0]
+            hdr = {
+                "User-Agent": browser_ua,
+                "Referer": "https://www.douyin.com/",
+                "Accept": "*/*",
+            }
+            if cookie_hdr:
+                hdr["Cookie"] = cookie_hdr
+            out_file = save_dir / f"{safe_title}.mp4"
+            tmp_part = save_dir / f"{safe_title}.mp4.part"
+            dl_t0 = time.time()
+            downloaded = 0
+            with urllib.request.urlopen(urllib.request.Request(s_url, headers=hdr), timeout=45, context=ctx) as resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct or "application/json" in ct:
+                    continue
+                total = int(resp.headers.get("Content-Length", "0") or 0)
+                with open(tmp_part, "wb") as out_f:
+                    while True:
+                        if stop_flag and stop_flag() == "cancel":
+                            raise InterruptedError("Đã hủy lượt tải")
+                        buf = resp.read(256 * 1024)
+                        if not buf:
+                            break
+                        out_f.write(buf)
+                        downloaded += len(buf)
+                        if on_progress and total > 0:
+                            spd_mb = (downloaded / (1024 * 1024)) / max(0.1, time.time() - dl_t0)
+                            on_progress(min(97.0, downloaded * 100.0 / total), f"{spd_mb:.1f} MB/s")
+            if tmp_part.is_file() and tmp_part.stat().st_size > 32 * 1024:
+                if out_file.exists():
+                    out_file.unlink(missing_ok=True)
+                tmp_part.replace(out_file)
+                return str(out_file), fresh_cfile, resolved_url
+            else:
+                tmp_part.unlink(missing_ok=True)
+        except InterruptedError:
+            raise
+        except Exception:
+            continue
+
+    return "", fresh_cfile, resolved_url
+
+
 def execute_download_task(
     task: DownloadTaskSpec,
     cfg: Optional[DownloaderSettings] = None,
@@ -612,14 +831,18 @@ def execute_download_task(
     ytdlp = ext_tools.ensure_ytdlp(nightly=cfg.ytdlp_nightly, log=_emit_log)
     ff_dir = ext_tools.find_ffmpeg_dir()
     is_bilibili = any(d in task.url.lower() for d in ("bilibili.com", "b23.tv"))
-    # Bilibili Akamai CDN rejects multi-connection aria2 without Referer/Cookie; skip aria2 on Bilibili
+    is_douyin = any(d in task.url.lower() for d in ("douyin.com", "iesdouyin.com"))
+    is_douyin_topic = is_douyin and bool(re.search(r"douyin\.com/(search|hot)\b", task.url.lower()))
+    # Bilibili & Douyin CDNs reject multi-connection aria2 without Referer/Cookie; skip aria2 on both
     aria2_exe = (
         ext_tools.ensure_aria2(log=_emit_log)
-        if (cfg.use_aria2 and not is_bilibili and not task.live_from_start and not task.clip_start)
+        if (cfg.use_aria2 and not is_bilibili and not is_douyin and not task.live_from_start and not task.clip_start)
         else None
     )
 
-    def _run_ytdlp_once(allow_aria2: bool) -> str:
+    def _run_ytdlp_once(allow_aria2: bool, override_url: str = "", override_cookie: str = "") -> str:
+        eff_url = override_url or task.url
+        eff_cookie = override_cookie or cfile
         if task.custom_filename.strip():
             safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", task.custom_filename.strip())[:110]
             out_tmpl = str(save_dir / f"{safe_stem}.%(ext)s")
@@ -638,8 +861,8 @@ def execute_download_task(
         ]
         if ff_dir:
             cmd += ["--ffmpeg-location", ff_dir]
-        if cfile:
-            cmd += ["--cookies", cfile]
+        if eff_cookie:
+            cmd += ["--cookies", eff_cookie]
         if cfg.proxy_url.strip():
             cmd += ["--proxy", cfg.proxy_url.strip()]
         if cfg.speed_limit_kbps > 0:
@@ -704,7 +927,7 @@ def execute_download_task(
         if task.live_from_start:
             cmd += ["--live-from-start"]
 
-        cmd += ["--", security.validate_safe_http_url(task.url)]
+        cmd += ["--", security.validate_safe_http_url(eff_url)]
 
         flags = 0
         if sys.platform == "win32":
@@ -756,33 +979,65 @@ def execute_download_task(
             raise RuntimeError("yt-dlp trả về mã lỗi khi tải.")
         return saved_file
 
-    try:
-        final_path = _run_ytdlp_once(allow_aria2=bool(aria2_exe))
-    except InterruptedError:
-        raise
-    except Exception:
-        if aria2_exe:
-            _emit_log("ℹ Trang web từ chối đa kết nối aria2 ➜ Tự động thử lại bằng kết nối tiêu chuẩn...")
-            try:
-                final_path = _run_ytdlp_once(allow_aria2=False)
-            except InterruptedError:
-                raise
-            except Exception:
-                if is_bilibili and task.media_mode != "audio":
-                    final_path = _download_bilibili_html5_fallback(
-                        task.url, save_dir, task.custom_filename or task.title,
-                        on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
-                    )
-                else:
-                    raise
-        elif is_bilibili and task.media_mode != "audio":
-            _emit_log("ℹ Máy chủ DASH Bilibili chặn IP quốc tế (403) ➜ Tự động chuyển sang luồng HTML5 trực tiếp...")
-            final_path = _download_bilibili_html5_fallback(
-                task.url, save_dir, task.custom_filename or task.title,
-                on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
-            )
-        else:
+    def _run_douyin_fallback() -> str:
+        direct_mp4, fresh_ck, res_url = _download_douyin_browser_fallback(
+            task.url, save_dir, task.custom_filename or task.title,
+            on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
+        )
+        if direct_mp4 and os.path.isfile(direct_mp4):
+            if task.media_mode == "audio":
+                aud_ext = (task.audio_format or "mp3").lower()
+                aud_out = Path(direct_mp4).with_suffix(f".{aud_ext}")
+                media.run(["ffmpeg", "-y", "-v", "error", "-i", direct_mp4, "-vn", str(aud_out)])
+                if aud_out.is_file() and aud_out.stat().st_size > 1024:
+                    try:
+                        Path(direct_mp4).unlink()
+                    except OSError:
+                        pass
+                    return str(aud_out)
+            return direct_mp4
+        if fresh_ck and res_url and "/video/" in res_url:
+            _emit_log("🔄 Đã lưu Cookie Douyin mới ➜ Đang tải luồng video bằng yt-dlp...")
+            return _run_ytdlp_once(allow_aria2=False, override_url=res_url, override_cookie=fresh_ck)
+        raise RuntimeError(
+            "Không lấy được luồng video từ Douyin. Hãy mở '🌐 Đa Kênh & Xu Hướng' ➔ '🔐 Tài Khoản Các Trang' ➔ thêm tài khoản 'Douyin (抖音)' rồi thử lại!"
+        )
+
+    if is_douyin_topic:
+        final_path = _run_douyin_fallback()
+    else:
+        try:
+            final_path = _run_ytdlp_once(allow_aria2=bool(aria2_exe))
+        except InterruptedError:
             raise
+        except Exception:
+            if aria2_exe:
+                _emit_log("ℹ Trang web từ chối đa kết nối aria2 ➜ Tự động thử lại bằng kết nối tiêu chuẩn...")
+                try:
+                    final_path = _run_ytdlp_once(allow_aria2=False)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    if is_bilibili and task.media_mode != "audio":
+                        final_path = _download_bilibili_html5_fallback(
+                            task.url, save_dir, task.custom_filename or task.title,
+                            on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
+                        )
+                    elif is_douyin:
+                        final_path = _run_douyin_fallback()
+                    else:
+                        raise
+            elif is_bilibili and task.media_mode != "audio":
+                _emit_log("ℹ Máy chủ DASH Bilibili chặn IP quốc tế (403) ➜ Tự động chuyển sang luồng HTML5 trực tiếp...")
+                final_path = _download_bilibili_html5_fallback(
+                    task.url, save_dir, task.custom_filename or task.title,
+                    on_progress=on_progress, on_log=_emit_log, stop_flag=stop_flag,
+                )
+            elif is_douyin:
+                _emit_log("ℹ Douyin yêu cầu Cookie phiên trình duyệt thật ➜ Đang mở trình duyệt Douyin để lấy luồng video...")
+                final_path = _run_douyin_fallback()
+            else:
+                raise
 
     if final_path and os.path.isfile(final_path) and task.media_mode == "video_mp4_h264":
         final_path = str(_convert_to_universal_mp4_h264(Path(final_path), use_gpu=True, log=_emit_log))

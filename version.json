@@ -1,7 +1,7 @@
 {
-  "version": "3.1.2",
+  "version": "3.1.3",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản vá v3.1.2 — Khắc phục vĩnh viễn lỗi tự thoát ứng dụng khi Tải từ Đa Kênh & Mở khóa tải Bilibili không cần tài khoản:\n- Khóa chặt vòng đời luồng nền QThread (`keep_qthread_alive`): chấm dứt 100% hiện tượng Qt tự đóng ứng dụng (`QThread: Destroyed while thread is still running`) khi một lượt tải hoàn tất hoặc gặp lỗi mạng.\n- Tích hợp bộ khởi tạo phiên khách Bilibili (`buvid3/buvid4` + luồng HTML5 trực tiếp): tải mượt video Bilibili từ bảng Săn Video Thịnh Hành mà không còn bị lỗi HTTP 403 chặn IP quốc tế, giữ nguyên tiêu đề gốc và tự động đẩy thẳng sang Dịch & Lồng tiếng.\n- Thêm nút '▶ Chạy / Thử lại' ngay dưới Hàng đợi tải để tiếp tục các lượt tải dở dang chỉ với 1 chạm.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.2/VideoDubber_HotPatch_v3.1.2.zip",
-  "sha256": "1b84dc07b4c9f6cde2472140a5fad961f5df1af248a19128879ae1885dfe6df5"
+  "notes": "Bản cập nhật v3.1.3 — Mở khóa Săn Thịnh Hành & Tải Video Douyin (抖音) + TikTok:\n- Tích hợp trực tiếp API Bảng Xếp Hạng Thịnh Hành Douyin thời gian thực (`抖音热榜` + đăng ký `ttwid` tự động): quét ngay 20–50 xu hướng nóng nhất trên Douyin trong chưa tới 1 giây mà không cần đăng nhập.\n- Bổ sung chế độ '🌐 Quét Video Thật Qua Trình Duyệt (Douyin / TikTok)': mở cửa sổ trình duyệt cô lập để thu thập trực tiếp các thẻ video thật đang phát và tự động lưu Cookie tươi mới cho `yt-dlp` (đồng thời dự phòng tự động khi `tiktok:tag` trong `yt-dlp` bị lỗi).\n- Tích hợp bộ tải dự phòng thông minh cho Douyin (`_download_douyin_browser_fallback`): tự động chọn video dẫn đầu xu hướng hoặc lấy luồng MP4 trực tiếp kèm làm mới Cookie khi Douyin yêu cầu phiên trình duyệt thật (`Fresh cookies`).",
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.1.3/VideoDubber_HotPatch_v3.1.3.zip",
+  "sha256": ""
 }

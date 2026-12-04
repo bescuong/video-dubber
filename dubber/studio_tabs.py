@@ -1998,7 +1998,7 @@ class SocialEcosystemTab(QWidget):
 
         b_search = QPushButton("🔍 Quét Video Thịnh Hành")
         b_search.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
-        b_search.clicked.connect(self._scan_trending)
+        b_search.clicked.connect(lambda: self._scan_trending(False))
 
         r1.addWidget(self.cb_tr_plat)
         r1.addWidget(self.ed_tr_q, 1)
@@ -2010,7 +2010,7 @@ class SocialEcosystemTab(QWidget):
         v.addLayout(r1)
 
         self.tbl_tr = QTableWidget(0, 7)
-        self.tbl_tr.setHorizontalHeaderLabels(["Tick", "Nền tảng", "Tiêu đề video", "Kênh đăng", "👁 Lượt xem", "❤️ Lượt thích", "⏱ Độ dài"])
+        self.tbl_tr.setHorizontalHeaderLabels(["Tick", "Nền tảng", "Tiêu đề video / Xu hướng", "Kênh / Nguồn", "👁 Xem / Độ nóng", "❤️ Lượt thích", "⏱ Độ dài"])
         self.tbl_tr.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.tbl_tr.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.tbl_tr.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -2029,10 +2029,16 @@ class SocialEcosystemTab(QWidget):
         b_dl_dub.clicked.connect(lambda: self._queue_trending("dub"))
         b_dl_reup = QPushButton("📱 Tải & Tự động làm Re-up 9:16")
         b_dl_reup.clicked.connect(lambda: self._queue_trending("reup"))
+        b_browser_scan = QPushButton("🌐 Quét Video Thật Qua Trình Duyệt (Douyin / TikTok)")
+        b_browser_scan.setToolTip(
+            "Mở cửa sổ trình duyệt cô lập để lấy trực tiếp các thẻ video thật đang phát trên Douyin / TikTok và làm mới Cookie tải video."
+        )
+        b_browser_scan.clicked.connect(lambda: self._scan_trending(True))
         r2.addWidget(b_dl)
         r2.addWidget(b_dl_dub)
         r2.addWidget(b_dl_reup)
         r2.addStretch(1)
+        r2.addWidget(b_browser_scan)
         v.addLayout(r2)
         return w
 
@@ -2046,7 +2052,7 @@ class SocialEcosystemTab(QWidget):
             social_hub.save_tracked_fb_pages(pages)
             QMessageBox.information(self, "Đã thêm Fanpage", f"Đã lưu Trang Facebook vào danh sách theo dõi ({len(pages)} trang).")
 
-    def _scan_trending(self):
+    def _scan_trending(self, use_browser: bool = False):
         plat = self.cb_tr_plat.currentData()
         q = self.ed_tr_q.text().strip()
         mv = int(self.sp_tr_views.value())
@@ -2054,7 +2060,8 @@ class SocialEcosystemTab(QWidget):
         sb = self.cb_tr_sort.currentData()
         self._run_bg(
             lambda log, progress, cancelled: social_hub.discover_trending_videos(
-                platform=plat, query_or_category=q, min_views=mv, min_likes=ml, sort_by=sb, log=log, cancelled=cancelled
+                platform=plat, query_or_category=q, min_views=mv, min_likes=ml,
+                sort_by=sb, use_browser_scan=use_browser, log=log, cancelled=cancelled,
             ),
             self._populate_trending,
         )
@@ -2072,7 +2079,15 @@ class SocialEcosystemTab(QWidget):
             self.tbl_tr.setItem(r, 4, QTableWidgetItem(f"{it['views']:,}"))
             self.tbl_tr.setItem(r, 5, QTableWidgetItem(f"{it['likes']:,}"))
             d = int(it.get("duration") or 0)
-            self.tbl_tr.setItem(r, 6, QTableWidgetItem(f"{d//60}:{d%60:02d}"))
+            self.tbl_tr.setItem(r, 6, QTableWidgetItem(f"{d//60}:{d%60:02d}" if d > 0 else "Xu hướng"))
+        if items:
+            self.lbl_info.setText(
+                f"✅ Đã quét được {len(items)} mục thịnh hành! Tích chọn để Tải / Dịch lồng tiếng, hoặc bấm đúp chuột vào dòng để mở xem."
+            )
+        else:
+            self.lbl_info.setText(
+                "⚠ Không tìm thấy video khớp bộ lọc (Hãy hạ mức lọc View/Like về 0, hoặc thêm phiên đăng nhập trong '🔐 Tài Khoản Các Trang')."
+            )
 
     def _queue_trending(self, action: str):
         picked = [
