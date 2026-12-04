@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.1.0"
+EMBEDDED_APP_VERSION = "3.1.1"
 
 
 def _boot_hotpatch_if_newer():
@@ -142,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 
 
 def _app_icon() -> QIcon:
@@ -1194,10 +1194,10 @@ class MainWindow(QMainWindow):
         self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
 
         nav_specs = [
-            ("🎬   Dịch & Lồng Tiếng", self.tab_single),
-            ("⬇   Tải Video & Nhạc", self.tab_downloader),
+            ("🎬   Dịch && Lồng Tiếng", self.tab_single),
+            ("⬇   Tải Video && Nhạc", self.tab_downloader),
             ("✨   Kho Công Cụ AI", self.tab_content),
-            ("🌐   Đa Kênh & Xu Hướng", self.tab_social),
+            ("🌐   Đa Kênh && Xu Hướng", self.tab_social),
             ("📋   Chạy Hàng Loạt", self.tab_batch),
         ]
         self._nav_buttons: list[QPushButton] = []
@@ -1214,7 +1214,7 @@ class MainWindow(QMainWindow):
 
         # Sidebar Footer: GPU Badge + Gemini Key + Update + Account
         prof = hw_profile.get_hw_profile()
-        lbl_gpu = QLabel(f"⚡ {prof.badge_text}")
+        lbl_gpu = QLabel(prof.badge_text)
         lbl_gpu.setWordWrap(True)
         lbl_gpu.setStyleSheet(
             "background: #1e293b; color: #38bdf8; border: 1px solid #334155; "
@@ -1332,7 +1332,7 @@ class MainWindow(QMainWindow):
         a_quit.setShortcut("Ctrl+Q")
         a_quit.triggered.connect(self.close)
 
-        m_acc = mb.addMenu("&Tài khoản & Cập nhật")
+        m_acc = mb.addMenu("Tài khoản && Cập nhật")
         a_gem = m_acc.addAction("🔑 Cấu hình khóa Gemini API (Lưu theo tài khoản)...")
         a_gem.triggered.connect(self._open_gemini_key_dialog)
 

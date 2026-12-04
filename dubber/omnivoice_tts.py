@@ -505,6 +505,7 @@ def synthesize_preview_wav_omnivoice(
     cleaned = sanitize_tts_text(text)
     if not cleaned:
         raise RuntimeError("Văn bản mẫu trống.")
+    log = log or (lambda _s: None)
 
     model = _load_omnivoice(use_gpu=use_gpu, log=log)
     lang_code = _lang_for_omnivoice(target_lang)

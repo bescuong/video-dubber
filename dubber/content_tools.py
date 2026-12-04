@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -46,7 +47,7 @@ def resolve_input_media(
         tmp_dl_dir.mkdir(parents=True, exist_ok=True)
         info = downloader.analyze_media_url(src, log=log, cancelled=cancelled)
         spec = downloader.DownloadTaskSpec(
-            task_id=f"tool_{int(os.times().elapsed*1000)}",
+            task_id=f"tool_{int(time.time()*1000)}",
             url=src,
             title=info.get("title", "Video"),
             media_mode="video_mp4_h264",
@@ -351,20 +352,26 @@ def create_movie_recap(
         for idx, ch in enumerate(chapters):
             if cancelled and cancelled():
                 raise InterruptedError("Đã hủy làm Tóm tắt phim")
+            if log:
+                log(f"🎙 Đang tạo giọng đọc & dựng cảnh phân đoạn {idx + 1}/{len(chapters)}...")
             nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
-            if tts_engine_name == "omnivoice" and omnivoice_tts.is_omnivoice_available():
-                omnivoice_tts.synthesize_preview_omnivoice(
-                    text=ch["narration"],
+            v_choice = voice_preset_or_id or "male_deep"
+            use_edge_here = v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()
+
+            if not use_edge_here:
+                omnivoice_tts.synthesize_preview_wav_omnivoice(
+                    preset=v_choice,
                     target_lang=narrate_lang,
-                    preset=voice_preset_or_id or "male_deep",
+                    text=ch["narration"],
                     out_wav=str(nar_wav),
                     use_gpu=use_gpu,
                     num_step=16,
-                    log=None,
+                    log=log or (lambda _m: None),
                 )
             else:
-                v_spec = voice_preset_or_id if "Neural" in (voice_preset_or_id or "") else lang_obj.voice_male
-                tts.synthesize_preview(ch["narration"], v_spec, str(nar_wav))
+                raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
+                v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
+                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav))
 
             nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
             beat_dur = max(1.5, len(nar_audio) / float(SR) + 0.30)

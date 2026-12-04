@@ -1295,13 +1295,24 @@ class ContentStudioTab(QWidget):
 
     # ---- 3A: Viral Shorts Clipper ----
     def _build_shorts_ui(self) -> QWidget:
-        w = QWidget()
+        w = QFrame()
+        w.setObjectName("StudioCard")
         v = QVBoxLayout(w)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(10)
+
         r1 = QHBoxLayout()
         self.ed_sh_src = QLineEdit()
-        self.ed_sh_src.setPlaceholderText("Chọn tệp video dài trong máy hoặc dán liên kết YouTube/Facebook/TikTok...")
-        b_pick = QPushButton("📂 Chọn tệp...")
+        self.ed_sh_src.setMinimumHeight(38)
+        self.ed_sh_src.setPlaceholderText("Chọn tệp video dài trong máy hoặc dán liên kết YouTube / Facebook / TikTok...")
+        b_pick = QPushButton("📂 Chọn video...")
+        b_pick.setMinimumHeight(38)
         b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_sh_src))
+        r1.addWidget(self.ed_sh_src, 1)
+        r1.addWidget(b_pick)
+        v.addLayout(r1)
+
+        r1b = QHBoxLayout()
         self.cb_sh_dur = QComboBox()
         self.cb_sh_dur.addItem("Ngắn gọn (15–30 giây)", "15-30")
         self.cb_sh_dur.addItem("Tiêu chuẩn (30–60 giây)", "30-60")
@@ -1311,16 +1322,18 @@ class ContentStudioTab(QWidget):
         self.sp_sh_max.setRange(1, 10)
         self.sp_sh_max.setValue(6)
         b_find = QPushButton("🔍 AI Tìm Khoảnh Khắc Viral")
-        b_find.setStyleSheet("background:#2563eb; color:white; font-weight:bold; padding:7px 14px; border-radius:6px;")
+        b_find.setMinimumHeight(38)
+        b_find.setCursor(Qt.PointingHandCursor)
+        b_find.setStyleSheet("QPushButton { background:#4f46e5; color:white; font-weight:bold; padding:0 20px; border-radius:8px; border:none; } QPushButton:hover { background:#4338ca; }")
         b_find.clicked.connect(self._shorts_find)
-        r1.addWidget(self.ed_sh_src, 1)
-        r1.addWidget(b_pick)
-        r1.addWidget(QLabel("Độ dài:"))
-        r1.addWidget(self.cb_sh_dur)
-        r1.addWidget(QLabel("Tối đa:"))
-        r1.addWidget(self.sp_sh_max)
-        r1.addWidget(b_find)
-        v.addLayout(r1)
+        r1b.addWidget(QLabel("Độ dài mỗi clip:"))
+        r1b.addWidget(self.cb_sh_dur)
+        r1b.addSpacing(8)
+        r1b.addWidget(QLabel("Số clip tối đa:"))
+        r1b.addWidget(self.sp_sh_max)
+        r1b.addStretch(1)
+        r1b.addWidget(b_find)
+        v.addLayout(r1b)
 
         self.tbl_shorts = QTableWidget(0, 6)
         self.tbl_shorts.setHorizontalHeaderLabels(["Chọn", "Điểm Viral", "Bắt đầu (s)", "Kết thúc (s)", "Tiêu đề đề xuất (Sửa được)", "Lý do thu hút"])
@@ -1407,41 +1420,64 @@ class ContentStudioTab(QWidget):
             lambda outs: (_open_file_or_folder(outs[0]), QMessageBox.information(self, "Đã cắt Clip Ngắn", f"✅ Đã lưu {len(outs)} clip viral!")),
         )
 
-    # ---- 3B: Movie Recap ----
+    # ---- 3B: Movie Recap (Clean 2-Row Unclipped Layout) ----
     def _build_recap_ui(self) -> QWidget:
-        w = QWidget()
+        w = QFrame()
+        w.setObjectName("StudioCard")
         v = QVBoxLayout(w)
-        r1 = QHBoxLayout()
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(10)
+
+        r_file = QHBoxLayout()
         self.ed_rc_src = QLineEdit()
-        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv) hoặc dán liên kết phim trực tuyến...")
+        self.ed_rc_src.setMinimumHeight(38)
+        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv) trên máy tính hoặc dán liên kết phim trực tuyến...")
         b_pick = QPushButton("📂 Chọn phim...")
+        b_pick.setMinimumHeight(38)
         b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_rc_src))
+        r_file.addWidget(QLabel("Tệp phim:"))
+        r_file.addWidget(self.ed_rc_src, 1)
+        r_file.addWidget(b_pick)
+        v.addLayout(r_file)
+
+        r_opts = QHBoxLayout()
         self.sp_rc_min = QDoubleSpinBox()
+        self.sp_rc_min.setMinimumHeight(38)
         self.sp_rc_min.setRange(1.0, 30.0)
         self.sp_rc_min.setSingleStep(0.5)
         self.sp_rc_min.setSuffix(" phút")
         self.sp_rc_min.setValue(4.0)
 
         self.cb_rc_lang = QComboBox()
+        self.cb_rc_lang.setMinimumHeight(38)
         for code, lobj in config.LANGUAGES.items():
             self.cb_rc_lang.addItem(lobj.name, code)
 
         self.cb_rc_voice = QComboBox()
+        self.cb_rc_voice.setMinimumHeight(38)
         self._populate_recap_voices()
 
-        b_go = QPushButton("🎬 Tạo Video Tóm Tắt Phim (Movie Recap)")
-        b_go.setStyleSheet("background:#16a34a; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        b_go = QPushButton("🎬 Tạo Video Tóm Tắt Phim")
+        b_go.setMinimumHeight(40)
+        b_go.setMinimumWidth(220)
+        b_go.setCursor(Qt.PointingHandCursor)
+        b_go.setStyleSheet(
+            "QPushButton { background:#10b981; color:white; font-weight:bold; font-size:13px; padding:0 22px; border-radius:8px; border:none; }"
+            "QPushButton:hover { background:#059669; }"
+        )
         b_go.clicked.connect(self._recap_run)
 
-        r1.addWidget(self.ed_rc_src, 1)
-        r1.addWidget(b_pick)
-        r1.addWidget(QLabel("Độ dài tóm tắt:"))
-        r1.addWidget(self.sp_rc_min)
-        r1.addWidget(QLabel("Kể bằng:"))
-        r1.addWidget(self.cb_rc_lang)
-        r1.addWidget(self.cb_rc_voice)
-        r1.addWidget(b_go)
-        v.addLayout(r1)
+        r_opts.addWidget(QLabel("Độ dài tóm tắt:"))
+        r_opts.addWidget(self.sp_rc_min)
+        r_opts.addSpacing(8)
+        r_opts.addWidget(QLabel("Kể bằng:"))
+        r_opts.addWidget(self.cb_rc_lang)
+        r_opts.addSpacing(8)
+        r_opts.addWidget(QLabel("Giọng đọc:"))
+        r_opts.addWidget(self.cb_rc_voice, 1)
+        r_opts.addSpacing(8)
+        r_opts.addWidget(b_go)
+        v.addLayout(r_opts)
 
         self.txt_rc_story = QPlainTextEdit()
         self.txt_rc_story.setReadOnly(True)
@@ -1451,8 +1487,10 @@ class ContentStudioTab(QWidget):
 
     def _populate_recap_voices(self):
         self.cb_rc_voice.clear()
-        self.cb_rc_voice.addItem("👨 Giọng Nam Trầm Review Phim (OmniVoice)", "male_deep")
-        self.cb_rc_voice.addItem("👩 Giọng Nữ Truyền Cảm (OmniVoice)", "female_young")
+        self.cb_rc_voice.addItem("👨 Giọng Nam Trầm Review Phim (OmniVoice AI)", "male_deep")
+        self.cb_rc_voice.addItem("👩 Giọng Nữ Truyền Cảm (OmniVoice AI)", "female_young")
+        self.cb_rc_voice.addItem("☁️ Nam Minh — Thuyết minh siêu nhanh (Edge TTS - Nhẹ VRAM)", "edge:vi-VN-NamMinhNeural|-5Hz")
+        self.cb_rc_voice.addItem("☁️ Hoài My — Nữ tự nhiên siêu nhanh (Edge TTS - Nhẹ VRAM)", "edge:vi-VN-HoaiMyNeural")
         for sv in voice_recorder.list_saved_voices():
             self.cb_rc_voice.addItem(f"🎙 Giọng của tôi: {sv['name']}", f"myvoice:{sv['id']}")
 
@@ -1844,7 +1882,7 @@ class SocialEcosystemTab(QWidget):
             ("🔥 Săn Video Thịnh Hành", self._build_trending_ui()),
             ("📤 Đăng Video Lên Kênh", self._build_upload_ui()),
             ("🔐 Tài Khoản Các Trang", self._build_accounts_ui()),
-            ("📚 Thư Viện & Thống Kê", self._build_library_stats_ui()),
+            ("📚 Thư Viện && Thống Kê", self._build_library_stats_ui()),
         ]
         for idx, (lbl, page_w) in enumerate(sections):
             b = QPushButton(lbl)
