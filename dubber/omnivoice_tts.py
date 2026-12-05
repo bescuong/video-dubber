@@ -176,6 +176,20 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
     unload_omnivoice()
 
     src = _resolve_model_source()
+    is_local_dir = os.path.isdir(src)
+
+    def _from_pretrained_cache_first(dev_map: str, dt):
+        if is_local_dir:
+            return OmniVoice.from_pretrained(src, device_map=dev_map, dtype=dt, load_asr=False)
+        try:
+            return OmniVoice.from_pretrained(
+                src, device_map=dev_map, dtype=dt, load_asr=False, local_files_only=True
+            )
+        except Exception:
+            return OmniVoice.from_pretrained(
+                src, device_map=dev_map, dtype=dt, load_asr=False, local_files_only=False
+            )
+
     if want_gpu:
         try:
             apply_torch_cuda_optimizations()
@@ -185,14 +199,9 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
             gpu_name = torch.cuda.get_device_name(0)
             log(
                 f"Đang tải mô hình giọng đọc OmniVoice AI trên GPU "
-                f"({gpu_name}, {vram_gb:.1f} GB VRAM, batch={prof.omni_batch_size})..."
+                f"({gpu_name}, {vram_gb:.1f} GB VRAM, tự thích ứng lô)..."
             )
-            model = OmniVoice.from_pretrained(
-                src,
-                device_map="cuda:0",
-                dtype=torch.float16,
-                load_asr=False,
-            )
+            model = _from_pretrained_cache_first("cuda:0", torch.float16)
             # On <5GB GPUs (e.g. GTX 1060 3GB), keep audio tokenizer on CPU -> peak ~1.17 GB VRAM!
             if prof.omni_tokenizer_cpu and getattr(model, "audio_tokenizer", None) is not None:
                 model.audio_tokenizer.to("cpu")
@@ -210,12 +219,7 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
 
     configure_cpu_threads(prof)
     log(f"Đang tải mô hình giọng đọc OmniVoice AI trên CPU ({prof.cpu_threads} luồng)...")
-    model = OmniVoice.from_pretrained(
-        src,
-        device_map="cpu",
-        dtype=torch.float32,
-        load_asr=False,
-    )
+    model = _from_pretrained_cache_first("cpu", torch.float32)
     model.eval()
     _MODEL_CACHE["cpu"] = model
     return model
@@ -254,7 +258,10 @@ def _transcribe_ref_audio_fast(wav_path: str, log: Callable[[str], None] = print
         from faster_whisper import WhisperModel
 
         log("Đang phân tích nội dung file giọng mẫu để tối ưu độ giống...")
-        wmodel = WhisperModel("small", device="cpu", compute_type="int8")
+        try:
+            wmodel = WhisperModel("small", device="cpu", compute_type="int8", local_files_only=True)
+        except Exception:
+            wmodel = WhisperModel("small", device="cpu", compute_type="int8")
         segs_it, _ = wmodel.transcribe(wav_path, beam_size=1, vad_filter=True)
         text = " ".join(s.text.strip() for s in segs_it if s.text.strip()).strip()
         del wmodel

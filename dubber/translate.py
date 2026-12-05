@@ -17,16 +17,25 @@ def translate(texts, src_nllb, tgt_nllb, model_name, use_gpu=True, log=print, pr
     if batch_size is None:
         batch_size = prof.nllb_batch_size if want_cuda else 6
 
-    tok = AutoTokenizer.from_pretrained(model_name, src_lang=src_nllb)
+    try:
+        tok = AutoTokenizer.from_pretrained(model_name, src_lang=src_nllb, local_files_only=True)
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(model_name, src_lang=src_nllb)
     device = "cpu"
     model = None
+
+    def _load_nllb(dt):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                return AutoModelForSeq2SeqLM.from_pretrained(model_name, dtype=dt, local_files_only=True)
+            except Exception:
+                return AutoModelForSeq2SeqLM.from_pretrained(model_name, dtype=dt)
 
     if want_cuda:
         try:
             apply_torch_cuda_optimizations()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                model = AutoModelForSeq2SeqLM.from_pretrained(model_name, dtype=torch.float16)
+            model = _load_nllb(torch.float16)
             model.eval()
             model.to("cuda")
             device = "cuda"
@@ -36,9 +45,7 @@ def translate(texts, src_nllb, tgt_nllb, model_name, use_gpu=True, log=print, pr
 
     if model is None:
         configure_cpu_threads(prof)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model = AutoModelForSeq2SeqLM.from_pretrained(model_name, dtype=torch.float32)
+        model = _load_nllb(torch.float32)
         model.eval()
         device = "cpu"
 

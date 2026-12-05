@@ -127,6 +127,16 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
     if language and "-" in language:
         language = language.split("-")[0]
 
+    def _load_whisper_model(dev: str, ctype: str, threads: int = 0):
+        # Try 0ms offline cache hit first; only touch network if model isn't cached yet!
+        kw = {"device": dev, "compute_type": ctype}
+        if threads > 0:
+            kw["cpu_threads"] = threads
+        try:
+            return WhisperModel(model_name, local_files_only=True, **kw)
+        except Exception:
+            return WhisperModel(model_name, local_files_only=False, **kw)
+
     model = None
     on_cuda = False
     if use_gpu:
@@ -139,7 +149,7 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                     continue
                 tried.append(ctype)
                 try:
-                    model = WhisperModel(model_name, device="cuda", compute_type=ctype)
+                    model = _load_whisper_model("cuda", ctype)
                     on_cuda = True
                     log(f"Whisper '{model_name}' chạy trên GPU CUDA ({prof.gpu_name}, {ctype})")
                     break
@@ -147,8 +157,7 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                     if ctype == "int8":
                         log(f"Không chạy được Whisper trên GPU ({e}); chuyển sang CPU")
     if model is None:
-        model = WhisperModel(model_name, device="cpu", compute_type="int8",
-                             cpu_threads=prof.cpu_threads)
+        model = _load_whisper_model("cpu", "int8", threads=prof.cpu_threads)
         log(f"Whisper '{model_name}' chạy trên CPU ({prof.cpu_threads} luồng, int8)")
 
     def _run_sequential():

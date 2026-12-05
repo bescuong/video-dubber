@@ -1,7 +1,7 @@
 {
-  "version": "3.2.0",
+  "version": "3.2.1",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản nâng cấp lớn v3.2.0 — Bộ Nhân Tăng Tốc Thích Ứng Thời Gian Thực (Adaptive Turbo Engine):\n- Ghép Dải Vá Phụ Đề Cục Bộ (ROI Strip Patching): giữ nguyên khung hình gốc Full HD/4K bên trong phần cứng FFmpeg GPU, chỉ xử lý xóa chữ trên đúng dải băng phụ đề (~6–8% màn hình) ➜ giảm ~94% băng thông RAM/Pipe và tăng tốc xuất video gấp 4–8 lần.\n- Đồ thị Đa Làn Song Song (Zero-Idle DAG): CPU tự động quét đa nhân vùng phụ đề OCR ngầm ngay trong lúc GPU đang Tách nhạc & Nhận dạng Whisper ➜ tiết kiệm tới 100% thời gian chờ OCR khi xuất video.\n- Hộp Số Tự Động Thời Gian Thực (AutoPacingGovernor) + Sắp xếp câu theo độ dài: đo trực tiếp VRAM trống thực tế và độ trễ từng mẻ, tự động lên/về số trong 0.1s để triệt tiêu hoàn toàn hiện tượng độn câu dài và tràn RAM chia sẻ (Shared GPU Memory) trên mọi đời card (GTX 10xx, RTX 20/30/40/50) và mọi dòng chip (Core i, Ryzen, Xeon).\n- Kích hoạt giải mã Whisper song song theo lô (`BatchedInferencePipeline` + `int8_float16`) trên card RTX và chế độ Tách nhạc Cuốn Chiếu cho video dài.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.2.0/VideoDubber_HotPatch_v3.2.0.zip",
-  "sha256": "56b66424ff685a0ac78a9664930c8b1f56b7b1e2a4730eafd051e05c823dfe92"
+  "notes": "Bản vá v3.2.1 — Khắc phục vĩnh viễn lỗi ngắt kết nối `httpx2.RemoteProtocolError` từ HuggingFace Hub:\n- Gắn lớp kết nối tự phục hồi `_ResilientHFClient` vào bộ nhân khởi động (`dubber/__init__.py`): tắt giữ kết nối cũ quá hạn (`max_keepalive_connections=0`), tự động thử lại 4 lần có giãn nhịp khi đường truyền tới `huggingface.co` bị chập chờn (`Server disconnected without sending a response`), và tự chuyển về dùng mô hình đã lưu trên ổ cứng khi mất mạng thay vì báo lỗi dừng tiến trình.\n- Nâng cấp cơ chế ưu tiên nạp thẳng từ bộ nhớ đệm trên máy (`local_files_only=True`) cho cả Whisper, OmniVoice AI và NLLB: bỏ qua hoàn toàn thời gian chờ kiểm tra mạng ở các lần chạy tiếp theo (nạp tức thì `0ms` mạng).",
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.2.1/VideoDubber_HotPatch_v3.2.1.zip",
+  "sha256": ""
 }

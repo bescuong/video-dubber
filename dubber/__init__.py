@@ -113,3 +113,52 @@ def _setup_ssl_certificates():
 
 _setup_windows_dlls()
 _setup_ssl_certificates()
+
+
+def _setup_resilient_hf_hub():
+    """Harden `huggingface_hub` (`httpx2` / `httpx`) against stale keep-alive sockets and
+    `RemoteProtocolError: Server disconnected without sending a response`:
+      1. Disables stale keep-alive connection pooling (`max_keepalive_connections=0`) + enables TCP `retries=3`.
+      2. Retries `RemoteProtocolError` / `ProtocolError` / `NetworkError` up to 4 times with backoff.
+      3. Maps any final unrecoverable `ProtocolError` to `ConnectError` so `huggingface_hub` seamlessly
+         falls back to local cached weights on disk instead of crashing the job!
+    """
+    try:
+        import time as _time
+        import httpx2
+        from huggingface_hub.utils import _http as hf_http
+
+        ca_file = os.environ.get("SSL_CERT_FILE") or True
+
+        class _ResilientHFClient(httpx2.Client):
+            def send(self, request, *args, **kwargs):
+                max_attempts = 4
+                for attempt in range(max_attempts):
+                    try:
+                        return super().send(request, *args, **kwargs)
+                    except (httpx2.RemoteProtocolError, httpx2.ProtocolError, httpx2.NetworkError, httpx2.TimeoutException) as err:
+                        if attempt < max_attempts - 1:
+                            _time.sleep(0.45 * (2 ** attempt))
+                            continue
+                        if isinstance(err, httpx2.ProtocolError):
+                            raise httpx2.ConnectError(str(err), request=request) from err
+                        raise
+
+        def _client_factory() -> httpx2.Client:
+            limits = httpx2.Limits(max_connections=16, max_keepalive_connections=0, keepalive_expiry=0.0)
+            transport = httpx2.HTTPTransport(verify=ca_file, http1=True, http2=False, limits=limits, retries=3)
+            return _ResilientHFClient(
+                event_hooks={"request": [hf_http.hf_request_event_hook]},
+                follow_redirects=True,
+                headers={"Connection": "close"},
+                timeout=httpx2.Timeout(connect=20.0, read=90.0, write=30.0, pool=20.0),
+                limits=limits,
+                transport=transport,
+            )
+
+        hf_http.set_client_factory(_client_factory)
+    except Exception:
+        pass
+
+
+_setup_resilient_hf_hub()
