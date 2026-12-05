@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản vá v3.2.1 — Khắc phục vĩnh viễn lỗi ngắt kết nối `httpx2.RemoteProtocolError` từ HuggingFace Hub:\n- Gắn lớp kết nối tự phục hồi `_ResilientHFClient` vào bộ nhân khởi động (`dubber/__init__.py`): tắt giữ kết nối cũ quá hạn (`max_keepalive_connections=0`), tự động thử lại 4 lần có giãn nhịp khi đường truyền tới `huggingface.co` bị chập chờn (`Server disconnected without sending a response`), và tự chuyển về dùng mô hình đã lưu trên ổ cứng khi mất mạng thay vì báo lỗi dừng tiến trình.\n- Nâng cấp cơ chế ưu tiên nạp thẳng từ bộ nhớ đệm trên máy (`local_files_only=True`) cho cả Whisper, OmniVoice AI và NLLB: bỏ qua hoàn toàn thời gian chờ kiểm tra mạng ở các lần chạy tiếp theo (nạp tức thì `0ms` mạng).",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.2.1/VideoDubber_HotPatch_v3.2.1.zip",
-  "sha256": ""
+  "sha256": "331de7b3221dc605ec75805404eb31cb5118142197573cc69d53146fa7d6fee1"
 }
