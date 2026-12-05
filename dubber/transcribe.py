@@ -121,18 +121,18 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                progress=None, duration=None):
     _add_cuda_dlls()
     from faster_whisper import WhisperModel
-    from .hw_profile import get_hw_profile
+    from .hw_profile import get_hw_profile, query_live_vram_gb
 
     prof = get_hw_profile()
     if language and "-" in language:
         language = language.split("-")[0]
 
     model = None
+    on_cuda = False
     if use_gpu:
         if prof.driver_outdated and prof.driver_warning:
             log(prof.driver_warning)
         else:
-            # Try optimal compute_type for this GPU tier first (e.g. int8_float16 on RTX 3050), fallback to int8
             tried = []
             for ctype in (prof.whisper_compute, "int8"):
                 if ctype in tried:
@@ -140,6 +140,7 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                 tried.append(ctype)
                 try:
                     model = WhisperModel(model_name, device="cuda", compute_type=ctype)
+                    on_cuda = True
                     log(f"Whisper '{model_name}' chạy trên GPU CUDA ({prof.gpu_name}, {ctype})")
                     break
                 except Exception as e:
@@ -150,28 +151,72 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                              cpu_threads=prof.cpu_threads)
         log(f"Whisper '{model_name}' chạy trên CPU ({prof.cpu_threads} luồng, int8)")
 
-    segments_iter, info = model.transcribe(
-        str(wav16k_path),
-        language=language,
-        vad_filter=True,
-        beam_size=prof.whisper_beam,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 180},
-    )
-    log(f"Ngôn ngữ nguồn: {info.language} (độ tin cậy {info.language_probability:.2f})")
-    raw_out = []
-    for seg in segments_iter:
-        if seg.words and (seg.end - seg.start > 4.2):
-            raw_out.extend(_split_words(seg.words, max_len=4.5))
-        else:
-            t = seg.text.strip()
-            if t:
-                raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t})
-        if progress and duration:
-            progress(min(1.0, seg.end / duration))
+    def _run_sequential():
+        return model.transcribe(
+            str(wav16k_path),
+            language=language,
+            vad_filter=True,
+            beam_size=prof.whisper_beam,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 180},
+        )
 
+    free_gb, _ = query_live_vram_gb() if on_cuda else (0.0, 0.0)
+    use_batched = bool(on_cuda and prof.compute_major >= 7 and free_gb >= 4.2 and (duration or 0) >= 35.0)
+    raw_out = []
+    info = None
+
+    if use_batched:
+        try:
+            from faster_whisper import BatchedInferencePipeline
+            w_batch = 8 if free_gb >= 7.5 else 4
+            log(f"⚡ Kích hoạt giải mã Whisper song song theo lô (batch={w_batch}, VRAM trống {free_gb:.1f} GB)...")
+            batched_pipe = BatchedInferencePipeline(model=model)
+            segments_iter, info = batched_pipe.transcribe(
+                str(wav16k_path),
+                language=language,
+                vad_filter=True,
+                beam_size=prof.whisper_beam,
+                word_timestamps=True,
+                batch_size=w_batch,
+                vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 180},
+            )
+            for seg in segments_iter:
+                if seg.words and (seg.end - seg.start > 4.2):
+                    raw_out.extend(_split_words(seg.words, max_len=4.5))
+                else:
+                    t = seg.text.strip()
+                    if t:
+                        raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t})
+                if progress and duration:
+                    progress(min(1.0, seg.end / duration))
+            del batched_pipe
+        except Exception as be:
+            log(f"  ℹ Hộp số Whisper: chuyển về luồng tuần tự an toàn ({be.__class__.__name__})...")
+            raw_out = []
+            info = None
+
+    if info is None:
+        segments_iter, info = _run_sequential()
+        for seg in segments_iter:
+            if seg.words and (seg.end - seg.start > 4.2):
+                raw_out.extend(_split_words(seg.words, max_len=4.5))
+            else:
+                t = seg.text.strip()
+                if t:
+                    raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t})
+            if progress and duration:
+                progress(min(1.0, seg.end / duration))
+
+    log(f"Ngôn ngữ nguồn: {info.language} (độ tin cậy {info.language_probability:.2f})")
     del model
     gc.collect()
+    try:
+        import torch
+        if on_cuda and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
     out = _clean_and_merge_fragments(raw_out, max_merged_dur=4.8)
     return out, info.language

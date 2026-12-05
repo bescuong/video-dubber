@@ -17,6 +17,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+from typing import Callable
 
 CREATE_NO_WINDOW = 0x08000000 if hasattr(subprocess, "STARTUPINFO") else 0
 MIN_CUDA126_DRIVER = 560.94
@@ -34,19 +36,194 @@ class HardwareProfile:
     driver_outdated: bool        # True if physical NVIDIA GPU exists on PC but CUDA failed to init!
     driver_warning: str          # Actionable Vietnamese message when driver_outdated is True
     # Auto-tuned AI & video parameters
-    omni_batch_size: int         # Parallel sentences per OmniVoice diffusion call
+    omni_batch_size: int         # Initial safe batch gear (managed live by AutoPacingGovernor)
     omni_tokenizer_cpu: bool     # Offload audio_tokenizer to CPU on <5GB GPUs
     whisper_compute: str         # "float16" | "int8_float16" | "int8"
     whisper_beam: int            # Beam size (3 = fast & accurate)
     nllb_batch_size: int         # NLLB-200 batch size
     ffmpeg_hwaccel: str          # "cuda" | "d3d11va" | ""
-    blur_workers: int            # Parallel OpenCV threads for subtitle inpainting
+    blur_workers: int            # Parallel OpenCV threads for subtitle strip inpainting
     cpu_threads: int             # Optimal physical-core thread count for CPU torch/whisper
     badge_text: str              # Short human-readable badge for GUI status bar
+    ocr_workers: int = 2         # Parallel RapidOCR worker pool size (scales up on Xeon / multi-core CPUs)
+    cpu_single_score: float = 1.0  # Real single-core micro-benchmark score (~1.0 = modern Core i5)
 
 
 _CACHED_PROFILE: HardwareProfile | None = None
+_CACHED_CPU_BENCH: tuple[float, int, int, int] | None = None
 _TORCH_OPT_APPLIED: bool = False
+
+
+def query_live_vram_gb() -> tuple[float, float]:
+    """Return `(free_vram_gb, total_vram_gb)` in real time so Chrome/games/OS usage is accounted for."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            return round(free_b / (1024 ** 3), 2), round(total_b / (1024 ** 3), 2)
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def _benchmark_cpu_topology() -> tuple[float, int, int, int]:
+    """Run a fast (~12ms) real single-core memory+math micro-benchmark once per process and compute
+    `(single_core_score, cpu_threads, ocr_workers, blur_workers)` tailored to any chip (Core i / Ryzen / Xeon)."""
+    global _CACHED_CPU_BENCH
+    if _CACHED_CPU_BENCH is not None:
+        return _CACHED_CPU_BENCH
+
+    logical = os.cpu_count() or 4
+    phys_est = max(2, logical // 2) if logical >= 6 else max(2, logical)
+
+    score = 1.0
+    try:
+        import numpy as np
+        arr = np.linspace(0.1, 2.0, 96_000, dtype=np.float32).reshape(300, 320)
+        t0 = time.perf_counter()
+        for _ in range(8):
+            arr = arr * 0.9999 + 0.0001
+            _ = float(arr.sum())
+        dt = max(1e-4, time.perf_counter() - t0)
+        # ~2.2ms on modern 4.4 GHz Core i5/Ryzen 5 => score ~1.0; ~4.2ms on 2.3 GHz Xeon => score ~0.52
+        score = round(float(np.clip(0.0022 / dt, 0.35, 2.2)), 2)
+    except Exception:
+        score = 1.0
+
+    cpu_threads = max(2, min(12, phys_est))
+    # Many-core CPUs (especially lower-clock Xeons / Ryzen 9) gain massive speedup from parallel OCR workers!
+    if logical >= 16:
+        ocr_workers = 4 if score < 0.85 else 3
+    elif logical >= 8:
+        ocr_workers = 3 if score < 0.85 else 2
+    elif logical >= 4:
+        ocr_workers = 2
+    else:
+        ocr_workers = 1
+
+    blur_workers = max(2, min(10, phys_est if logical >= 8 else max(2, logical - 1)))
+    _CACHED_CPU_BENCH = (score, cpu_threads, ocr_workers, blur_workers)
+    return _CACHED_CPU_BENCH
+
+
+class AutoPacingGovernor:
+    """Closed-Loop Real-Time Auto-Pacing Governor ('Hộp Số Tự Động Thời Gian Thực').
+
+    Instead of relying on static GPU name tables, measures actual per-unit latency (`sec / audio_sec`)
+    and live free OS VRAM after every batch:
+      - Upshifts smoothly when VRAM headroom is comfortable and throughput scales.
+      - Downshifts in <0.1s the instant latency per unit spikes (detecting Windows WDDM Shared RAM
+        spill over PCIe, thermal throttling, or background GPU load) so no card ever bogs down!
+    """
+
+    def __init__(
+        self,
+        prof: HardwareProfile | None = None,
+        use_gpu: bool = True,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.prof = prof or get_hw_profile()
+        self.log = log
+        self.cuda_mode = bool(use_gpu and self.prof.cuda_available)
+        free_gb, _ = query_live_vram_gb() if self.cuda_mode else (0.0, 0.0)
+
+        if not self.cuda_mode or self.prof.compute_major < 7 or free_gb < 3.6:
+            self.current_gear = 1
+            self.max_gear = 1
+        elif free_gb < 6.5:
+            self.current_gear = 2
+            self.max_gear = 3
+        else:
+            self.current_gear = 2
+            self.max_gear = 4
+
+        self.best_unit_latency: float | None = None
+        self.good_streak: int = 0
+        self._logged_shift: bool = False
+
+    def pick_next_batch(self, sorted_items: list[dict], start_idx: int) -> list[dict]:
+        """Select the next homogeneous-length slice starting at `start_idx` within safe VRAM token budget."""
+        if start_idx >= len(sorted_items):
+            return []
+        if self.current_gear <= 1 or not self.cuda_mode:
+            return [sorted_items[start_idx]]
+
+        free_gb, _ = query_live_vram_gb()
+        if 0 < free_gb < 2.2:
+            self.current_gear = 1
+            return [sorted_items[start_idx]]
+
+        # Dynamic padded-audio-seconds ceiling scaled strictly by LIVE free VRAM (prevents WDDM sysmem spill!)
+        max_padded_sec = min(18.0, max(5.5, (free_gb - 1.2) * 2.4)) if free_gb > 0 else 8.0
+        first_dur = float(sorted_items[start_idx].get("est_dur", 2.5))
+        if first_dur >= 6.2 and free_gb < 8.5:
+            return [sorted_items[start_idx]]
+
+        chosen = [sorted_items[start_idx]]
+        max_d = first_dur
+        limit_k = min(self.current_gear, len(sorted_items) - start_idx)
+
+        for offset in range(1, limit_k):
+            cand = sorted_items[start_idx + offset]
+            cdur = float(cand.get("est_dur", 2.5))
+            # Never mix a short sentence with one > 1.55x longer in the same batch (zero padding waste!)
+            if cdur > max(first_dur * 1.55, first_dur + 1.4):
+                break
+            new_max = max(max_d, cdur)
+            if (len(chosen) + 1) * new_max > max_padded_sec:
+                break
+            chosen.append(cand)
+            max_d = new_max
+        return chosen
+
+    def record_step(self, batch_len: int, total_audio_sec: float, elapsed_sec: float) -> None:
+        if not self.cuda_mode or self.max_gear <= 1:
+            return
+        work = max(0.4, float(total_audio_sec))
+        unit_lat = float(elapsed_sec) / work
+        free_gb, _ = query_live_vram_gb()
+
+        if self.best_unit_latency is None:
+            self.best_unit_latency = unit_lat
+        else:
+            self.best_unit_latency = min(self.best_unit_latency, unit_lat * 0.98 + self.best_unit_latency * 0.02)
+
+        # Instant downshift if WDDM Shared GPU RAM spill or thermal contention raises per-second latency!
+        if (0 < free_gb < 1.45) or (batch_len > 1 and unit_lat > self.best_unit_latency * 1.38):
+            if self.current_gear > 1:
+                self.current_gear -= 1
+                self.good_streak = 0
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                if self.log and not self._logged_shift:
+                    self._logged_shift = True
+                    self.log(
+                        f"  ⚙ Hộp số tự động: phát hiện tải VRAM cao ➜ tự cân chỉnh sang lô {self.current_gear} câu (chống tràn RAM chia sẻ)."
+                    )
+            return
+
+        # Smooth upshift when GPU has >= 2.8 GB free headroom and latency stays crisp
+        if free_gb >= 2.8 and unit_lat <= self.best_unit_latency * 1.10:
+            self.good_streak += 1
+            if self.good_streak >= 2 and self.current_gear < self.max_gear:
+                self.current_gear += 1
+                self.good_streak = 0
+        else:
+            self.good_streak = 0
+
+    def on_oom(self) -> None:
+        self.max_gear = max(1, self.current_gear - 1)
+        self.current_gear = max(1, self.current_gear // 2)
+        self.good_streak = 0
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def _probe_nvidia_smi() -> tuple[str, str, float]:
@@ -102,7 +279,7 @@ def _probe_windows_display_adapters() -> list[str]:
 
 
 def apply_torch_cuda_optimizations() -> None:
-    """Enable TensorFloat-32 (TF32) & cuDNN autotuner on Ampere+ NVIDIA GPUs (RTX 30/40/50)."""
+    """Enable TensorFloat-32 (TF32), SDPA FlashAttention & cuDNN autotuner on NVIDIA CUDA GPUs."""
     global _TORCH_OPT_APPLIED
     if _TORCH_OPT_APPLIED:
         return
@@ -111,6 +288,9 @@ def apply_torch_cuda_optimizations() -> None:
         if torch.cuda.is_available():
             major, _ = torch.cuda.get_device_capability(0)
             torch.backends.cudnn.benchmark = True
+            if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+                torch.backends.cuda.enable_flash_sdp(True)
+                torch.backends.cuda.enable_mem_efficient_sdp(True)
             if major >= 8:
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.allow_tf32 = True
@@ -138,8 +318,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         return _CACHED_PROFILE
 
     logical_cpus = os.cpu_count() or 4
-    cpu_threads = max(2, min(12, logical_cpus // 2 if logical_cpus >= 6 else logical_cpus))
-    blur_workers = max(2, min(8, logical_cpus - 1 if logical_cpus > 2 else 2))
+    cpu_score, cpu_threads, ocr_workers, blur_workers = _benchmark_cpu_topology()
 
     smi_name, smi_drv, smi_vram = _probe_nvidia_smi()
 
@@ -164,18 +343,18 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         gname = torch_gpu_name or smi_name or "NVIDIA CUDA GPU"
         if vram >= 10.5:
             tier = "nvidia_high"
-            omni_bs = 6 if comp_major >= 7 else 2
+            omni_bs = 3 if comp_major >= 7 else 1
             omni_tok_cpu = False
-            w_comp = "float16" if comp_major >= 7 else "int8"
-            nllb_bs = 32
-            tier_lbl = "Tối đa (High-VRAM)"
+            w_comp = "int8_float16" if comp_major >= 7 else "int8"
+            nllb_bs = 24
+            tier_lbl = "Tự thích ứng Turbo (High-VRAM)"
         elif vram >= 5.5:
             tier = "nvidia_mid"
-            omni_bs = (4 if vram >= 7.2 else 3) if comp_major >= 7 else 1
+            omni_bs = 2 if comp_major >= 7 else 1
             omni_tok_cpu = False
             w_comp = "int8_float16" if comp_major >= 7 else "int8"
             nllb_bs = 16
-            tier_lbl = "Tăng tốc Cao (Mid-VRAM)"
+            tier_lbl = "Tự thích ứng Turbo (Mid-VRAM)"
         else:
             tier = "nvidia_low"
             omni_bs = 1
@@ -203,6 +382,8 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
             badge_text=f"⚡ GPU: {gname} ({vram:.1f} GB · {tier_lbl})",
+            ocr_workers=ocr_workers,
+            cpu_single_score=cpu_score,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -250,6 +431,8 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
             badge_text=f"⚠ {nv_adapter} (Chưa bật được CUDA — Cần cập nhật Driver!)",
+            ocr_workers=ocr_workers,
+            cpu_single_score=cpu_score,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -274,6 +457,8 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
             badge_text=f"⚡ GPU: {amd_adapter} (Mã hóa phần cứng AMF)",
+            ocr_workers=ocr_workers,
+            cpu_single_score=cpu_score,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -298,6 +483,8 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
             badge_text=f"⚡ GPU: {intel_adapter} (Intel QSV)",
+            ocr_workers=ocr_workers,
+            cpu_single_score=cpu_score,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -321,6 +508,8 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         blur_workers=blur_workers,
         cpu_threads=cpu_threads,
         badge_text=f"💻 Chế độ CPU ({logical_cpus} luồng)",
+        ocr_workers=ocr_workers,
+        cpu_single_score=cpu_score,
     )
     _CACHED_PROFILE = prof
     return prof

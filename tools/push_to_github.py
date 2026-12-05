@@ -104,32 +104,47 @@ def push_source_tree(token: str, commit_msg: str):
             if ef.is_file():
                 rel_paths.append(f"browser_extension/{ef.name}")
 
-    # Get latest commit on main
+    # Get latest commit on main & existing blob SHAs so unchanged files upload in 0ms!
     ref = _gh_api(token, f"/repos/{REPO}/git/ref/heads/main")
     parent_sha = ref["object"]["sha"]
     parent_commit = _gh_api(token, f"/repos/{REPO}/git/commits/{parent_sha}")
     base_tree_sha = parent_commit["tree"]["sha"]
+    existing_shas: dict[str, str] = {}
+    try:
+        full_tree = _gh_api(token, f"/repos/{REPO}/git/trees/{base_tree_sha}?recursive=1")
+        for node in full_tree.get("tree", []):
+            if node.get("type") == "blob" and node.get("path") and node.get("sha"):
+                existing_shas[node["path"]] = node["sha"]
+    except Exception:
+        pass
 
     tree_items = []
+    uploaded_cnt = 0
     for rel in rel_paths:
         fp = ROOT / rel
         if not fp.is_file():
             continue
         raw_bytes = fp.read_bytes()
-        blob = _gh_api(
-            token,
-            f"/repos/{REPO}/git/blobs",
-            method="POST",
-            payload={
-                "content": base64.b64encode(raw_bytes).decode("ascii"),
-                "encoding": "base64",
-            },
-        )
+        git_sha1 = hashlib.sha1(f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes).hexdigest()
+        if existing_shas.get(rel) == git_sha1:
+            blob_sha = git_sha1
+        else:
+            blob = _gh_api(
+                token,
+                f"/repos/{REPO}/git/blobs",
+                method="POST",
+                payload={
+                    "content": base64.b64encode(raw_bytes).decode("ascii"),
+                    "encoding": "base64",
+                },
+            )
+            blob_sha = blob["sha"]
+            uploaded_cnt += 1
         tree_items.append({
             "path": rel,
             "mode": "100644",
             "type": "blob",
-            "sha": blob["sha"],
+            "sha": blob_sha,
         })
 
     new_tree = _gh_api(

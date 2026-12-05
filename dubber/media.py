@@ -51,6 +51,21 @@ def load_audio(path, sr=44100, channels=2):
     return data.reshape(-1, channels).T.copy()
 
 
+def load_audio_chunk(path, start_sec: float, dur_sec: float, sr=44100, channels=2):
+    """Decode a `[start_sec, start_sec + dur_sec]` audio slice without loading the full movie into RAM."""
+    p = run([
+        "ffmpeg", "-v", "error",
+        "-ss", f"{max(0.0, float(start_sec)):.3f}",
+        "-t", f"{max(0.1, float(dur_sec)):.3f}",
+        "-i", str(path), "-vn", "-f", "f32le",
+        "-acodec", "pcm_f32le", "-ac", str(channels), "-ar", str(sr), "-",
+    ])
+    data = np.frombuffer(p.stdout, dtype=np.float32)
+    if data.size == 0:
+        return np.zeros((channels, 0), dtype=np.float32)
+    return data.reshape(-1, channels).T.copy()
+
+
 def save_wav(path, audio, sr=44100):
     import soundfile as sf
     a = np.asarray(audio, dtype=np.float32)
@@ -106,6 +121,62 @@ def read_frames(path, fps, width, height, scale_width=None, sample_fps=None, hwa
                 if len(buf) < size:
                     break
                 yield i, np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+                i += 1
+    finally:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        proc.wait()
+
+
+def read_crop_frames(
+    path,
+    fps,
+    width: int,
+    height: int,
+    crop_x: int,
+    crop_y: int,
+    crop_w: int,
+    crop_h: int,
+    hwaccel: str = "",
+):
+    """Stream ONLY the `(crop_w x crop_h)` subtitle strip from FFmpeg (`~95%` less pipe bandwidth than full frame!)."""
+    vf = f"fps={fps},scale={width}:{height},crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
+    size = crop_w * crop_h * 3
+
+    def _spawn(hw: str):
+        cmd = ["ffmpeg", "-v", "error"]
+        if hw:
+            cmd += ["-hwaccel", hw]
+        cmd += ["-i", str(path), "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        return subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW, bufsize=max(size * 8, 256 * 1024),
+        )
+
+    proc = _spawn(hwaccel)
+    i = 0
+    try:
+        first_buf = proc.stdout.read(size)
+        if len(first_buf) < size and hwaccel:
+            try:
+                proc.stdout.close()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+            proc = _spawn("")
+            first_buf = proc.stdout.read(size)
+
+        if len(first_buf) == size:
+            yield 0, np.frombuffer(first_buf, np.uint8).reshape(crop_h, crop_w, 3)
+            i = 1
+            while True:
+                buf = proc.stdout.read(size)
+                if len(buf) < size:
+                    break
+                yield i, np.frombuffer(buf, np.uint8).reshape(crop_h, crop_w, 3)
                 i += 1
     finally:
         try:

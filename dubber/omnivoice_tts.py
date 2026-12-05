@@ -653,12 +653,13 @@ def synthesize_track_omnivoice(
         if progress:
             progress(0.12)
 
-        # 2. Per-Speaker Isolated Batched GPU Synthesis + Anti-Slur Speed Cap (<= 1.20x)
+        # 2. Per-Speaker Length-Sorted Closed-Loop Auto-Pacing GPU Synthesis + Anti-Slur Speed Cap (<= 1.20x)
+        import time as _time
         import torch
-        from .hw_profile import get_hw_profile
+        from .hw_profile import AutoPacingGovernor, get_hw_profile
 
         prof = get_hw_profile()
-        batch_size = prof.omni_batch_size if (use_gpu and torch.cuda.is_available()) else 1
+        governor = AutoPacingGovernor(prof=prof, use_gpu=use_gpu, log=log)
         n_segs = len(segs)
         audios: list[np.ndarray | None] = [None] * n_segs
         speeds: list[float] = [1.0] * n_segs
@@ -707,6 +708,7 @@ def synthesize_track_omnivoice(
                 "instruct": instruct,
                 "prompt": prompt_now,
                 "gen_speed": gen_speed,
+                "est_dur": est_dur / max(1.0, gen_speed),
                 "cache_p": cache_p,
             }
 
@@ -730,6 +732,7 @@ def synthesize_track_omnivoice(
                 raise InterruptedError("Đã hủy")
             idx = it["idx"]
             prompt = it["prompt"]
+            t_s = _time.perf_counter()
             try:
                 raw_list = model.generate(
                     text=it["txt"],
@@ -746,25 +749,31 @@ def synthesize_track_omnivoice(
                 if len(y_44k) > 0:
                     save_wav(it["cache_p"], y_44k[None, :], SR)
                 audios[idx] = y_44k
+                governor.record_step(1, float(it.get("est_dur", 2.0)), _time.perf_counter() - t_s)
             except Exception as e:
                 log(f"  ⚠ OmniVoice bỏ qua câu {idx + 1} ('{it['txt'][:40]}') do lỗi: {e}")
                 audios[idx] = np.zeros(0, np.float32)
             _bump_prog(1)
 
-        # Process strictly grouped by speaker so two characters NEVER share a diffusion batch!
+        # Sort each speaker's sentences by duration so batched sentences have near-zero padding waste,
+        # while `AutoPacingGovernor` shifts batch size live based on real latency & free OS VRAM!
         for _spk_key, spk_items in pending_by_speaker.items():
-            if batch_size <= 1 or any(x["prompt"] is None for x in spk_items):
+            if governor.max_gear <= 1 or any(x["prompt"] is None for x in spk_items):
                 for it in spk_items:
                     _synth_single_item(it)
                 continue
 
-            for b_start in range(0, len(spk_items), batch_size):
+            spk_sorted = sorted(spk_items, key=lambda x: float(x.get("est_dur", 2.0)))
+            pos = 0
+            while pos < len(spk_sorted):
                 if cancelled and cancelled():
                     raise InterruptedError("Đã hủy")
-                chunk = spk_items[b_start:b_start + batch_size]
+                chunk = governor.pick_next_batch(spk_sorted, pos)
+                pos += len(chunk)
                 if len(chunk) == 1:
                     _synth_single_item(chunk[0])
                     continue
+                t_b = _time.perf_counter()
                 try:
                     raw_list = model.generate(
                         text=[x["txt"] for x in chunk],
@@ -782,13 +791,17 @@ def synthesize_track_omnivoice(
                         if len(y_44k) > 0:
                             save_wav(x["cache_p"], y_44k[None, :], SR)
                         audios[x["idx"]] = y_44k
+                    governor.record_step(
+                        len(chunk),
+                        sum(float(x.get("est_dur", 2.0)) for x in chunk),
+                        _time.perf_counter() - t_b,
+                    )
                     _bump_prog(len(chunk))
                 except InterruptedError:
                     raise
                 except RuntimeError as oom_e:
-                    log(f"  ℹ Giảm cỡ batch tạm thời cho cụm câu dài ({oom_e.__class__.__name__})...")
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    governor.on_oom()
+                    log(f"  ⚙ Hộp số tự động: hạ cỡ batch cho cụm câu dài ({oom_e.__class__.__name__})...")
                     for x in chunk:
                         _synth_single_item(x)
                 except Exception:

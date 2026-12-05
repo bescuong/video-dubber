@@ -4,10 +4,11 @@ Stage 1  analyze(): extract audio -> separate vocals -> speech recognition -> tr
 Stage 2  render():  TTS fitted to timing -> mix with background -> OCR old subs -> erase/cover + new subs -> mp4
 """
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,117 @@ from . import media
 from .media import CREATE_NO_WINDOW
 
 SR = 44100
+CHUNK_STREAM_THRESHOLD_SEC = 420.0   # Stream in 300s chunks when video > 7 minutes to keep RAM flat!
+CHUNK_WINDOW_SEC = 300.0
+
+_BG_OCR_LOCK = threading.Lock()
+_BG_OCR_LANES: dict[tuple[str, str], Future] = {}
+
+
+def _launch_parallel_ocr_lane(video: str, info: dict, settings: Settings, wd: Path, cancelled) -> bool:
+    """Launch CPU subtitle-box OCR concurrently in the background while GPU runs Demucs + Whisper + TTS!
+    Returns True if a new parallel lane was started (or is already running)."""
+    from . import subtitles
+
+    key = subtitles.roi_cache_key(settings)
+    cache = wd / "ocr_subs.json"
+    if cache.exists():
+        try:
+            if json.loads(cache.read_text(encoding="utf-8")).get("key") == key:
+                return False
+        except Exception:
+            pass
+
+    lane_id = (str(Path(video).resolve()), key)
+    with _BG_OCR_LOCK:
+        old_fut = _BG_OCR_LANES.get(lane_id)
+        if old_fut is not None and not old_fut.done():
+            return True
+
+        def _bg_job():
+            # Use software video decode (`use_hwaccel=False`) so CPU lane never contends with GPU CUDA lane!
+            samps = subtitles.detect_subtitles(
+                video, info, settings, log=lambda _m: None, progress=None,
+                cancelled=cancelled, use_hwaccel=False,
+            )
+            tmp_c = wd / f"ocr_subs.{os.getpid()}.tmp.json"
+            tmp_c.write_text(json.dumps({"key": key, "samples": samps}), encoding="utf-8")
+            tmp_c.replace(cache)
+            return samps
+
+        ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vd_parallel_ocr")
+        fut = ex.submit(_bg_job)
+        ex.shutdown(wait=False)
+        _BG_OCR_LANES[lane_id] = fut
+        return True
+
+
+def _separate_long_video_chunked(
+    video: str,
+    total_dur: float,
+    sep_mode: str,
+    use_gpu: bool,
+    vocals_p: Path,
+    bg_p: Path,
+    music_p: Path,
+    sfx_p: Path,
+    cb,
+    prog_fn,
+):
+    """Chunked 300s streaming vocal separation so 30–120 minute videos use <350 MB RAM instead of 8+ GB!"""
+    import soundfile as sf
+
+    cb.log(f"⚡ Chế độ Cuốn Chiếu ({int(CHUNK_WINDOW_SEC)}s/chặng): giữ mức RAM phẳng cho video dài {total_dur/60:.1f} phút...")
+    n_chunks = max(1, int(np.ceil(total_dur / CHUNK_WINDOW_SEC)))
+
+    if sep_mode.startswith("bandit"):
+        from . import bandit_sep
+        with (
+            sf.SoundFile(str(vocals_p), "w", SR, 2, subtype="FLOAT") as f_voc,
+            sf.SoundFile(str(music_p), "w", SR, 2, subtype="FLOAT") as f_mus,
+            sf.SoundFile(str(sfx_p), "w", SR, 2, subtype="FLOAT") as f_sfx,
+            sf.SoundFile(str(bg_p), "w", SR, 2, subtype="FLOAT") as f_bg,
+        ):
+            for ci in range(n_chunks):
+                cb.check()
+                st_s = ci * CHUNK_WINDOW_SEC
+                du_s = min(CHUNK_WINDOW_SEC, total_dur - st_s)
+                if du_s <= 0.05:
+                    break
+                chunk_aud = media.load_audio_chunk(video, st_s, du_s, SR, 2)
+                if chunk_aud.shape[1] == 0:
+                    break
+                stems = bandit_sep.separate_3stems_array(
+                    chunk_aud, orig_sr=SR, log=(cb.log if ci == 0 else (lambda _m: None)),
+                    progress=lambda f, b=ci / n_chunks, w=1.0 / n_chunks: prog_fn(0.05 + 0.92 * (b + w * f)),
+                    cancelled=cb.cancelled,
+                )
+                f_voc.write(stems["speech"].T)
+                f_mus.write(stems["music"].T)
+                f_sfx.write(stems["sfx"].T)
+                f_bg.write((stems["music"] + stems["sfx"]).T)
+    else:
+        from .separate import separate
+        with (
+            sf.SoundFile(str(vocals_p), "w", SR, 2, subtype="FLOAT") as f_voc,
+            sf.SoundFile(str(bg_p), "w", SR, 2, subtype="FLOAT") as f_bg,
+        ):
+            for ci in range(n_chunks):
+                cb.check()
+                st_s = ci * CHUNK_WINDOW_SEC
+                du_s = min(CHUNK_WINDOW_SEC, total_dur - st_s)
+                if du_s <= 0.05:
+                    break
+                chunk_aud = media.load_audio_chunk(video, st_s, du_s, SR, 2)
+                if chunk_aud.shape[1] == 0:
+                    break
+                voc, bg = separate(
+                    chunk_aud, log=(cb.log if ci == 0 else (lambda _m: None)), use_gpu=use_gpu,
+                    progress=lambda f, b=ci / n_chunks, w=1.0 / n_chunks: prog_fn(0.05 + 0.92 * (b + w * f)),
+                    cancelled=cb.cancelled,
+                )
+                f_voc.write(voc.T)
+                f_bg.write(bg.T)
 
 # Canonical stage identifiers (used by GUI stepper & weighted overall progress tracker)
 STAGE_SEPARATE = "Tách âm thanh"
@@ -142,7 +254,15 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                 "👉 Hãy kéo khung màu xanh trên màn hình xem trước đặt đúng vào vùng chứa phụ đề gốc rồi thử lại."
             )
     else:
-        # 1. Audio extraction & Demucs / BandIt v2 3-Stem separation (cached)
+        # 0. Zero-Idle DAG: Start CPU subtitle-box OCR concurrently while GPU runs Audio Separation & Whisper!
+        if settings.blur_old_subs or (settings.burn_new_subs and settings.sub_place_on_old):
+            try:
+                if _launch_parallel_ocr_lane(video, info, settings, wd, cb.cancelled):
+                    cb.log("⚡ Kích hoạt Đa Làn Song Song: CPU quét trước vùng phụ đề ngầm đồng thời trong lúc GPU xử lý âm thanh!")
+            except Exception:
+                pass
+
+        # 1. Audio extraction & Demucs / BandIt v2 3-Stem separation (cached + chunked streaming for long videos!)
         ts = time.time()
         p = cb.stage(STAGE_SEPARATE)
         vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
@@ -152,32 +272,44 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         if settings.separate_vocals:
             if sep_mode.startswith("bandit"):
                 if not (vocals_p.exists() and sfx_p.exists() and music_p.exists()):
-                    from . import bandit_sep
-                    audio = media.load_audio(video, SR, 2)
-                    p(0.05)
-                    cb.check()
-                    stems = bandit_sep.separate_3stems_array(
-                        audio, orig_sr=SR, log=cb.log,
-                        progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
-                    )
-                    media.save_wav(vocals_p, stems["speech"], SR)
-                    media.save_wav(music_p, stems["music"], SR)
-                    media.save_wav(sfx_p, stems["sfx"], SR)
-                    media.save_wav(bg_p, stems["music"] + stems["sfx"], SR)
+                    if info["duration"] > CHUNK_STREAM_THRESHOLD_SEC:
+                        _separate_long_video_chunked(
+                            video, info["duration"], sep_mode, settings.use_gpu,
+                            vocals_p, bg_p, music_p, sfx_p, cb, p,
+                        )
+                    else:
+                        from . import bandit_sep
+                        audio = media.load_audio(video, SR, 2)
+                        p(0.05)
+                        cb.check()
+                        stems = bandit_sep.separate_3stems_array(
+                            audio, orig_sr=SR, log=cb.log,
+                            progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
+                        )
+                        media.save_wav(vocals_p, stems["speech"], SR)
+                        media.save_wav(music_p, stems["music"], SR)
+                        media.save_wav(sfx_p, stems["sfx"], SR)
+                        media.save_wav(bg_p, stems["music"] + stems["sfx"], SR)
                 else:
                     cb.log("Dùng lại kết quả tách 3 kênh (Giọng · Nhạc · Tiếng động SFX) đã lưu")
             else:
                 if not (vocals_p.exists() and bg_p.exists()):
-                    from .separate import separate
-                    audio = media.load_audio(video, SR, 2)
-                    p(0.05)
-                    cb.check()
-                    vocals, bg = separate(
-                        audio, log=cb.log, use_gpu=settings.use_gpu,
-                        progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
-                    )
-                    media.save_wav(vocals_p, vocals, SR)
-                    media.save_wav(bg_p, bg, SR)
+                    if info["duration"] > CHUNK_STREAM_THRESHOLD_SEC:
+                        _separate_long_video_chunked(
+                            video, info["duration"], sep_mode, settings.use_gpu,
+                            vocals_p, bg_p, music_p, sfx_p, cb, p,
+                        )
+                    else:
+                        from .separate import separate
+                        audio = media.load_audio(video, SR, 2)
+                        p(0.05)
+                        cb.check()
+                        vocals, bg = separate(
+                            audio, log=cb.log, use_gpu=settings.use_gpu,
+                            progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
+                        )
+                        media.save_wav(vocals_p, vocals, SR)
+                        media.save_wav(bg_p, bg, SR)
                 else:
                     cb.log("Dùng lại kết quả tách giọng & nhạc nền đã lưu")
             asr_src = vocals_p
@@ -387,7 +519,9 @@ def _pick_encoder(use_gpu: bool, W: int = 1920, H: int = 1080) -> str:
 
 def _enc_args(encoder: str, crf: int, W: int = 1920, H: int = 1080, fps: float = 30.0) -> list[str]:
     if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        from .hw_profile import get_hw_profile
+        nv_preset = "p4" if get_hw_profile().compute_major >= 7 else "p3"
+        return ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p"]
     if encoder == "h264_amf":
         return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "yuv420p"]
     if encoder == "h264_qsv":
@@ -492,7 +626,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             s.pop("dub_end", None)
         cb.log("📝 Chế độ chỉ dịch phụ đề: giữ nguyên âm thanh gốc (hoặc không tiếng), không chèn giọng đọc.")
 
-    # 3. Old Subtitle Detection (OCR inside movable 4-sided ROI)
+    # 3. Old Subtitle Detection (Zero-Idle Parallel DAG Join or Fast Multi-Core OCR!)
     samples = []
     if settings.blur_old_subs or (settings.burn_new_subs and settings.sub_place_on_old):
         ts = time.time()
@@ -508,10 +642,25 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 data = {}
         if data.get("key") == key:
             samples = data["samples"]
-            cb.log("Dùng lại kết quả quét vùng phụ đề OCR đã lưu")
+            cb.log("⚡ Kế thừa ngay kết quả vùng phụ đề OCR đã quét sẵn (0.0s chờ)")
         else:
-            samples = detect_subtitles(video, info, settings, cb.log, p)
-            cache.write_text(json.dumps({"key": key, "samples": samples}), encoding="utf-8")
+            lane_id = (str(Path(video).resolve()), key)
+            with _BG_OCR_LOCK:
+                bg_fut = _BG_OCR_LANES.get(lane_id)
+            if bg_fut is not None:
+                try:
+                    cb.log("⚡ Đang gom kết quả từ Làn OCR chạy song song ngầm...")
+                    samples = bg_fut.result()
+                except InterruptedError:
+                    raise
+                except Exception:
+                    samples = []
+                finally:
+                    with _BG_OCR_LOCK:
+                        _BG_OCR_LANES.pop(lane_id, None)
+            if not samples and not cache.exists():
+                samples = detect_subtitles(video, info, settings, cb.log, p, cancelled=cb.cancelled)
+                cache.write_text(json.dumps({"key": key, "samples": samples}), encoding="utf-8")
         stage_times.append(f"OCR {time.time() - ts:.1f}s")
         p(1.0)
         cb.check()
@@ -527,7 +676,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         encoding="utf-8-sig",
     )
 
-    # 5. Video Encode & Subtitle Burn (GPU hwaccel decode + Multi-threaded Blurrer + GPU NVENC/AMF/QSV encode!)
+    # 5. Video Encode & Subtitle Burn (ROI Strip Patching + GPU hwaccel decode + GPU NVENC/AMF/QSV encode!)
     ts = time.time()
     p = cb.stage(STAGE_RENDER)
     reup_on = bool(getattr(settings, "reup_enabled", False))
@@ -543,12 +692,11 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     vf = [f"subtitles={ass_name}"] if settings.burn_new_subs else []
     use_blur = settings.blur_old_subs and any(s["blocks"] for s in samples)
     enc_label = f"{encoder} (GPU Hardware MFT)" if encoder == "h264_mf" else encoder
-    extra_enc_note = f" · giải mã {hwaccel} · {prof.blur_workers} luồng xóa sub" if (use_blur and hwaccel) else ""
-    cb.log(f"Mã hóa video đầu ra bằng {enc_label}{extra_enc_note}")
     dur_sec = max(0.1, float(info["duration"]))
     log_f = open(wd / "ffmpeg_render.log", "wb")
     try:
         if not use_blur:
+            cb.log(f"Mã hóa video đầu ra trực tiếp bằng {enc_label}")
             cmd = ["ffmpeg", "-y", "-progress", "pipe:1", "-nostats"]
             if hwaccel:
                 cmd += ["-hwaccel", "auto"]
@@ -592,57 +740,147 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         else:
             blur = Blurrer(samples, settings.ocr_fps, W, H, settings.blur_style)
             fps_str = info["fps_str"] or f"{info['fps']}"
-            cmd = [
-                "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-                "-s", f"{W}x{H}", "-r", fps_str, "-i", "-"
-            ]
-            if audio_p is not None:
-                cmd += ["-i", str(audio_p)]
-            elif info["has_audio"]:
-                cmd += ["-i", video]
-            if vf:
-                cmd += ["-vf", ",".join(vf)]
-            if audio_p is not None:
-                cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
-                    "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
-                ]
-            elif info["has_audio"]:
-                cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
-                    "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
-                ]
-            else:
-                cmd += ["-map", "0:v:0", "-an"] + enc_flags + [
-                    "-movflags", "+faststart", str(out)
-                ]
-
-            proc = subprocess.Popen(
-                cmd, cwd=str(wd), stdin=subprocess.PIPE, stderr=log_f,
-                stdout=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
-                bufsize=W * H * 3 * 2,
-            )
+            strip_bounds = blur.compute_strip_bounds()
+            use_strip_patch = bool(strip_bounds and (strip_bounds[2] * strip_bounds[3]) <= 0.65 * (W * H))
             total = max(1, int(info["duration"] * info["fps"]))
             fps = info["fps"]
             n_workers = max(1, int(prof.blur_workers))
-            max_inflight = n_workers * 2
+            max_inflight = n_workers * 3
 
-            def _process_frame_bytes(frm_copy, t_sec: float) -> bytes:
-                return blur.apply(frm_copy, t_sec).tobytes()
+            if use_strip_patch:
+                bx, by, bw, bh = strip_bounds
+                saved_pct = max(1, int(round(100.0 * (1.0 - (bw * bh) / max(1, W * H)))))
+                cb.log(
+                    f"⚡ Xuất video Ghép Dải Vá Cục Bộ ({bw}x{bh} px · giảm {saved_pct}% băng thông RAM · {n_workers} luồng) bằng {enc_label}"
+                )
+                sub_tail = f",subtitles={ass_name}" if settings.burn_new_subs else ""
+                fc = (
+                    f"[0:v]fps={fps_str},scale={W}:{H}[base];"
+                    f"[base][1:v]overlay={bx}:{by}:shortest=1{sub_tail}[vout]"
+                )
+                cmd = ["ffmpeg", "-y"]
+                if hwaccel:
+                    cmd += ["-hwaccel", "auto"]
+                cmd += [
+                    "-i", video,
+                    "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{bw}x{bh}", "-r", fps_str, "-i", "-",
+                ]
+                if audio_p is not None:
+                    cmd += ["-i", str(audio_p)]
+                cmd += ["-filter_complex", fc]
+                if audio_p is not None:
+                    cmd += ["-map", "[vout]", "-map", "2:a:0"] + enc_flags + [
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                    ]
+                elif info["has_audio"]:
+                    cmd += ["-map", "[vout]", "-map", "0:a:0"] + enc_flags + [
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                    ]
+                else:
+                    cmd += ["-map", "[vout]", "-an"] + enc_flags + [
+                        "-movflags", "+faststart", str(out)
+                    ]
 
-            try:
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    pending_q = deque()
-                    written = 0
-                    for i, frame in media.read_frames(video, fps_str, W, H, hwaccel=hwaccel):
-                        t_sec = i / fps
-                        if not blur.rects_at(t_sec):
-                            # Fast path: no subtitle on this frame -> zero copy/blur overhead!
-                            raw_b = frame.tobytes()
-                            pending_q.append(pool.submit(lambda b=raw_b: b))
-                        else:
-                            # Copy buffer slice before read_frames advances & process in parallel C++ threads
-                            pending_q.append(pool.submit(_process_frame_bytes, frame.copy(), t_sec))
+                proc = subprocess.Popen(
+                    cmd, cwd=str(wd), stdin=subprocess.PIPE, stderr=log_f,
+                    stdout=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                    bufsize=max(bw * bh * 3 * 4, 256 * 1024),
+                )
 
-                        if len(pending_q) >= max_inflight:
+                def _proc_strip(s_copy, t_s: float) -> bytes:
+                    return blur.apply_strip(s_copy, t_s, bx, by).tobytes()
+
+                try:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        pending_q = deque()
+                        written = 0
+                        for i, strip_frm in media.read_crop_frames(video, fps_str, W, H, bx, by, bw, bh, hwaccel=hwaccel):
+                            t_sec = i / fps
+                            if not blur.rects_at(t_sec):
+                                raw_b = strip_frm.tobytes()
+                                pending_q.append(pool.submit(lambda b=raw_b: b))
+                            else:
+                                pending_q.append(pool.submit(_proc_strip, strip_frm.copy(), t_sec))
+
+                            if len(pending_q) >= max_inflight:
+                                proc.stdin.write(pending_q.popleft().result())
+                                written += 1
+                                if written % 20 == 0:
+                                    p(min(0.99, written / total))
+                                    if cb.cancelled():
+                                        proc.kill()
+                                        raise InterruptedError("Đã hủy")
+
+                        while pending_q:
+                            proc.stdin.write(pending_q.popleft().result())
+                            written += 1
+                            if written % 20 == 0:
+                                p(min(0.99, written / total))
+                                if cb.cancelled():
+                                    proc.kill()
+                                    raise InterruptedError("Đã hủy")
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                proc.wait()
+            else:
+                cb.log(f"Mã hóa video toàn khung bằng {enc_label} ({n_workers} luồng xóa sub)")
+                cmd = [
+                    "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                    "-s", f"{W}x{H}", "-r", fps_str, "-i", "-"
+                ]
+                if audio_p is not None:
+                    cmd += ["-i", str(audio_p)]
+                elif info["has_audio"]:
+                    cmd += ["-i", video]
+                if vf:
+                    cmd += ["-vf", ",".join(vf)]
+                if audio_p is not None:
+                    cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                    ]
+                elif info["has_audio"]:
+                    cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                    ]
+                else:
+                    cmd += ["-map", "0:v:0", "-an"] + enc_flags + [
+                        "-movflags", "+faststart", str(out)
+                    ]
+
+                proc = subprocess.Popen(
+                    cmd, cwd=str(wd), stdin=subprocess.PIPE, stderr=log_f,
+                    stdout=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                    bufsize=W * H * 3 * 2,
+                )
+
+                def _process_frame_bytes(frm_copy, t_sec: float) -> bytes:
+                    return blur.apply(frm_copy, t_sec).tobytes()
+
+                try:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        pending_q = deque()
+                        written = 0
+                        for i, frame in media.read_frames(video, fps_str, W, H, hwaccel=hwaccel):
+                            t_sec = i / fps
+                            if not blur.rects_at(t_sec):
+                                raw_b = frame.tobytes()
+                                pending_q.append(pool.submit(lambda b=raw_b: b))
+                            else:
+                                pending_q.append(pool.submit(_process_frame_bytes, frame.copy(), t_sec))
+
+                            if len(pending_q) >= max_inflight:
+                                proc.stdin.write(pending_q.popleft().result())
+                                written += 1
+                                if written % 15 == 0:
+                                    p(min(0.99, written / total))
+                                    if cb.cancelled():
+                                        proc.kill()
+                                        raise InterruptedError("Đã hủy")
+
+                        while pending_q:
                             proc.stdin.write(pending_q.popleft().result())
                             written += 1
                             if written % 15 == 0:
@@ -650,21 +888,12 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                                 if cb.cancelled():
                                     proc.kill()
                                     raise InterruptedError("Đã hủy")
-
-                    while pending_q:
-                        proc.stdin.write(pending_q.popleft().result())
-                        written += 1
-                        if written % 15 == 0:
-                            p(min(0.99, written / total))
-                            if cb.cancelled():
-                                proc.kill()
-                                raise InterruptedError("Đã hủy")
-            finally:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            proc.wait()
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                proc.wait()
     finally:
         log_f.close()
 

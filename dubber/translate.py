@@ -56,22 +56,42 @@ def translate(texts, src_nllb, tgt_nllb, model_name, use_gpu=True, log=print, pr
                                  max_new_tokens=max_new)
         return tok.batch_decode(out, skip_special_tokens=True)
 
-    results = []
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
+    # Length-sort sentences before batching so padding=True never pads short sentences to a rare long one!
+    indexed = sorted(enumerate(texts), key=lambda kv: len(kv[1]))
+    results = [""] * len(texts)
+    done_n = 0
+    cur_bs = max(1, int(batch_size))
+
+    pos = 0
+    while pos < len(indexed):
+        chunk = indexed[pos:pos + cur_bs]
+        batch = [t for _, t in chunk]
         try:
-            results.extend(_gen(batch, device))
+            decoded = _gen(batch, device)
+            for (orig_i, _), out_t in zip(chunk, decoded):
+                results[orig_i] = out_t
+            pos += len(chunk)
+            done_n += len(chunk)
         except RuntimeError as e:
             if device == "cuda" and "out of memory" in str(e).lower():
+                torch.cuda.empty_cache()
+                if cur_bs > 2:
+                    cur_bs = max(2, cur_bs // 2)
+                    log(f"⚙ Hộp số tự động NLLB: hạ cỡ batch xuống {cur_bs} để tránh tràn VRAM...")
+                    continue
                 log("GPU hết bộ nhớ khi dịch, chuyển sang CPU")
                 model.float().to("cpu")
                 torch.cuda.empty_cache()
                 device = "cpu"
-                results.extend(_gen(batch, device))
+                decoded = _gen(batch, device)
+                for (orig_i, _), out_t in zip(chunk, decoded):
+                    results[orig_i] = out_t
+                pos += len(chunk)
+                done_n += len(chunk)
             else:
                 raise
         if progress:
-            progress(min(1.0, (i + len(batch)) / len(texts)))
+            progress(min(1.0, done_n / len(texts)))
 
     del model
     gc.collect()
