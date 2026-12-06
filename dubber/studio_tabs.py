@@ -1464,13 +1464,19 @@ class ContentStudioTab(QWidget):
             lambda outs: (_open_file_or_folder(outs[0]), QMessageBox.information(self, "Đã cắt Clip Ngắn", f"✅ Đã lưu {len(outs)} clip viral!")),
         )
 
-    # ---- 3B: Movie Recap (Clean 2-Row Unclipped Layout) ----
+    # ---- 3B: Movie Recap (Clean Unclipped Layout + Speed Control + 1.0x Montage Badge) ----
     def _build_recap_ui(self) -> QWidget:
         w = QFrame()
         w.setObjectName("StudioCard")
         v = QVBoxLayout(w)
-        v.setContentsMargins(16, 14, 16, 14)
+        v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(10)
+
+        badge = QLabel("✨ Dựng cảnh tốc độ thật 1.0x chống tua nhanh chóng mặt  ·  Tự động chọn phân cảnh sáng rõ khớp từng câu kể")
+        badge.setStyleSheet(
+            "background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; border-radius:8px; padding:6px 12px; font-size:12px; font-weight:600;"
+        )
+        v.addWidget(badge)
 
         r_file = QHBoxLayout()
         self.ed_rc_src = QLineEdit()
@@ -1501,31 +1507,43 @@ class ContentStudioTab(QWidget):
         self.cb_rc_voice.setMinimumHeight(38)
         self._populate_recap_voices()
 
+        self.sp_rc_speed = QDoubleSpinBox()
+        self.sp_rc_speed.setMinimumHeight(38)
+        self.sp_rc_speed.setRange(0.70, 1.50)
+        self.sp_rc_speed.setSingleStep(0.05)
+        self.sp_rc_speed.setDecimals(2)
+        self.sp_rc_speed.setSuffix("x")
+        self.sp_rc_speed.setValue(1.00)
+        self.sp_rc_speed.setToolTip("Điều chỉnh tốc độ giọng đọc thuyết minh (0.85x chậm rãi · 1.00x chuẩn · 1.15x nhanh gọn)")
+
         b_go = QPushButton("🎬 Tạo Video Tóm Tắt Phim")
         b_go.setMinimumHeight(40)
-        b_go.setMinimumWidth(220)
+        b_go.setMinimumWidth(205)
         b_go.setCursor(Qt.PointingHandCursor)
         b_go.setStyleSheet(
-            "QPushButton { background:#10b981; color:white; font-weight:bold; font-size:13px; padding:0 22px; border-radius:8px; border:none; }"
+            "QPushButton { background:#10b981; color:white; font-weight:bold; font-size:13px; padding:0 18px; border-radius:8px; border:none; }"
             "QPushButton:hover { background:#059669; }"
         )
         b_go.clicked.connect(self._recap_run)
 
-        r_opts.addWidget(QLabel("Độ dài tóm tắt:"))
+        r_opts.addWidget(QLabel("Độ dài:"))
         r_opts.addWidget(self.sp_rc_min)
-        r_opts.addSpacing(8)
-        r_opts.addWidget(QLabel("Kể bằng:"))
+        r_opts.addSpacing(6)
+        r_opts.addWidget(QLabel("Ngôn ngữ:"))
         r_opts.addWidget(self.cb_rc_lang)
-        r_opts.addSpacing(8)
-        r_opts.addWidget(QLabel("Giọng đọc:"))
+        r_opts.addSpacing(6)
+        r_opts.addWidget(QLabel("Giọng:"))
         r_opts.addWidget(self.cb_rc_voice, 1)
-        r_opts.addSpacing(8)
+        r_opts.addSpacing(6)
+        r_opts.addWidget(QLabel("Tốc độ:"))
+        r_opts.addWidget(self.sp_rc_speed)
+        r_opts.addSpacing(6)
         r_opts.addWidget(b_go)
         v.addLayout(r_opts)
 
         self.txt_rc_story = QPlainTextEdit()
         self.txt_rc_story.setReadOnly(True)
-        self.txt_rc_story.setPlaceholderText("Kịch bản tóm tắt từng phân đoạn kèm mốc cảnh trong phim sẽ hiển thị tại đây...")
+        self.txt_rc_story.setPlaceholderText("Kịch bản tóm tắt từng phân đoạn kèm mốc cảnh tốc độ thật 1.0x sẽ hiển thị tại đây...")
         v.addWidget(self.txt_rc_story, 1)
         return w
 
@@ -1546,22 +1564,23 @@ class ContentStudioTab(QWidget):
         mins = float(self.sp_rc_min.value())
         lang = self.cb_rc_lang.currentData() or "vi"
         v_id = self.cb_rc_voice.currentData() or "male_deep"
+        sp_val = float(self.sp_rc_speed.value())
         eng = "omnivoice" if omnivoice_tts.is_omnivoice_available() else "edge"
 
         def _done(res):
             out_p, chs = res
             story = "\n\n".join(
-                f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s]  {c['narration']}"
+                f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s · {c.get('spoken_duration', 0):.1f}s]  {c['narration']}"
                 for c in chs
             )
             self.txt_rc_story.setPlainText(story)
             _open_file_or_folder(out_p)
-            QMessageBox.information(self, "Hoàn tất Tóm tắt phim", f"✅ Đã xuất video tóm tắt phim:\n{out_p}")
+            QMessageBox.information(self, "Hoàn tất Tóm tắt phim", f"✅ Đã xuất video tóm tắt phim (Cảnh 1.0x mượt mà):\n{out_p}")
 
         self._run_bg(
             lambda log, progress, cancelled: content_tools.create_movie_recap(
                 src, target_minutes=mins, narrate_lang=lang, tts_engine_name=eng,
-                voice_preset_or_id=v_id, ai_mode=ai_m, offline_model_key=off_k,
+                voice_preset_or_id=v_id, speech_speed=sp_val, ai_mode=ai_m, offline_model_key=off_k,
                 log=log, progress=progress, cancelled=cancelled
             ),
             _done,

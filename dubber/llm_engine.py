@@ -387,8 +387,8 @@ def generate_movie_recap_script(
         f"Bạn là Biên kịch Review & Tóm tắt Phim chuyên nghiệp bằng {narrate_lang_name}.\n"
         f"Bộ phim dài {movie_duration/60.0:.1f} phút. Hãy nắm trọn cốt truyện, nhân vật và mạch phim, sau đó viết bản kể chuyện "
         f"tóm tắt phim gồm khoảng {n_beats} phân đoạn trải đều từ Mở đầu đến Kết thúc phim (tổng thời lượng đọc khoảng {target_recap_seconds:.0f} giây).\n"
-        f"- Mỗi phân đoạn dài khoảng {words_per_beat - 8} đến {words_per_beat + 8} từ, giọng kể cuốn hút, mạch lạc.\n"
-        "- Trường `scene_start` và `scene_end` phải chỉ đúng mốc thời gian (giây) của phân cảnh tương ứng trong phim gốc, tăng dần theo mạch phim.\n"
+        f"- Mỗi phân đoạn dài khoảng {words_per_beat - 6} đến {words_per_beat + 6} từ, giọng kể cuốn hút, mạch lạc.\n"
+        "- Trường `scene_start` và `scene_end` phải chỉ đúng mốc thời gian (giây) của phân cảnh trọng tâm tương ứng trong phim gốc, tăng dần theo mạch phim và KHÔNG chồng lấn nhau.\n"
         "Trả về duy nhất JSON hợp lệ:\n"
         '{"chapters": [{"scene_start": 15.0, "scene_end": 35.0, "narration": "Lời bình kể chuyện cho phân cảnh này..."}]}'
     )

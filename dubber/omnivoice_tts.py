@@ -500,6 +500,7 @@ def synthesize_preview_wav_omnivoice(
     ref_audio_path: str = "",
     use_gpu: bool = True,
     num_step: int = 16,
+    speech_speed: float = 1.0,
     log: Callable[[str], None] = print,
 ) -> str:
     """Synthesize a live preview WAV clip using OmniVoice for the GUI '🔊 Nghe thử giọng' button."""
@@ -513,6 +514,7 @@ def synthesize_preview_wav_omnivoice(
     if not cleaned:
         raise RuntimeError("Văn bản mẫu trống.")
     log = log or (lambda _s: None)
+    base_sp = float(np.clip(speech_speed, 0.70, 1.50))
 
     model = _load_omnivoice(use_gpu=use_gpu, log=log)
     lang_code = _lang_for_omnivoice(target_lang)
@@ -541,6 +543,7 @@ def synthesize_preview_wav_omnivoice(
         language=lang_code,
         voice_clone_prompt=prompt,
         instruct=instruct if prompt is None else None,
+        speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
         num_step=max(8, min(32, int(num_step))),
         denoise=True,
         postprocess_output=True,
@@ -567,6 +570,8 @@ def synthesize_track_omnivoice(
     max_speedup: float = 1.28,
     min_gap_ms: int = 240,
     num_step: int = 16,
+    speech_speed: float = 1.0,
+    diarization_mode: str = "auto_multi",
     log: Callable[[str], None] = print,
     progress=None,
     cancelled=None,
@@ -629,6 +634,27 @@ def synthesize_track_omnivoice(
             p_label = _PRESET_MAP.get(preset, (preset, "", "auto"))[0]
             log(f"OmniVoice AI ({p_label}): Đang tạo giọng bản xứ rõ chữ cho {len(segs)} câu ({steps} steps)...")
 
+        # Honor diarization_mode lock ("single_auto", "force_male", "force_female") even on pre-analyzed tables
+        dominant_spk = "NAM_1"
+        if segs:
+            dur_by_spk: dict[str, float] = {}
+            for s in segs:
+                sk = s.get("speaker") or ("NU_1" if s.get("gender") == "female" else "NAM_1")
+                d_s = max(0.25, float(s.get("end", 0.0)) - float(s.get("start", 0.0)))
+                dur_by_spk[sk] = dur_by_spk.get(sk, 0.0) + d_s
+            dominant_spk = max(dur_by_spk, key=dur_by_spk.get)
+
+        def _effective_spk_and_seg(s: dict) -> tuple[str, dict]:
+            if diarization_mode == "force_male":
+                return "NAM_1", {**s, "speaker": "NAM_1", "gender": "male", "speaker_label": "Nam 1"}
+            if diarization_mode == "force_female":
+                return "NU_1", {**s, "speaker": "NU_1", "gender": "female", "speaker_label": "Nữ 1"}
+            if diarization_mode == "single_auto":
+                dom_g = "female" if dominant_spk.startswith("NU") else ("child" if dominant_spk.startswith("TRE") else "male")
+                return dominant_spk, {**s, "speaker": dominant_spk, "gender": dom_g}
+            spk_raw = s.get("speaker") or ("NU_1" if s.get("gender") == "female" else "NAM_1")
+            return spk_raw, s
+
         # Ensure EVERY speaker role in `design_auto` / fixed preset (or uncloned fallback) gets a
         # pure Native Target-Language Studio Anchor -> 100% clear pronunciation & 0% speaker mix-up!
         if global_prompt is None:
@@ -643,9 +669,9 @@ def synthesize_track_omnivoice(
                 # Collect distinct speaker roles present in the script
                 seen_roles: dict[str, dict] = {}
                 for s in segs:
-                    spk = s.get("speaker") or ("NU_1" if s.get("gender") == "female" else "NAM_1")
+                    spk, eff_s = _effective_spk_and_seg(s)
                     if spk not in seen_roles:
-                        seen_roles[spk] = s
+                        seen_roles[spk] = eff_s
                 for spk, rep_seg in seen_roles.items():
                     if cancelled and cancelled():
                         raise InterruptedError("Đã hủy")
@@ -660,7 +686,7 @@ def synthesize_track_omnivoice(
         if progress:
             progress(0.12)
 
-        # 2. Per-Speaker Length-Sorted Closed-Loop Auto-Pacing GPU Synthesis + Anti-Slur Speed Cap (<= 1.20x)
+        # 2. Per-Speaker Length-Sorted Closed-Loop Auto-Pacing GPU Synthesis + User Speed Control
         import time as _time
         import torch
         from .hw_profile import AutoPacingGovernor, get_hw_profile
@@ -671,7 +697,8 @@ def synthesize_track_omnivoice(
         audios: list[np.ndarray | None] = [None] * n_segs
         speeds: list[float] = [1.0] * n_segs
         done_count = 0
-        omni_speed_cap = min(float(max_speedup), 1.20)  # Strict 1.20x ceiling keeps Vietnamese crisp & clear!
+        base_sp = float(np.clip(speech_speed, 0.70, 1.50))
+        omni_speed_cap = max(base_sp, min(float(max_speedup), 1.24))
 
         def _bump_prog(inc: int = 1):
             nonlocal done_count
@@ -681,13 +708,13 @@ def synthesize_track_omnivoice(
 
         def _resolve_seg_meta(i: int, s: dict):
             txt = sanitize_tts_text(s["translation"])
-            spk = s.get("speaker") or ("NU_1" if s.get("gender") == "female" else "NAM_1")
+            spk, eff_s = _effective_spk_and_seg(s)
             if global_prompt is not None:
                 spk_key = "GLOBAL_FILE"
                 instruct = None
             elif preset in ("clone_auto", "design_auto"):
                 spk_key = spk
-                instruct = _instruct_for_speaker(s, target_lang)
+                instruct = _instruct_for_speaker(eff_s, target_lang)
             else:
                 spk_key = f"PRESET_{preset}"
                 _, raw_inst, _ = _PRESET_MAP.get(preset, ("", "female, young adult, moderate pitch", "female"))
@@ -697,15 +724,19 @@ def synthesize_track_omnivoice(
             orig_start = float(s["start"])
             orig_end = float(s["end"])
             next_start = float(segs[i + 1]["start"]) if (i + 1 < n_segs) else total_duration
-            # Generous window allowing natural drift into pauses so TTS doesn't rush unnecessarily
             base_avail = max(0.35, next_start - orig_start - min_gap)
             slot_budget = max(orig_end - orig_start, min(base_avail + 0.35, (orig_end - orig_start) + 0.90))
             slot_budget = min(slot_budget, max(0.35, base_avail + 0.45))
 
             est_dur = _estimate_duration_sec(model, txt, prompt_now)
             need = est_dur / max(0.32, slot_budget)
-            gen_speed = float(np.clip(need, 1.0, omni_speed_cap)) if need > 1.05 else 1.0
-            speeds[i] = need
+            if base_sp < 0.98:
+                # User requested slower reading; only nudge up if slot would overflow badly
+                gen_speed = float(np.clip(max(base_sp, need * 0.92 if need > 1.08 else base_sp), 0.70, omni_speed_cap))
+            else:
+                auto_fit = float(np.clip(need, 1.0, omni_speed_cap)) if need > 1.05 else 1.0
+                gen_speed = max(base_sp, auto_fit)
+            speeds[i] = gen_speed
             cache_key = f"ov3|{ref_sig}|{spk_key}|{lang_code}|{steps}|{gen_speed:.2f}|{txt}"
             cache_p = _ov_cache_path(cache_dir, cache_key)
             return {
@@ -715,7 +746,7 @@ def synthesize_track_omnivoice(
                 "instruct": instruct,
                 "prompt": prompt_now,
                 "gen_speed": gen_speed,
-                "est_dur": est_dur / max(1.0, gen_speed),
+                "est_dur": est_dur / max(0.70, gen_speed),
                 "cache_p": cache_p,
             }
 

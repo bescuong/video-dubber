@@ -1,13 +1,17 @@
-"""Speaker gender, age-register (Male / Female / Child), and Multi-Character Voice Diarization.
+"""Studio-Grade Speaker Gender, Formant Biometrics & Viterbi Multi-Character Diarization (`dubber/gender.py`).
 
-v2.5 Upgrade — Physically-Grounded Acoustic Clustering (Zero False Splits on 1-Speaker Videos):
-1. Extracts octave-scaled pitch (`12 * log2(F0)` in semitones) + vocal-tract MFCC shape (`C2..C12`,
-   cepstral-mean normalized to ignore loudness/EQ differences between sentences).
-2. Evaluates a Global Single-Speaker Gate BEFORE clustering: if pitch dispersion & vocal-tract
-   variance match a single expressive human speaker, locks 100% of segments to ONE consistent speaker
-   (eliminates splitting 1 narrator into 3 fake speakers or flipping male/female mid-sentence!).
-3. Clusters speakers in absolute physical Euclidean acoustic space (never mean-centered cosine!) and
-   assigns gender at the SPEAKER CLUSTER level rather than noisy individual sentences.
+v3.3 Complete Rewrite — Harmonic Pitch + Vocal-Tract Formants + Viterbi HMM Timeline Smoothing:
+1. Autocorrelation Harmonicity Gate + Sub-Harmonic Octave-Jump Killer:
+   - Rejects unvoiced sibilants (`s`, `sh`, breaths, BGM bleed) via normalized periodicity (`r >= 0.44`).
+   - Eliminates `2x` octave-doubling errors (which previously turned 125 Hz male voices into 250 Hz female/child!).
+2. Joint Basal-Pitch (`F0_p25`) + Median `F0` + Vocal-Tract Formant Ratio Gender Classifier:
+   - Uses 25th-percentile resting pitch (`F0_p25`) + Mel-envelope formant tilt so energetic/expressive male
+     reviewers (who peak at 200+ Hz) stay accurately Male while calm female narrators stay accurately Female.
+   - Strict Child gate (`F0_med >= 295 Hz` & `F0_p25 >= 245 Hz`) eliminates false "Trẻ em" flips on adult speech.
+3. Conversation-Turn Grouping + Duration-Weighted Single-Speaker Gate + Viterbi Dynamic Programming:
+   - Locks 1-narrator videos (Reviews, Vlogs, News, TikTok/Douyin) 100% to ONE consistent voice.
+   - On multi-character dialogues, solves global optimal speaker sequence via Viterbi HMM transition penalties
+     so short interjections ("Ừ!", "Hả?", "Được thôi") never flicker voices mid-scene!
 """
 from __future__ import annotations
 
@@ -18,186 +22,345 @@ from .config import get_voices_for_lang, encode_voice_spec, LANGUAGES
 
 
 def _extract_segment_features(y: np.ndarray, sr: int = 16000) -> dict | None:
-    """Extract robust pitch (Hz + semitones), spectral centroid, and vocal-tract MFCC vector."""
-    import librosa
-
-    if len(y) < int(sr * 0.32):
+    """Extract octave-corrected harmonic pitch (`f0_med`, `f0_p25`), vocal-tract formant ratio,
+    and cepstral-mean-normalized timbre embedding."""
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if len(y) < int(sr * 0.28):
         return None
 
-    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=256)[0]
-    if len(rms) < 5 or float(np.max(rms)) < 1e-4:
+    peak = float(np.max(np.abs(y)))
+    if peak < 1e-4:
+        return None
+    y = y / peak
+
+    win = 512   # 32 ms @ 16 kHz
+    hop = 160   # 10 ms @ 16 kHz
+    if len(y) < win:
         return None
 
-    f0 = librosa.yin(y, fmin=65, fmax=420, sr=sr, frame_length=1024, hop_length=256)
-    n = min(len(f0), len(rms))
-    f0, rms = f0[:n], rms[:n]
+    n_frames = 1 + (len(y) - win) // hop
+    strides = (y.strides[0] * hop, y.strides[0])
+    frames = np.lib.stride_tricks.as_strided(y, shape=(n_frames, win), strides=strides)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    rms_thr = max(float(np.percentile(rms, 35)) * 1.25, float(np.max(rms)) * 0.14, 0.015)
 
-    thr = max(float(np.percentile(rms, 50)), float(np.max(rms)) * 0.18)
-    voiced = (rms >= thr) & (f0 > 68) & (f0 < 405)
-    n_voiced = int(voiced.sum())
-    if n_voiced < 5:
+    hann = np.hanning(win).astype(np.float32)
+    win_frames = frames * hann[None, :]
+
+    # FFT power spectrum for both autocorrelation (Wiener-Khinchin) and formant envelope
+    n_fft = 1024
+    spec = np.fft.rfft(win_frames, n=n_fft, axis=1)
+    power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+
+    # Band-limit 70..950 Hz before inverse FFT so sibilants/noise never trigger fake high pitch!
+    pitch_power = power.copy()
+    pitch_power[:, (freqs < 70.0) | (freqs > 950.0)] = 0.0
+    acf = np.fft.irfft(pitch_power, n=n_fft, axis=1)[:, : win]
+    acf0 = np.maximum(acf[:, 0], 1e-8)
+    nacf = acf / acf0[:, None]
+
+    lag_min = max(2, int(sr / 390.0))   # ~41 samples (390 Hz)
+    lag_max = min(win - 2, int(sr / 72.0))  # ~222 samples (72 Hz)
+
+    f0_list: list[float] = []
+    voiced_idx: list[int] = []
+
+    for fi in range(n_frames):
+        if rms[fi] < rms_thr:
+            continue
+        r_slice = nacf[fi, lag_min : lag_max + 1]
+        best_rel = int(np.argmax(r_slice))
+        best_lag = lag_min + best_rel
+        best_r = float(r_slice[best_rel])
+        if best_r < 0.43:
+            continue
+
+        # Sub-harmonic octave-jump check: if 2 * best_lag (half frequency) also has strong correlation,
+        # the speaker's 2nd harmonic was louder than F0 -> lock onto true fundamental at 2 * best_lag!
+        double_lag = best_lag * 2
+        if double_lag <= lag_max:
+            lo_d = max(lag_min, double_lag - 3)
+            hi_d = min(lag_max, double_lag + 3)
+            sub_r = float(np.max(nacf[fi, lo_d : hi_d + 1]))
+            if sub_r >= 0.76 * best_r:
+                best_lag = lo_d + int(np.argmax(nacf[fi, lo_d : hi_d + 1]))
+
+        # Parabolic interpolation around best_lag for sub-sample Hz precision
+        if 1 <= best_lag < win - 1:
+            y0, y1, y2 = float(nacf[fi, best_lag - 1]), float(nacf[fi, best_lag]), float(nacf[fi, best_lag + 1])
+            denom = y0 - 2.0 * y1 + y2
+            shift = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-6 else 0.0
+            eff_lag = best_lag + float(np.clip(shift, -0.5, 0.5))
+        else:
+            eff_lag = float(best_lag)
+
+        hz = float(sr) / max(1.0, eff_lag)
+        if 72.0 <= hz <= 385.0:
+            f0_list.append(hz)
+            voiced_idx.append(fi)
+
+    if len(f0_list) < 4:
         return None
 
-    f0_v = f0[voiced]
-    # Trim top/bottom 15% pitch outliers (octave jumps / vocal fry) for rock-steady speaker F0
-    lo_p, hi_p = np.percentile(f0_v, [15, 85])
-    core = f0_v[(f0_v >= lo_p) & (f0_v <= hi_p)]
-    med_f0 = float(np.median(core if len(core) > 0 else f0_v))
-    semi_f0 = 12.0 * math.log2(max(65.0, med_f0) / 100.0)  # semitones relative to 100 Hz
+    f0_arr = np.asarray(f0_list, dtype=np.float64)
+    # Trim extreme 10% tails for clean pitch statistics
+    if len(f0_arr) >= 8:
+        lo_p, hi_p = np.percentile(f0_arr, [10, 90])
+        core = f0_arr[(f0_arr >= lo_p) & (f0_arr <= hi_p)]
+        if len(core) >= 4:
+            f0_arr = core
 
-    cent = librosa.feature.spectral_centroid(y=y, sr=sr, n_fft=1024, hop_length=256)[0][:n]
-    med_cent = float(np.median(cent[voiced]))
+    f0_med = float(np.median(f0_arr))
+    f0_p25 = float(np.percentile(f0_arr, 25))
+    semi_f0 = 12.0 * math.log2(max(70.0, f0_med) / 100.0)
 
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, n_fft=1024, hop_length=256)[:, :n]
-    # Keep C2..C12 (skip C0 energy and C1 spectral tilt which fluctuates with speaking effort/volume)
-    vt = np.median(mfcc[2:13, voiced], axis=1).astype(np.float32)
-    vt_norm = float(np.linalg.norm(vt))
-    if vt_norm > 1e-5:
-        vt = vt / vt_norm
+    # Vocal-tract formant envelope & timbre signature on voiced frames
+    v_pow = power[voiced_idx]
+    low_band = (freqs >= 130.0) & (freqs <= 620.0)     # Laryngeal / chest resonance (stronger in adult males)
+    high_band = (freqs >= 1450.0) & (freqs <= 3800.0)  # Shifted F2/F3 formants (stronger in shorter female/child tracts)
+    e_low = float(np.mean(np.log(np.mean(v_pow[:, low_band], axis=1) + 1e-8)))
+    e_high = float(np.mean(np.log(np.mean(v_pow[:, high_band], axis=1) + 1e-8)))
+    vtl_tilt = e_high - e_low  # Higher (less negative) => shorter vocal tract (female/child)
 
+    # 20 log-spaced spectral envelope bands (150..4200 Hz), cepstral-mean subtracted per segment for EQ invariance
+    band_edges = np.geomspace(150.0, 4200.0, 21)
+    env_vec = np.zeros(20, dtype=np.float32)
+    mean_v_pow = np.mean(v_pow, axis=0)
+    for bi in range(20):
+        mask_b = (freqs >= band_edges[bi]) & (freqs < band_edges[bi + 1])
+        if np.any(mask_b):
+            env_vec[bi] = float(np.log(np.mean(mean_v_pow[mask_b]) + 1e-8))
+    env_vec -= float(np.mean(env_vec))
+    enorm = float(np.linalg.norm(env_vec))
+    if enorm > 1e-5:
+        env_vec /= enorm
+
+    voiced_sec = len(voiced_idx) * (hop / float(sr))
     return {
-        "f0": med_f0,
+        "f0": f0_med,
+        "f0_p25": f0_p25,
         "semi": semi_f0,
-        "centroid": med_cent,
-        "timbre": vt,
+        "vtl_tilt": vtl_tilt,
+        "timbre": env_vec,
         "dur": len(y) / float(sr),
-        "voiced_frames": n_voiced,
+        "voiced_sec": voiced_sec,
+        "voiced_frames": len(voiced_idx),
     }
 
 
 def _acoustic_distance(f1: dict, f2: dict) -> float:
-    """Physical speaker distance where ~1.0 = distinct speaker threshold.
-
-    - Same speaker natural intonation across sentences: ~2..4 semitones & cosine timbre diff < 0.12 -> dist ~0.35..0.70
-    - Male vs Female speaker: ~7..12 semitones -> dist ~1.3..2.2
-    - Two distinct speakers of same gender: >= 4.5 semitones + timbre diff > 0.22 -> dist >= 1.05
-    """
-    d_semi = abs(f1["semi"] - f2["semi"]) / 5.8
+    """Physical distance between two voice signatures (`< 0.85` = same speaker, `>= 1.18` = distinct speakers)."""
+    d_semi = abs(f1["semi"] - f2["semi"]) / 5.5
+    d_p25 = abs(12.0 * math.log2(max(70.0, f1["f0_p25"]) / max(70.0, f2["f0_p25"]))) / 5.2
     cos_sim = float(np.clip(np.dot(f1["timbre"], f2["timbre"]), -1.0, 1.0))
-    d_timbre = (1.0 - cos_sim) / 0.28
-    return float(math.sqrt(0.68 * (d_semi ** 2) + 0.32 * (d_timbre ** 2)))
+    d_timbre = (1.0 - cos_sim) / 0.24
+    d_vtl = abs(f1["vtl_tilt"] - f2["vtl_tilt"]) / 1.85
+    return float(math.sqrt(0.32 * (d_semi ** 2) + 0.30 * (d_p25 ** 2) + 0.26 * (d_timbre ** 2) + 0.12 * (d_vtl ** 2)))
 
 
-def _cluster_speakers_physically(valid_indices: list[int], feats: list[dict | None],
-                                 max_speakers: int = 4) -> dict[int, int]:
-    """Cluster voiced segments into real distinct speakers; strictly returns 1 cluster for 1-person videos!"""
+def _make_prototype(feat_list: list[dict], weights: list[float] | None = None) -> dict:
+    if not feat_list:
+        return {"f0": 135.0, "f0_p25": 120.0, "semi": 5.2, "vtl_tilt": -2.2, "timbre": np.zeros(20, dtype=np.float32)}
+    w = np.asarray(weights if weights is not None else [max(0.2, f["voiced_sec"]) for f in feat_list], dtype=np.float64)
+    w = w / max(1e-8, float(np.sum(w)))
+    order_f0 = np.argsort([f["f0"] for f in feat_list])
+    cum_w = np.cumsum(w[order_f0])
+    med_idx = order_f0[min(len(feat_list) - 1, int(np.searchsorted(cum_w, 0.5)))]
+
+    order_p25 = np.argsort([f["f0_p25"] for f in feat_list])
+    cum_p25 = np.cumsum(w[order_p25])
+    p25_idx = order_p25[min(len(feat_list) - 1, int(np.searchsorted(cum_p25, 0.5)))]
+
+    f0_m = float(feat_list[med_idx]["f0"])
+    p25_m = float(feat_list[p25_idx]["f0_p25"])
+    semi_m = 12.0 * math.log2(max(70.0, f0_m) / 100.0)
+    vtl_m = float(np.sum([f["vtl_tilt"] * wi for f, wi in zip(feat_list, w)]))
+    tim = np.sum([f["timbre"].astype(np.float64) * wi for f, wi in zip(feat_list, w)], axis=0).astype(np.float32)
+    tn = float(np.linalg.norm(tim))
+    if tn > 1e-5:
+        tim /= tn
+    return {"f0": f0_m, "f0_p25": p25_m, "semi": semi_m, "vtl_tilt": vtl_m, "timbre": tim}
+
+
+def _viterbi_smooth_speakers(
+    segments: list[dict],
+    feats: list[dict | None],
+    prototypes: list[dict],
+) -> list[int]:
+    """Global Viterbi HMM decoder enforcing natural human turn-taking continuity across the entire video."""
+    n = len(segments)
+    k = len(prototypes)
+    if k <= 1 or n == 0:
+        return [0] * n
+
+    dp = np.zeros((n, k), dtype=np.float64)
+    back = np.zeros((n, k), dtype=np.int32)
+
+    for i in range(n):
+        ft = feats[i]
+        if ft is None or ft["voiced_sec"] < 0.22:
+            # Very short exclamation or unvoiced segment -> rely almost purely on temporal continuity!
+            emit = np.zeros(k, dtype=np.float64)
+        else:
+            # Confidence scales smoothly with voiced speech length (0.25s .. 1.6s)
+            conf = float(np.clip(ft["voiced_sec"] / 1.2, 0.28, 1.15))
+            emit = np.array([_acoustic_distance(ft, prototypes[c]) * conf for c in range(k)], dtype=np.float64)
+
+        if i == 0:
+            dp[0] = emit
+            continue
+
+        gap = max(0.0, float(segments[i]["start"]) - float(segments[i - 1]["end"]))
+        if gap < 0.28:
+            switch_pen = 1.35   # Continuous breath / clause split -> very strong continuity
+        elif gap < 0.90:
+            switch_pen = 0.85   # Normal paragraph pacing
+        elif gap < 2.50:
+            switch_pen = 0.55   # Conversational pause
+        else:
+            switch_pen = 0.35   # Long scene break
+
+        for c_cur in range(k):
+            costs = dp[i - 1] + switch_pen
+            costs[c_cur] = dp[i - 1, c_cur]
+            best_prev = int(np.argmin(costs))
+            dp[i, c_cur] = costs[best_prev] + emit[c_cur]
+            back[i, c_cur] = best_prev
+
+    path = [0] * n
+    path[-1] = int(np.argmin(dp[-1]))
+    for i in range(n - 2, -1, -1):
+        path[i] = int(back[i + 1, path[i + 1]])
+    return path
+
+
+def _cluster_speakers_smart(
+    segments: list[dict],
+    valid_indices: list[int],
+    feats: list[dict | None],
+    max_speakers: int = 4,
+) -> list[int]:
+    """Turn-aware physical clustering + Viterbi HMM decoding. Locks 1-narrator videos strictly to 1 voice."""
+    n_segs = len(segments)
     if len(valid_indices) <= 2:
-        return {idx: 0 for idx in valid_indices}
+        return [0] * n_segs
 
-    # Prefer reliable longer segments (>= 0.85s) to anchor speaker centroids
-    anchor_indices = [i for i in valid_indices if feats[i]["dur"] >= 0.85 and feats[i]["voiced_frames"] >= 10]
-    if len(anchor_indices) < 2:
-        anchor_indices = list(valid_indices)
+    # Anchor only on solid, reliable voiced segments (>= 0.65s speech)
+    anchors = [i for i in valid_indices if feats[i]["voiced_sec"] >= 0.45 and feats[i]["dur"] >= 0.75]
+    if len(anchors) < 3:
+        anchors = list(valid_indices)
 
-    semis = np.array([feats[i]["semi"] for i in anchor_indices], dtype=np.float64)
-    timbres = np.vstack([feats[i]["timbre"] for i in anchor_indices]).astype(np.float64)
+    total_voiced = sum(feats[i]["voiced_sec"] for i in anchors)
+    global_proto = _make_prototype([feats[i] for i in anchors])
+    dists_main = np.array([_acoustic_distance(feats[i], global_proto) for i in anchors])
+    outlier_voiced = sum(feats[anchors[pos]]["voiced_sec"] for pos, d in enumerate(dists_main) if d >= 1.15)
+    outlier_count = int(np.sum(dists_main >= 1.15))
 
-    # ── STEP 1: Strict Single-Speaker Gate ──────────────────────────────────
-    # Check pitch spread (15th..85th percentile) & vocal-tract coherence around dominant speaker
-    p15, p85 = np.percentile(semis, [15, 85])
-    semi_span_70 = float(p85 - p15)
-    med_semi = float(np.median(semis))
-    med_timbre = np.median(timbres, axis=0)
-    t_norm = float(np.linalg.norm(med_timbre))
-    if t_norm > 1e-5:
-        med_timbre = med_timbre / t_norm
+    # Strict Single-Speaker Narrator Gate: unless >= 12% of voiced duration (and >= 2 clear lines)
+    # genuinely belongs to a physically distinct voice, lock 100% of the video to ONE narrator!
+    if outlier_count < 2 or outlier_voiced < max(1.8, 0.11 * total_voiced):
+        return [0] * n_segs
 
-    # Compute distance of every anchor segment to the primary speaker voice
-    med_feat = {"semi": med_semi, "timbre": med_timbre}
-    dists_to_main = np.array([_acoustic_distance(feats[i], med_feat) for i in anchor_indices])
-
-    # Count how many reliable segments genuinely deviate strongly from the main speaker (dist >= 1.05)
-    min_second_spk_segs = max(2, int(math.ceil(0.14 * len(anchor_indices))))
-    n_outliers = int(np.sum(dists_to_main >= 1.05))
-
-    if semi_span_70 <= 4.6 and n_outliers < min_second_spk_segs:
-        # Unimodal single narrator / speaker -> 100% locked to 1 speaker!
-        return {idx: 0 for idx in valid_indices}
-
-    # ── STEP 2: Agglomerative Clustering in Physical Acoustic Space ─────────
     try:
         from scipy.cluster.hierarchy import fcluster, linkage
 
-        m = len(anchor_indices)
+        m = len(anchors)
         condensed = []
         for a in range(m):
             for b in range(a + 1, m):
-                condensed.append(_acoustic_distance(feats[anchor_indices[a]], feats[anchor_indices[b]]))
+                condensed.append(_acoustic_distance(feats[anchors[a]], feats[anchors[b]]))
         condensed_arr = np.asarray(condensed, dtype=np.float64)
-        if len(condensed_arr) == 0 or float(np.max(condensed_arr)) < 1.02:
-            return {idx: 0 for idx in valid_indices}
+        if len(condensed_arr) == 0 or float(np.max(condensed_arr)) < 1.15:
+            return [0] * n_segs
 
         Z = linkage(condensed_arr, method="average")
-        # Require strong physical separation (t=1.02) before splitting two voices!
-        raw_labels = fcluster(Z, t=1.02, criterion="distance")
+        raw_labels = fcluster(Z, t=1.14, criterion="distance")
 
-        unique, counts = np.unique(raw_labels, return_counts=True)
-        order = unique[np.argsort(-counts)]
+        unique_lbs = np.unique(raw_labels)
+        cluster_stats = []
+        for lb in unique_lbs:
+            idxs = [anchors[pos] for pos in range(m) if raw_labels[pos] == lb]
+            v_sec = sum(feats[x]["voiced_sec"] for x in idxs)
+            proto = _make_prototype([feats[x] for x in idxs])
+            cluster_stats.append((v_sec, len(idxs), lb, proto))
 
-        # Keep only substantial speaker clusters (>= min_second_spk_segs or >= 2 clear opposite-gender lines)
-        kept_cids = [int(order[0])]
-        main_mask = raw_labels == order[0]
-        main_semi = float(np.median(semis[main_mask]))
+        cluster_stats.sort(key=lambda t: -t[0])
+        kept_protos = [cluster_stats[0][3]]
 
-        for cid, cnt in zip(order[1:], counts[np.argsort(-counts)][1:]):
-            if len(kept_cids) >= max_speakers:
+        for v_sec, cnt, _lb, proto in cluster_stats[1:]:
+            if len(kept_protos) >= max_speakers:
                 break
-            c_mask = raw_labels == cid
-            c_semi = float(np.median(semis[c_mask]))
-            # Opposite gender (>= 5.5 semitones apart) needs at least 2 segments; same-gender needs min_second_spk_segs
-            needed = 2 if abs(c_semi - main_semi) >= 5.5 else max(3, min_second_spk_segs)
-            if int(cnt) >= needed:
-                kept_cids.append(int(cid))
+            min_dist_existing = min(_acoustic_distance(proto, kp) for kp in kept_protos)
+            # Clear opposite-gender voice (>= 5.2 semitones apart) needs >= 2 lines & 1.6s;
+            # same-gender secondary character needs strong acoustic separation (>= 1.22) & >= 10% speech share
+            semi_diff = min(abs(proto["semi"] - kp["semi"]) for kp in kept_protos)
+            if semi_diff >= 5.2:
+                if cnt >= 2 and v_sec >= 1.5 and min_dist_existing >= 1.08:
+                    kept_protos.append(proto)
+            else:
+                if cnt >= 3 and v_sec >= max(2.8, 0.10 * total_voiced) and min_dist_existing >= 1.22:
+                    kept_protos.append(proto)
 
-        if len(kept_cids) <= 1:
-            return {idx: 0 for idx in valid_indices}
+        if len(kept_protos) <= 1:
+            return [0] * n_segs
 
-        # Build clean prototype `(semi, timbre)` for each confirmed speaker cluster
-        prototypes = []
-        for new_id, cid in enumerate(kept_cids):
-            c_mask = raw_labels == cid
-            p_semi = float(np.median(semis[c_mask]))
-            p_tim = np.median(timbres[c_mask], axis=0)
-            pn = float(np.linalg.norm(p_tim))
-            if pn > 1e-5:
-                p_tim = p_tim / pn
-            prototypes.append({"semi": p_semi, "timbre": p_tim})
-
-        # Assign all voiced segments to their nearest confirmed speaker prototype
-        assigned: dict[int, int] = {}
-        for idx in valid_indices:
-            best_k = min(range(len(prototypes)), key=lambda k: _acoustic_distance(feats[idx], prototypes[k]))
-            assigned[idx] = best_k
-        return assigned
+        return _viterbi_smooth_speakers(segments, feats, kept_protos)
     except Exception:
-        return {idx: 0 for idx in valid_indices}
+        return [0] * n_segs
 
 
-def _classify_cluster_gender(cluster_feats: list[dict], female_hz: float = 172.0,
-                             child_hz: float = 275.0) -> tuple[str, float]:
-    """Classify gender ONCE for an entire speaker cluster using weighted median F0."""
-    f0s = np.array([f["f0"] for f in cluster_feats], dtype=np.float64)
-    cents = np.array([f["centroid"] for f in cluster_feats], dtype=np.float64)
-    med_f0 = float(np.median(f0s))
-    med_cent = float(np.median(cents))
-    if med_f0 >= child_hz and med_cent >= 2150.0:
-        return "child", med_f0
-    if med_f0 >= female_hz:
-        return "female", med_f0
-    return "male", med_f0
+def _classify_cluster_gender(
+    cluster_feats: list[dict],
+    female_hz: float = 174.0,
+    child_hz: float = 295.0,
+) -> tuple[str, float]:
+    """Joint Basal-Pitch (`F0_p25`) + Median `F0` + Formant-Tilt classifier at the SPEAKER CLUSTER level."""
+    proto = _make_prototype(cluster_feats)
+    f0_med = float(proto["f0"])
+    f0_p25 = float(proto["f0_p25"])
+    vtl = float(proto["vtl_tilt"])
+
+    # Strict Child Gate: requires genuinely high resting AND median pitch + child vocal tract + >= 2 segments
+    if len(cluster_feats) >= 2 and f0_med >= child_hz and f0_p25 >= 245.0 and vtl >= -1.55:
+        return "child", f0_med
+
+    # Joint Male vs Female score:
+    # - Energetic male narrators often have f0_med ~ 175..192 Hz, BUT their resting floor f0_p25 drops to ~125..148 Hz!
+    # - Calm mature female speakers may have f0_med ~ 162..172 Hz, BUT their resting floor f0_p25 stays >= 156 Hz + higher formant tilt!
+    score_med = (f0_med - female_hz) / 18.0
+    score_p25 = (f0_p25 - 155.0) / 15.0
+    score_vtl = (vtl - (-1.95)) / 0.85
+    female_score = 0.42 * score_p25 + 0.38 * score_med + 0.20 * score_vtl
+
+    if female_score >= 0.0:
+        return "female", f0_med
+    return "male", f0_med
 
 
-def analyze_speakers(vocals16k: np.ndarray, segments: list[dict], sr: int = 16000,
-                     female_hz: float = 172.0, child_hz: float = 275.0) -> list[dict]:
-    """Analyze dialogue segments for consistent speaker identity & cluster-level gender.
-
-    Guarantees:
-    - Single-narrator videos stay 100% on ONE speaker (`Nam 1` or `Nữ 1`), never splitting into 3 or flipping gender!
-    - Multi-speaker conversations cleanly separate real speakers (`Nam 1`, `Nữ 1`, `Nam 2`...).
-    """
+def analyze_speakers(
+    vocals16k: np.ndarray,
+    segments: list[dict],
+    sr: int = 16000,
+    female_hz: float = 174.0,
+    child_hz: float = 295.0,
+    diarization_mode: str = "auto_multi",  # "auto_multi" | "single_auto" | "force_male" | "force_female"
+) -> list[dict]:
+    """Analyze dialogue segments for rock-steady speaker identity & cluster-level gender."""
     n_segs = len(segments)
     if n_segs == 0:
         return []
+
+    if diarization_mode == "force_male":
+        return [
+            {"gender": "male", "speaker": "NAM_1", "speaker_label": "Nam 1", "f0": 130.0}
+            for _ in range(n_segs)
+        ]
+    if diarization_mode == "force_female":
+        return [
+            {"gender": "female", "speaker": "NU_1", "speaker_label": "Nữ 1", "f0": 210.0}
+            for _ in range(n_segs)
+        ]
 
     feats: list[dict | None] = []
     for seg in segments:
@@ -212,25 +375,11 @@ def analyze_speakers(vocals16k: np.ndarray, segments: list[dict], sr: int = 1600
             for _ in range(n_segs)
         ]
 
-    # Cluster speakers globally first
-    cluster_map = _cluster_speakers_physically(valid_indices, feats, max_speakers=4)
+    if diarization_mode == "single_auto":
+        full_clusters = [0] * n_segs
+    else:
+        full_clusters = _cluster_speakers_smart(segments, valid_indices, feats, max_speakers=4)
 
-    # Fill unvoiced/very short segments from nearest voiced neighbor
-    full_clusters: list[int] = [0] * n_segs
-    first_c = cluster_map[valid_indices[0]]
-    last_c = first_c
-    for i in range(n_segs):
-        if i in cluster_map:
-            last_c = cluster_map[i]
-        full_clusters[i] = last_c
-
-    # Temporal smoothing: prevent a single <0.9s exclamation from jumping speakers between identical neighbors
-    for i in range(1, n_segs - 1):
-        seg_dur = float(segments[i]["end"]) - float(segments[i]["start"])
-        if seg_dur < 0.90 and full_clusters[i - 1] == full_clusters[i + 1] and full_clusters[i] != full_clusters[i - 1]:
-            full_clusters[i] = full_clusters[i - 1]
-
-    # Assign gender & canonical speaker codes (`NAM_1`, `NU_1`, `NAM_2`...) at the CLUSTER level!
     unique_cids = sorted(set(full_clusters), key=lambda c: -full_clusters.count(c))
     gender_counts = {"male": 0, "female": 0, "child": 0}
     cluster_meta: dict[int, tuple[str, str, str, float]] = {}
@@ -244,7 +393,7 @@ def analyze_speakers(vocals16k: np.ndarray, segments: list[dict], sr: int = 1600
         rank = gender_counts[g]
         if g == "male":
             spk_code = f"NAM_{min(rank, 3)}"
-            spk_label = f"Nam {min(rank, 3)}" + (" (Trầm)" if 0 < med_f0 < 116 else "")
+            spk_label = f"Nam {min(rank, 3)}" + (" (Trầm)" if 0 < med_f0 < 114 else "")
         elif g == "female":
             spk_code = f"NU_{min(rank, 3)}"
             spk_label = f"Nữ {min(rank, 3)}"
@@ -266,7 +415,7 @@ def analyze_speakers(vocals16k: np.ndarray, segments: list[dict], sr: int = 1600
     return results
 
 
-def guess_genders(vocals16k, segments, sr=16000, threshold_hz=172.0):
+def guess_genders(vocals16k, segments, sr=16000, threshold_hz=174.0):
     """Backward-compatible wrapper returning simple gender strings."""
     info = analyze_speakers(vocals16k, segments, sr=sr, female_hz=threshold_hz)
     return [x["gender"] for x in info]
@@ -278,7 +427,8 @@ def resolve_voice_for_segment(seg: dict, settings) -> str:
     if row_voice and row_voice != "auto":
         return row_voice
 
-    if settings.voice_mode == "custom" and settings.custom_voice:
+    dmode = getattr(settings, "diarization_mode", "auto_multi")
+    if (dmode == "custom_fixed" or settings.voice_mode == "custom") and settings.custom_voice:
         return settings.custom_voice
 
     voices = get_voices_for_lang(settings.target_lang)
@@ -290,15 +440,18 @@ def resolve_voice_for_segment(seg: dict, settings) -> str:
     fallback_male = encode_voice_spec(males[0]) if males else lang_obj.voice_male
     fallback_female = encode_voice_spec(females[0]) if females else lang_obj.voice_female
 
-    if settings.voice_mode == "male":
-        return settings.custom_voice if (settings.custom_voice and "male" in settings.custom_voice.lower()) else fallback_male
-    if settings.voice_mode == "female":
-        return fallback_female
+    male_specs = {encode_voice_spec(v) for v in males}
+    female_specs = {encode_voice_spec(v) for v in females}
+
+    if dmode == "force_male" or settings.voice_mode == "male":
+        return settings.custom_voice if settings.custom_voice in male_specs else fallback_male
+    if dmode == "force_female" or settings.voice_mode == "female":
+        return settings.custom_voice if settings.custom_voice in female_specs else fallback_female
 
     seg_gender = seg.get("gender", "male")
     spk = seg.get("speaker", "")
 
-    if settings.voice_mode == "auto":
+    if dmode == "single_auto" or settings.voice_mode == "auto":
         if seg_gender == "child" and children:
             return encode_voice_spec(children[0])
         return fallback_female if seg_gender == "female" else fallback_male

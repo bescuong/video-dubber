@@ -346,9 +346,10 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
             from .gender import analyze_speakers
             y16 = media.load_audio(wav16, 16000, 1)[0]
             p(0.3)
-            spk_infos = analyze_speakers(y16, segs)
+            dmode = getattr(settings, "diarization_mode", "auto_multi") or "auto_multi"
+            spk_infos = analyze_speakers(y16, segs, diarization_mode=dmode)
             unique_labels = sorted({x["speaker_label"] for x in spk_infos})
-            cb.log(f"Phân tích giọng đọc: phát hiện {len(unique_labels)} nhóm nhân vật ({', '.join(unique_labels)})")
+            cb.log(f"Phân tích giọng đọc & nhân vật ({dmode}): {len(unique_labels)} vai ({', '.join(unique_labels)})")
             for s, sp in zip(segs, spk_infos):
                 s["gender"] = sp["gender"]
                 s["speaker"] = sp["speaker"]
@@ -589,6 +590,8 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 max_speedup=settings.max_speedup,
                 min_gap_ms=getattr(settings, "min_gap_ms", 240),
                 num_step=int(getattr(settings, "omnivoice_steps", 16)),
+                speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                diarization_mode=getattr(settings, "diarization_mode", "auto_multi"),
                 log=cb.log,
                 progress=p,
                 cancelled=cb.cancelled,
@@ -600,6 +603,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 str(wd / "tts"),
                 max_speedup=settings.max_speedup,
                 min_gap_ms=getattr(settings, "min_gap_ms", 240),
+                speech_speed=float(getattr(settings, "speech_speed", 1.0)),
                 log=cb.log,
                 progress=p,
                 cancelled=cb.cancelled,

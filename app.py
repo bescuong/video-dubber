@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.2.1"
+EMBEDDED_APP_VERSION = "3.3.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -142,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.3.0"
 
 
 def _app_icon() -> QIcon:
@@ -193,6 +193,7 @@ class VoicePreviewWorker(QThread):
         ref_audio_path: str = "",
         use_gpu: bool = True,
         omni_steps: int = 16,
+        speech_speed: float = 1.0,
     ):
         super().__init__()
         studio_tabs.keep_qthread_alive(self)
@@ -203,6 +204,7 @@ class VoicePreviewWorker(QThread):
         self.ref_audio_path = ref_audio_path
         self.use_gpu = use_gpu
         self.omni_steps = omni_steps
+        self.speech_speed = float(speech_speed)
 
     def run(self):
         try:
@@ -216,10 +218,11 @@ class VoicePreviewWorker(QThread):
                     ref_audio_path=self.ref_audio_path,
                     use_gpu=self.use_gpu,
                     num_step=self.omni_steps,
+                    speech_speed=self.speech_speed,
                 )
             else:
                 from dubber.tts import synthesize_preview_wav
-                synthesize_preview_wav(self.voice_or_preset, self.text, out_wav)
+                synthesize_preview_wav(self.voice_or_preset, self.text, out_wav, speech_speed=self.speech_speed)
             if sys.platform == "win32":
                 import winsound
                 winsound.PlaySound(out_wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
@@ -1356,77 +1359,101 @@ class MainWindow(QMainWindow):
         a_about = m_help.addAction(f"ℹ️ Giới thiệu Video Dubber Studio v{APP_VERSION}")
         a_about.triggered.connect(self._show_about)
 
-    # ------------------------------------------------------------------ Tab 1: Single Video Studio
+    # ------------------------------------------------------------------ Tab 1: Single Video Studio (v3.3 Clean UX)
     def _build_single_tab(self, parent: QWidget):
         layout = QVBoxLayout(parent)
-        layout.setContentsMargins(6, 8, 6, 6)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
 
-        # Clean File Selector Row
-        file_bar = QHBoxLayout()
+        # ── 1. Sleek Single-Focus Input Header Card ─────────────────────
+        hdr_card = QFrame()
+        hdr_card.setObjectName("HeaderBar")
+        file_bar = QHBoxLayout(hdr_card)
+        file_bar.setContentsMargins(12, 9, 12, 9)
         file_bar.setSpacing(8)
-        btn_browse = QPushButton("📂 Chọn Video...")
+
+        btn_browse = QPushButton("📂 Chọn Video")
         btn_browse.setCursor(Qt.PointingHandCursor)
+        btn_browse.setMinimumHeight(36)
         btn_browse.setStyleSheet(
-            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; padding: 7px 14px; border-radius: 6px; }"
-            "QPushButton:hover { background-color: #1d4ed8; }"
+            "QPushButton { background-color: #4f46e5; color: white; font-weight: bold; padding: 0 16px; border-radius: 8px; border: none; }"
+            "QPushButton:hover { background-color: #4338ca; }"
         )
         btn_browse.clicked.connect(self._browse_video)
 
         self.ed_input = QLineEdit()
-        self.ed_input.setPlaceholderText("Chọn tệp video (.mp4, .mkv...) HOẶC dán trực tiếp link YouTube / TikTok / Douyin / Facebook rồi nhấn Enter!")
+        self.ed_input.setMinimumHeight(36)
+        self.ed_input.setPlaceholderText("Kéo thả tệp video vào đây (.mp4, .mkv...) hoặc dán trực tiếp Link YouTube / TikTok / Douyin / Bilibili rồi nhấn Enter...")
         self.ed_input.returnPressed.connect(self._on_input_url_entered)
 
-        btn_load_link = QPushButton("🌐 Tải từ Link")
-        btn_load_link.setToolTip("Dán liên kết trực tuyến vào ô bên cạnh rồi bấm nút này để tải thẳng vào trình lồng tiếng")
+        btn_load_link = QPushButton("🌐 Tải Link")
+        btn_load_link.setMinimumHeight(36)
+        btn_load_link.setCursor(Qt.PointingHandCursor)
+        btn_load_link.setToolTip("Tải trực tiếp liên kết video đang dán ở ô bên cạnh vào bàn dựng")
         btn_load_link.clicked.connect(self._on_input_url_entered)
 
-        self.ed_output = QLineEdit()
-        self.ed_output.setPlaceholderText("File xuất ra (tự động đặt cạnh video gốc)")
-        btn_out = QPushButton("Đổi nơi lưu...")
-        btn_out.clicked.connect(self._browse_output)
+        self.btn_out_dir = QPushButton("📁 Nơi lưu")
+        self.btn_out_dir.setMinimumHeight(36)
+        self.btn_out_dir.setCursor(Qt.PointingHandCursor)
+        self.btn_out_dir.setToolTip("Mặc định lưu ngay cạnh tệp video gốc. Bấm để đổi tên hoặc thư mục xuất ra.")
+        self.btn_out_dir.clicked.connect(self._browse_output)
 
         file_bar.addWidget(btn_browse)
-        file_bar.addWidget(self.ed_input, 3)
+        file_bar.addWidget(self.ed_input, 1)
         file_bar.addWidget(btn_load_link)
-        file_bar.addWidget(QLabel("Xuất ra:"))
-        file_bar.addWidget(self.ed_output, 2)
-        file_bar.addWidget(btn_out)
-        layout.addLayout(file_bar)
+        file_bar.addWidget(self.btn_out_dir)
+        layout.addWidget(hdr_card)
 
-        # Main Horizontal Splitter: Left (Preview + Clean Settings Tabs) | Right (Dialogue Table + Log)
+        # ── 2. Balanced Two-Column Studio Workspace ─────────────────────
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(10)
         layout.addWidget(splitter, 1)
 
-        # ==================== LEFT COLUMN ====================
+        # ==================== LEFT COLUMN: Video Canvas + Essential Controls ====================
         left_w = QWidget()
         left_layout = QVBoxLayout(left_w)
-        left_layout.setContentsMargins(0, 0, 6, 0)
-        left_layout.setSpacing(8)
+        left_layout.setContentsMargins(0, 0, 4, 0)
+        left_layout.setSpacing(10)
 
-        # Video Preview Card
-        prev_box = QGroupBox("Xem trước khung hình & Khung quét phụ đề (Kéo thả trực tiếp trên video)")
-        prev_v = QVBoxLayout(prev_box)
-        prev_v.setSpacing(6)
+        prev_card = QFrame()
+        prev_card.setObjectName("StudioCard")
+        prev_v = QVBoxLayout(prev_card)
+        prev_v.setContentsMargins(14, 10, 14, 10)
+        prev_v.setSpacing(7)
+
+        prev_hdr = QHBoxLayout()
+        lbl_prev_t = QLabel("🎬 Khung hình & Vùng quét phụ đề")
+        lbl_prev_t.setStyleSheet("font-weight: 700; color: #0f172a; font-size: 13px; border: none;")
+        self.lbl_roi_info = QLabel("🎯 Khung quét: X 2%→98% · Y 72%→98%")
+        self.lbl_roi_info.setStyleSheet(
+            "background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+        )
+        prev_hdr.addWidget(lbl_prev_t)
+        prev_hdr.addStretch(1)
+        prev_hdr.addWidget(self.lbl_roi_info)
+        prev_v.addLayout(prev_hdr)
+
         self.preview = PreviewLabel()
         self.preview.file_dropped.connect(self._load_video)
         self.preview.roi_changed.connect(self._on_preview_roi_changed)
         prev_v.addWidget(self.preview, 1)
 
         scrub_row = QHBoxLayout()
+        scrub_row.setSpacing(6)
         self.lbl_time = QLabel("00:00 / 00:00")
-        self.lbl_time.setStyleSheet("font-family: Consolas; font-weight: bold;")
+        self.lbl_time.setStyleSheet("font-family: Consolas; font-size: 12px; font-weight: bold; color: #334155; border: none;")
         self.slider_time = QSlider(Qt.Horizontal)
         self.slider_time.setRange(0, 1000)
         self.slider_time.setEnabled(False)
         self.slider_time.valueChanged.connect(self._on_scrub)
 
-        self.btn_reset_roi = QPushButton("↺ Đặt lại khung")
-        self.btn_reset_roi.setToolTip("Đặt lại khung quét phụ đề về vị trí mặc định phía dưới (hoặc nhấp đúp trên video)")
+        self.btn_reset_roi = QPushButton("↺ Khung chuẩn")
+        self.btn_reset_roi.setToolTip("Đặt lại khung quét phụ đề về vùng mặc định bên dưới (hoặc nhấp đúp lên video)")
         self.btn_reset_roi.clicked.connect(self._reset_roi_box)
 
-        self.btn_test_blur = QPushButton("🔍 Xem thử xóa phụ đề")
+        self.btn_test_blur = QPushButton("🔍 Thử xóa sub")
         self.btn_test_blur.setEnabled(False)
+        self.btn_test_blur.setToolTip("Xem thử kết quả xóa phụ đề cũ ngay tại khung hình đang dừng")
         self.btn_test_blur.clicked.connect(self._preview_blur_frame)
 
         scrub_row.addWidget(self.lbl_time)
@@ -1435,24 +1462,19 @@ class MainWindow(QMainWindow):
         scrub_row.addWidget(self.btn_test_blur)
         prev_v.addLayout(scrub_row)
 
-        meta_row = QHBoxLayout()
-        self.lbl_meta = QLabel("Chưa tải video")
-        self.lbl_meta.setStyleSheet("color: #6b7280; font-size: 12px;")
-        self.lbl_roi_info = QLabel("🎯 Khung quét: X 2%→98% · Y 72%→98%")
-        self.lbl_roi_info.setStyleSheet("color: #15803d; font-size: 11px; font-weight: 600;")
-        meta_row.addWidget(self.lbl_meta, 1)
-        meta_row.addWidget(self.lbl_roi_info)
-        prev_v.addLayout(meta_row)
-        left_layout.addWidget(prev_box, 3)
+        self.lbl_meta = QLabel("Chưa nạp video — Kéo thả video vào khung đen hoặc bấm '📂 Chọn Video'")
+        self.lbl_meta.setStyleSheet("color: #64748b; font-size: 11.5px; border: none;")
+        prev_v.addWidget(self.lbl_meta)
+        left_layout.addWidget(prev_card, 5)
 
-        # Progressive Disclosure: Clean Essential Card on screen + Modal Dialog for Pro Settings!
-        quick_card = QGroupBox("Thiết lập nhanh (Ngôn ngữ · Giọng đọc · Phụ đề)")
+        quick_card = QFrame()
+        quick_card.setObjectName("StudioCard")
         self._build_quick_settings(quick_card)
-        left_layout.addWidget(quick_card, 2)
+        left_layout.addWidget(quick_card, 0)
 
         self._adv_dialog = QDialog(self)
-        self._adv_dialog.setWindowTitle("🎛 Cài Đặt Chuyên Sâu, Bộ Não AI Offline & Khung Re-up")
-        self._adv_dialog.resize(720, 440)
+        self._adv_dialog.setWindowTitle("🎛 Cài Đặt Chuyên Sâu, Bộ Não AI Offline & Đóng Khung Re-up")
+        self._adv_dialog.resize(740, 480)
         adv_dlg_v = QVBoxLayout(self._adv_dialog)
         adv_inner = QWidget()
         self._build_advanced_settings(adv_inner)
@@ -1461,226 +1483,326 @@ class MainWindow(QMainWindow):
         adv_btn_r.addStretch(1)
         btn_close_adv = QPushButton("✅ Xong — Áp dụng thiết lập")
         btn_close_adv.setCursor(Qt.PointingHandCursor)
-        btn_close_adv.setStyleSheet("background:#4f46e5; color:white; font-weight:bold; padding:8px 20px; border-radius:8px; border:none;")
+        btn_close_adv.setStyleSheet("background:#4f46e5; color:white; font-weight:bold; padding:8px 22px; border-radius:8px; border:none;")
         btn_close_adv.clicked.connect(self._adv_dialog.accept)
         adv_btn_r.addWidget(btn_close_adv)
         adv_dlg_v.addLayout(adv_btn_r)
 
         splitter.addWidget(left_w)
 
-        # ==================== RIGHT COLUMN ====================
-        right_w = QWidget()
-        right_layout = QVBoxLayout(right_w)
-        right_layout.setContentsMargins(6, 0, 0, 0)
+        # ==================== RIGHT COLUMN: Segmented Script Table | System Log ====================
+        right_card = QFrame()
+        right_card.setObjectName("StudioCard")
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(14, 10, 14, 12)
         right_layout.setSpacing(8)
 
-        tbl_box = QGroupBox("Bảng lời thoại, Phân vai nhân vật & Bản dịch (Sửa trực tiếp tại đây)")
-        tbl_v = QVBoxLayout(tbl_box)
+        # Sleek Segmented Pill Switcher + Inline Table Quick-Tools
+        right_top = QHBoxLayout()
+        right_top.setSpacing(6)
 
+        pill_wrap = QFrame()
+        pill_wrap.setStyleSheet("QFrame { background: #f1f5f9; border-radius: 9px; border: 1px solid #e2e8f0; }")
+        pill_lay = QHBoxLayout(pill_wrap)
+        pill_lay.setContentsMargins(3, 3, 3, 3)
+        pill_lay.setSpacing(3)
+
+        self.btn_view_script = QPushButton("📝 Kịch bản && Phân vai")
+        self.btn_view_script.setCursor(Qt.PointingHandCursor)
+        self.btn_view_script.setMinimumHeight(30)
+        self.btn_view_script.clicked.connect(lambda: self._switch_right_view(0))
+
+        self.btn_view_log = QPushButton("📜 Nhật ký tiến trình")
+        self.btn_view_log.setCursor(Qt.PointingHandCursor)
+        self.btn_view_log.setMinimumHeight(30)
+        self.btn_view_log.clicked.connect(lambda: self._switch_right_view(1))
+
+        pill_lay.addWidget(self.btn_view_script)
+        pill_lay.addWidget(self.btn_view_log)
+        right_top.addWidget(pill_wrap)
+        right_top.addStretch(1)
+
+        self.w_tbl_tools = QWidget()
+        tbl_btns = QHBoxLayout(self.w_tbl_tools)
+        tbl_btns.setContentsMargins(0, 0, 0, 0)
+        tbl_btns.setSpacing(5)
+
+        btn_add_row = QPushButton("➕ Dòng")
+        btn_add_row.setToolTip("Chèn thêm 1 câu thoại mới vào cuối bảng")
+        btn_add_row.clicked.connect(self._add_segment_row)
+
+        btn_del_row = QPushButton("➖ Xóa")
+        btn_del_row.setToolTip("Xóa các câu thoại đang bôi đen")
+        btn_del_row.clicked.connect(self._del_segment_row)
+
+        btn_all_male = QPushButton("👨 Gộp Nam 1")
+        btn_all_male.setToolTip("Đưa đồng loạt toàn bộ câu thoại trong bảng về 1 vai Nam 1 duy nhất")
+        btn_all_male.clicked.connect(lambda: self._bulk_set_role("NAM_1"))
+
+        btn_all_female = QPushButton("👩 Gộp Nữ 1")
+        btn_all_female.setToolTip("Đưa đồng loạt toàn bộ câu thoại trong bảng về 1 vai Nữ 1 duy nhất")
+        btn_all_female.clicked.connect(lambda: self._bulk_set_role("NU_1"))
+
+        btn_save_proj = QPushButton("💾 Lưu")
+        btn_save_proj.setToolTip("Lưu lại nội dung lời dịch và vai nhân vật đã chỉnh sửa")
+        btn_save_proj.clicked.connect(self._save_edits)
+
+        for b_t in (btn_add_row, btn_del_row, btn_all_male, btn_all_female, btn_save_proj):
+            b_t.setMinimumHeight(30)
+            b_t.setStyleSheet(
+                "QPushButton { background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; border-radius: 7px; padding: 2px 9px; font-size: 11.5px; font-weight: 600; }"
+                "QPushButton:hover { background: #eef2ff; color: #4338ca; border-color: #a5b4fc; }"
+            )
+            tbl_btns.addWidget(b_t)
+
+        right_top.addWidget(self.w_tbl_tools)
+        right_layout.addLayout(right_top)
+
+        self.right_stack = QStackedWidget()
+
+        # Page 0: Clean Full-Height Script & Character Table
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
-            "Bắt đầu", "Kết thúc", "Nhân vật / Giọng đọc", "Lời thoại gốc", "Bản dịch lồng tiếng"
+            "Bắt đầu", "Kết thúc", "Nhân vật / Giọng", "Lời gốc", "Bản dịch lồng tiếng"
         ])
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setVisible(False)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.Interactive)
-        self.table.setColumnWidth(2, 185)
+        self.table.setColumnWidth(2, 175)
         hdr.setSectionResizeMode(3, QHeaderView.Stretch)
         hdr.setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.setAlternatingRowColors(True)
         self.table.cellClicked.connect(self._jump_to_segment)
-        tbl_v.addWidget(self.table, 1)
+        self.right_stack.addWidget(self.table)
 
-        tbl_btns = QHBoxLayout()
-        btn_add_row = QPushButton("➕ Thêm dòng")
-        btn_add_row.clicked.connect(self._add_segment_row)
-        btn_del_row = QPushButton("➖ Xóa dòng chọn")
-        btn_del_row.clicked.connect(self._del_segment_row)
-        btn_all_male = QPushButton("👨 Đưa tất cả về Nam 1")
-        btn_all_male.setToolTip("Gộp toàn bộ các câu trong bảng về 1 vai Nam 1 duy nhất")
-        btn_all_male.clicked.connect(lambda: self._bulk_set_role("NAM_1"))
-        btn_all_female = QPushButton("👩 Đưa tất cả về Nữ 1")
-        btn_all_female.setToolTip("Gộp toàn bộ các câu trong bảng về 1 vai Nữ 1 duy nhất")
-        btn_all_female.clicked.connect(lambda: self._bulk_set_role("NU_1"))
-        btn_save_proj = QPushButton("💾 Lưu chỉnh sửa")
-        btn_save_proj.clicked.connect(self._save_edits)
-        tbl_btns.addWidget(btn_add_row)
-        tbl_btns.addWidget(btn_del_row)
-        tbl_btns.addWidget(btn_all_male)
-        tbl_btns.addWidget(btn_all_female)
-        tbl_btns.addWidget(btn_save_proj)
-        tbl_btns.addStretch(1)
-        tbl_v.addLayout(tbl_btns)
-        right_layout.addWidget(tbl_box, 4)
-
-        log_box = QGroupBox("Nhật ký chi tiết")
-        log_v = QVBoxLayout(log_box)
+        # Page 1: Clean Dark-Slate Console Log
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setFont(QFont("Consolas", 9))
         self.txt_log.setMaximumBlockCount(1500)
-        log_v.addWidget(self.txt_log)
-        right_layout.addWidget(log_box, 1)
+        self.txt_log.setStyleSheet(
+            "QPlainTextEdit { background-color: #0f172a; color: #e2e8f0; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; }"
+        )
+        self.right_stack.addWidget(self.txt_log)
 
-        splitter.addWidget(right_w)
-        splitter.setSizes([580, 780])
+        right_layout.addWidget(self.right_stack, 1)
+        self._switch_right_view(0)
 
-        # ── Step-by-Step Visual Progress Tracker ────────────────────────
+        splitter.addWidget(right_card)
+        splitter.setSizes([560, 800])
+
+        # ── 3. Step-by-Step Visual Progress Tracker ─────────────────────
         self.prog_card = PipelineProgressCard()
         layout.addWidget(self.prog_card)
 
-        # ── Clear Action Buttons Bar ────────────────────────────────────
+        # ── 4. Clear, Unmistakable Action Hierarchy Bar ─────────────────
         act_row = QHBoxLayout()
-        act_row.setSpacing(10)
+        act_row.setSpacing(8)
 
-        self.btn_analyze = QPushButton("🔍 Bước 1: Phân tích, Nhận diện vai & Dịch")
-        self.btn_analyze.setMinimumHeight(38)
+        self.btn_analyze = QPushButton("🔍 1. Phân tích && Dịch kịch bản")
+        self.btn_analyze.setMinimumHeight(40)
+        self.btn_analyze.setCursor(Qt.PointingHandCursor)
+        self.btn_analyze.setToolTip("Tách âm, nhận diện lời + phân vai và dịch ra bảng bên trên để bạn kiểm tra trước khi xuất")
         self.btn_analyze.clicked.connect(lambda: self._start_worker("analyze"))
 
-        self.btn_render = QPushButton("🎙 Bước 2: Lồng tiếng & Xuất Video")
-        self.btn_render.setMinimumHeight(38)
+        self.btn_render = QPushButton("🎬 2. Xuất video từ bảng lời thoại")
+        self.btn_render.setMinimumHeight(40)
+        self.btn_render.setCursor(Qt.PointingHandCursor)
+        self.btn_render.setToolTip("Lồng tiếng và xuất video dựa theo nội dung bạn đã chỉnh sửa trên bảng kịch bản")
         self.btn_render.clicked.connect(lambda: self._start_worker("render"))
-
-        self.btn_both = QPushButton("⚡ CHẠY TỰ ĐỘNG TRỌN GÓI (A → Z)")
-        self.btn_both.setMinimumHeight(38)
-        self.btn_both.setCursor(Qt.PointingHandCursor)
-        self.btn_both.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; font-size: 13px; padding: 8px 22px; border-radius: 6px; }"
-            "QPushButton:hover { background-color: #15803d; }"
-            "QPushButton:disabled { background-color: #9ca3af; color: #f3f4f6; }"
-        )
-        self.btn_both.clicked.connect(lambda: self._start_worker("both"))
-
-        self.btn_cancel = QPushButton("⏹ Dừng lại")
-        self.btn_cancel.setMinimumHeight(38)
-        self.btn_cancel.setEnabled(False)
-        self.btn_cancel.setStyleSheet(
-            "QPushButton:enabled { background-color: #fee2e2; color: #dc2626; font-weight: bold; border: 1px solid #fca5a5; }"
-        )
-        self.btn_cancel.clicked.connect(self._cancel_worker)
-
-        self.btn_open_out = QPushButton("📂 Mở Video kết quả")
-        self.btn_open_out.setMinimumHeight(38)
-        self.btn_open_out.setEnabled(False)
-        self.btn_open_out.clicked.connect(self._open_output_folder)
 
         act_row.addWidget(self.btn_analyze)
         act_row.addWidget(self.btn_render)
-        act_row.addWidget(self.btn_both)
-        act_row.addWidget(self.btn_cancel)
         act_row.addStretch(1)
+
+        self.btn_open_out = QPushButton("📂 Mở kết quả")
+        self.btn_open_out.setMinimumHeight(40)
+        self.btn_open_out.setEnabled(False)
+        self.btn_open_out.clicked.connect(self._open_output_folder)
+
+        self.btn_cancel = QPushButton("⏹ Dừng")
+        self.btn_cancel.setMinimumHeight(40)
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setStyleSheet(
+            "QPushButton:enabled { background-color: #fee2e2; color: #dc2626; font-weight: bold; border: 1px solid #fca5a5; padding: 0 16px; border-radius: 8px; }"
+        )
+        self.btn_cancel.clicked.connect(self._cancel_worker)
+
+        self.btn_both = QPushButton("⚡ BẮT ĐẦU DỊCH && LỒNG TIẾNG (A → Z)")
+        self.btn_both.setMinimumHeight(42)
+        self.btn_both.setCursor(Qt.PointingHandCursor)
+        self.btn_both.setStyleSheet(
+            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; font-size: 13.5px; padding: 0 26px; border-radius: 9px; border: none; }"
+            "QPushButton:hover { background-color: #15803d; }"
+            "QPushButton:disabled { background-color: #94a3b8; color: #f1f5f9; }"
+        )
+        self.btn_both.clicked.connect(lambda: self._start_worker("both"))
+
         act_row.addWidget(self.btn_open_out)
+        act_row.addWidget(self.btn_cancel)
+        act_row.addWidget(self.btn_both)
         layout.addLayout(act_row)
+
+    def _switch_right_view(self, idx: int):
+        self.right_stack.setCurrentIndex(idx)
+        self.w_tbl_tools.setVisible(idx == 0)
+        active_css = (
+            "QPushButton { background: #ffffff; color: #4f46e5; font-weight: bold; border: none; border-radius: 7px; padding: 4px 12px; font-size: 12px; }"
+        )
+        idle_css = (
+            "QPushButton { background: transparent; color: #64748b; font-weight: 600; border: none; border-radius: 7px; padding: 4px 12px; font-size: 12px; }"
+            "QPushButton:hover { color: #0f172a; }"
+        )
+        self.btn_view_script.setStyleSheet(active_css if idx == 0 else idle_css)
+        self.btn_view_log.setStyleSheet(active_css if idx == 1 else idle_css)
 
     def _build_quick_settings(self, parent: QWidget):
         lay = QVBoxLayout(parent)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(9)
 
-        # Row 0: Processing Mode (Audio Dubbing vs Text-Only Silent Subtitle OCR vs OCR + Dubbing)
-        pmode_row = QHBoxLayout()
+        # Row 1: Language Pair + Processing Mode in one crisp scannable row
+        r_lang = QHBoxLayout()
+        r_lang.setSpacing(6)
+        self.cb_src = QComboBox()
+        self.cb_src.addItem("🌐 Nguồn: Tự động", "auto")
+        for code, lang in LANGUAGES.items():
+            self.cb_src.addItem(f"Nguồn: {lang.name}", code)
+
+        self.cb_tgt = QComboBox()
+        for code, lang in LANGUAGES.items():
+            self.cb_tgt.addItem(f"Đích: {lang.name}", code)
+        self.cb_tgt.setCurrentIndex(list(LANGUAGES.keys()).index("vi"))
+        self.cb_tgt.currentIndexChanged.connect(self._on_target_lang_changed)
+
         self.cb_process_mode = QComboBox()
-        self.cb_process_mode.addItem("🎬 Lồng tiếng + Phụ đề (Từ giọng nói gốc)", "dub_audio")
-        self.cb_process_mode.addItem("📝 Chỉ dịch phụ đề chữ trên video (Video không tiếng / Chỉ có sub)", "ocr_sub_only")
-        self.cb_process_mode.addItem("🎙 Quét chữ sub trên video ➜ Dịch + Lồng tiếng AI + Thay phụ đề", "ocr_sub_dub")
+        self.cb_process_mode.addItem("🎬 Lồng tiếng + Phụ đề", "dub_audio")
+        self.cb_process_mode.addItem("📝 Chỉ dịch phụ đề chữ (OCR)", "ocr_sub_only")
+        self.cb_process_mode.addItem("🎙 Quét chữ OCR ➜ Lồng tiếng", "ocr_sub_dub")
         self.cb_process_mode.currentIndexChanged.connect(self._sync_process_mode_ui)
-        pmode_row.addWidget(QLabel("Chế độ xử lý:"))
-        pmode_row.addWidget(self.cb_process_mode, 1)
-        lay.addLayout(pmode_row)
+
+        lbl_arr = QLabel("➔")
+        lbl_arr.setStyleSheet("color: #6366f1; font-weight: bold; border: none;")
+        r_lang.addWidget(self.cb_src, 3)
+        r_lang.addWidget(lbl_arr)
+        r_lang.addWidget(self.cb_tgt, 3)
+        r_lang.addSpacing(4)
+        r_lang.addWidget(self.cb_process_mode, 4)
+        lay.addLayout(r_lang)
 
         self.lbl_ocr_mode_tip = QLabel(
-            "💡 Chế độ quét chữ trên video (OCR): Hãy dùng chuột kéo khung màu xanh ở màn hình xem trước "
-            "đặt đúng vào vùng chữ phụ đề gốc. Hệ thống sẽ quét chữ ➜ Dịch ➜ Xóa sub cũ ➜ Hiển thị sub mới!"
+            "💡 Kéo khung màu xanh trên màn hình xem trước bao quanh vùng chữ phụ đề gốc để AI quét & xóa sạch."
         )
         self.lbl_ocr_mode_tip.setWordWrap(True)
         self.lbl_ocr_mode_tip.setStyleSheet(
-            "background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; "
-            "border-radius: 6px; padding: 6px 8px; font-size: 11px;"
+            "background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; border-radius: 7px; padding: 5px 8px; font-size: 11px;"
         )
         self.lbl_ocr_mode_tip.setVisible(False)
         lay.addWidget(self.lbl_ocr_mode_tip)
 
-        # Row 1: Source -> Target Language
-        lang_row = QHBoxLayout()
-        self.cb_src = QComboBox()
-        self.cb_src.addItem("🌐 Tự động nhận diện (Auto)", "auto")
-        for code, lang in LANGUAGES.items():
-            self.cb_src.addItem(f"{lang.name}", code)
-
-        self.cb_tgt = QComboBox()
-        for code, lang in LANGUAGES.items():
-            self.cb_tgt.addItem(f"{lang.name}", code)
-        self.cb_tgt.setCurrentIndex(list(LANGUAGES.keys()).index("vi"))
-        self.cb_tgt.currentIndexChanged.connect(self._on_target_lang_changed)
-
-        lang_row.addWidget(QLabel("Ngôn ngữ gốc:"))
-        lang_row.addWidget(self.cb_src, 1)
-        lang_row.addWidget(QLabel("➔  Dịch sang:"))
-        lang_row.addWidget(self.cb_tgt, 1)
-        lay.addLayout(lang_row)
-
-        # Row 1B: Gemini Script Style (clean full-width selector; custom notes tucked into Pro dialog)
-        style_row = QHBoxLayout()
-        self.cb_trans_style = QComboBox()
-        for scode, (stitle, _sdesc) in gemini_translate.TRANSLATION_STYLES.items():
-            self.cb_trans_style.addItem(stitle, scode)
-
-        style_row.addWidget(QLabel("Văn phong dịch:"))
-        style_row.addWidget(self.cb_trans_style, 1)
-        lay.addLayout(style_row)
-
-        # TTS Voice Controls Container (hidden cleanly when in pure Subtitle-Only OCR mode)
+        # TTS & Role Section (automatically hidden in pure OCR subtitle-only mode)
         self.w_tts_section = QWidget()
         tts_sec_v = QVBoxLayout(self.w_tts_section)
         tts_sec_v.setContentsMargins(0, 0, 0, 0)
-        tts_sec_v.setSpacing(6)
+        tts_sec_v.setSpacing(8)
 
-        # Row 2: TTS Engine Selector (OmniVoice AI vs Edge Neural TTS)
-        tts_eng_row = QHBoxLayout()
+        # Row 2: Voice Engine + Consistent Character Role Mode (Works on BOTH OmniVoice & Edge!)
+        r_role = QHBoxLayout()
+        r_role.setSpacing(6)
         self.cb_tts_engine = QComboBox()
-        self.cb_tts_engine.addItem("🔥 OmniVoice AI — Clone giọng gốc nhân vật & Thiết kế giọng (Đề xuất)", "omnivoice")
-        self.cb_tts_engine.addItem("☁️ Edge Neural TTS — 75 giọng Online siêu nhanh", "edge")
+        self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
+        self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
         if not omnivoice_tts.is_omnivoice_available():
             self.cb_tts_engine.setCurrentIndex(1)
         self.cb_tts_engine.currentIndexChanged.connect(self._sync_tts_engine_ui)
-        tts_eng_row.addWidget(QLabel("Thư viện giọng:"))
-        tts_eng_row.addWidget(self.cb_tts_engine, 1)
-        tts_sec_v.addLayout(tts_eng_row)
 
-        # Row 3A: OmniVoice Controls (Visible when OmniVoice AI is active)
+        self.cb_diarize_mode = QComboBox()
+        self.cb_diarize_mode.setToolTip(
+            "Chọn chế độ nhận diện nhân vật:\n"
+            "• Đa nhân vật mượt mà: Tự tách vai hội thoại bằng thuật toán mượt chuỗi Viterbi HMM chống nhảy giọng.\n"
+            "• Khóa 1 người nói xuyên suốt: Tự nhận Nam/Nữ 1 lần và khóa cứng 100% cùng 1 giọng từ đầu tới cuối!\n"
+            "• Cố định Nam / Nữ / Giọng đang chọn: Ép toàn bộ câu thoại dùng đúng 1 giọng chỉ định."
+        )
+        self.cb_diarize_mode.addItem("🎭 Phân vai: Đa nhân vật mượt mà", "auto_multi")
+        self.cb_diarize_mode.addItem("🎙 Phân vai: Khóa 1 người nói xuyên suốt", "single_auto")
+        self.cb_diarize_mode.addItem("👨 Phân vai: Cố định Nam chính", "force_male")
+        self.cb_diarize_mode.addItem("👩 Phân vai: Cố định Nữ chính", "force_female")
+        self.cb_diarize_mode.addItem("🎯 Phân vai: Dùng cố định giọng đang chọn", "custom_fixed")
+
+        r_role.addWidget(self.cb_tts_engine, 5)
+        r_role.addWidget(self.cb_diarize_mode, 5)
+        tts_sec_v.addLayout(r_role)
+
+        # Row 3: Active Voice Picker + Speed Control (0.70x..1.50x) + Preview + Mic
+        r_voice_main = QHBoxLayout()
+        r_voice_main.setSpacing(6)
+
         self.w_omni_box = QWidget()
-        omni_v = QVBoxLayout(self.w_omni_box)
-        omni_v.setContentsMargins(0, 0, 0, 0)
-        omni_v.setSpacing(6)
-
-        omni_p_row = QHBoxLayout()
+        omni_h = QHBoxLayout(self.w_omni_box)
+        omni_h.setContentsMargins(0, 0, 0, 0)
+        omni_h.setSpacing(6)
         self.cb_omni_preset = QComboBox()
         self._refresh_omni_presets_combo()
         self.cb_omni_preset.currentIndexChanged.connect(self._sync_tts_engine_ui)
 
-        self.btn_rec_my_voice = QPushButton("🎙 Thu giọng của tôi")
+        self.btn_rec_my_voice = QPushButton("🎙 Thu giọng")
         self.btn_rec_my_voice.setCursor(Qt.PointingHandCursor)
-        self.btn_rec_my_voice.setToolTip("Thu giọng nói cá nhân 10 giây qua Micro để lồng tiếng sang Tiếng Việt & 600+ ngoại ngữ")
+        self.btn_rec_my_voice.setToolTip("Thu giọng cá nhân 10 giây qua Micro để lồng tiếng sang Tiếng Việt & 600+ ngoại ngữ")
         self.btn_rec_my_voice.setStyleSheet(
-            "QPushButton { background: #fef2f2; color: #dc2626; font-weight: bold; border: 1px solid #fecaca; padding: 5px 10px; }"
+            "QPushButton { background: #fef2f2; color: #dc2626; font-weight: bold; border: 1px solid #fecaca; padding: 5px 9px; border-radius: 7px; }"
             "QPushButton:hover { background: #fee2e2; }"
         )
         self.btn_rec_my_voice.clicked.connect(self._open_voice_recorder_dialog)
+        omni_h.addWidget(self.cb_omni_preset, 1)
+        omni_h.addWidget(self.btn_rec_my_voice)
 
-        self.btn_preview_omni = QPushButton("🔊 Nghe thử giọng")
+        self.w_edge_box = QWidget()
+        edge_h = QHBoxLayout(self.w_edge_box)
+        edge_h.setContentsMargins(0, 0, 0, 0)
+        edge_h.setSpacing(6)
+        self.cb_voice_pick = QComboBox()
+        self.cb_voice_pick.setToolTip(
+            "Chọn giọng mẫu để Nghe thử hoặc khóa cố định toàn video khi chọn '🎯 Dùng cố định giọng đang chọn'"
+        )
+        edge_h.addWidget(self.cb_voice_pick, 1)
+
+        # Keep legacy cb_voice_mode synced behind the scenes
+        self.cb_voice_mode = QComboBox()
+        self.cb_voice_mode.addItem("Auto Character", "auto_character")
+        self.cb_voice_mode.addItem("Custom", "custom")
+        self.cb_voice_mode.setVisible(False)
+
+        self.sp_speech_speed = QDoubleSpinBox()
+        self.sp_speech_speed.setRange(0.70, 1.50)
+        self.sp_speech_speed.setSingleStep(0.05)
+        self.sp_speech_speed.setDecimals(2)
+        self.sp_speech_speed.setPrefix("⏩ ")
+        self.sp_speech_speed.setSuffix("x")
+        self.sp_speech_speed.setValue(1.00)
+        self.sp_speech_speed.setToolTip(
+            "Tăng / giảm tốc độ đọc của giọng lồng tiếng:\n"
+            "• 0.80x – 0.90x: Đọc chậm rãi, truyền cảm\n"
+            "• 1.00x: Nhịp tự nhiên chuẩn\n"
+            "• 1.10x – 1.30x: Đọc nhanh gọn kiểu Review / Shorts"
+        )
+
+        self.btn_preview_omni = QPushButton("🔊 Nghe thử")
         self.btn_preview_omni.setCursor(Qt.PointingHandCursor)
         self.btn_preview_omni.setStyleSheet(
-            "QPushButton { background: #eff6ff; color: #1d4ed8; font-weight: bold; border: 1px solid #bfdbfe; padding: 5px 12px; }"
+            "QPushButton { background: #eff6ff; color: #1d4ed8; font-weight: bold; border: 1px solid #bfdbfe; padding: 5px 11px; border-radius: 7px; }"
             "QPushButton:hover { background: #dbeafe; }"
         )
         self.btn_preview_omni.clicked.connect(self._play_voice_preview)
+        self.btn_preview_voice = self.btn_preview_omni
 
-        omni_p_row.addWidget(QLabel("Kiểu giọng AI:"))
-        omni_p_row.addWidget(self.cb_omni_preset, 1)
-        omni_p_row.addWidget(self.btn_rec_my_voice)
-        omni_p_row.addWidget(self.btn_preview_omni)
-        omni_v.addLayout(omni_p_row)
+        r_voice_main.addWidget(self.w_omni_box, 1)
+        r_voice_main.addWidget(self.w_edge_box, 1)
+        r_voice_main.addWidget(self.sp_speech_speed)
+        r_voice_main.addWidget(self.btn_preview_omni)
+        tts_sec_v.addLayout(r_voice_main)
 
         self.w_omni_ref_row = QWidget()
         ref_h = QHBoxLayout(self.w_omni_ref_row)
@@ -1688,88 +1810,71 @@ class MainWindow(QMainWindow):
         ref_h.setSpacing(6)
         self.ed_omni_ref = QLineEdit()
         self.ed_omni_ref.setPlaceholderText("Chọn file giọng mẫu rõ ràng dài 3–10 giây (.wav, .mp3, .m4a)...")
-        btn_pick_ref = QPushButton("📂 Chọn file giọng mẫu...")
+        btn_pick_ref = QPushButton("📂 Chọn mẫu...")
         btn_pick_ref.clicked.connect(self._browse_omni_ref)
-        ref_h.addWidget(QLabel("File giọng mẫu:"))
         ref_h.addWidget(self.ed_omni_ref, 1)
         ref_h.addWidget(btn_pick_ref)
-        omni_v.addWidget(self.w_omni_ref_row)
-        tts_sec_v.addWidget(self.w_omni_box)
-
-        # Row 3B: Edge Neural TTS Controls (Visible when Edge TTS is active)
-        self.w_edge_box = QWidget()
-        edge_v = QVBoxLayout(self.w_edge_box)
-        edge_v.setContentsMargins(0, 0, 0, 0)
-        edge_v.setSpacing(6)
-
-        mode_row = QHBoxLayout()
-        self.cb_voice_mode = QComboBox()
-        self.cb_voice_mode.addItem("🎭 Tự động phân vai Nhân vật + Nam/Nữ/Trẻ em (Khuyên dùng)", "auto_character")
-        self.cb_voice_mode.addItem("🎙 Dùng cố định 1 giọng đọc đã chọn bên dưới", "custom")
-        self.cb_voice_mode.addItem("👫 Tự động đổi Nam / Nữ cơ bản", "auto")
-        self.cb_voice_mode.addItem("👨 Luôn dùng giọng Nam chính", "male")
-        self.cb_voice_mode.addItem("👩 Luôn dùng giọng Nữ chính", "female")
-        mode_row.addWidget(QLabel("Chế độ phân vai:"))
-        mode_row.addWidget(self.cb_voice_mode, 1)
-        edge_v.addLayout(mode_row)
-
-        voice_row = QHBoxLayout()
-        self.cb_voice_pick = QComboBox()
-        self.btn_preview_voice = QPushButton("🔊 Nghe thử giọng")
-        self.btn_preview_voice.setCursor(Qt.PointingHandCursor)
-        self.btn_preview_voice.setStyleSheet(
-            "QPushButton { background: #eff6ff; color: #1d4ed8; font-weight: bold; border: 1px solid #bfdbfe; padding: 5px 12px; }"
-            "QPushButton:hover { background: #dbeafe; }"
-        )
-        self.btn_preview_voice.clicked.connect(self._play_voice_preview)
-
-        voice_row.addWidget(QLabel("Giọng đọc mẫu:"))
-        voice_row.addWidget(self.cb_voice_pick, 1)
-        voice_row.addWidget(self.btn_preview_voice)
-        edge_v.addLayout(voice_row)
-        tts_sec_v.addWidget(self.w_edge_box)
-
-        # Row 4: Simple clean toggle on main screen (3-stem BandIt mode lives inside Pro dialog)
-        self.chk_demucs = QCheckBox("🎵 Giữ nguyên nhạc nền & tiếng động hiệu ứng gốc")
-        self.chk_demucs.setChecked(True)
-        tts_sec_v.addWidget(self.chk_demucs)
+        tts_sec_v.addWidget(self.w_omni_ref_row)
 
         lay.addWidget(self.w_tts_section)
 
+        # Row 4: Clean Footer Bar (BGM + Old Sub Erase + New Sub Style + Pro Settings Button)
         sub_quick = QHBoxLayout()
-        self.chk_blur = QCheckBox("🧹 Tự động xóa sạch phụ đề gốc")
+        sub_quick.setSpacing(8)
+        self.chk_demucs = QCheckBox("🎵 Nhạc nền")
+        self.chk_demucs.setToolTip("Tách và giữ lại nhạc nền + tiếng động gốc của video")
+        self.chk_demucs.setChecked(True)
+
+        self.chk_blur = QCheckBox("🧹 Xóa sub cũ")
         self.chk_blur.setChecked(True)
-        self.chk_burn = QCheckBox("📝 Chèn phụ đề mới:")
+
+        self.chk_burn = QCheckBox("📝 Sub mới:")
         self.chk_burn.setChecked(True)
+
         self.cb_sub_style_mode = QComboBox()
-        self.cb_sub_style_mode.addItem("Chuẩn theo nhịp nói", "standard")
-        self.cb_sub_style_mode.addItem("🎤 Karaoke đổi màu từng chữ", "karaoke")
-        self.cb_sub_style_mode.addItem("🌐 Song ngữ 2 dòng (Dịch + Gốc)", "bilingual")
-        btn_open_adv = QPushButton("🎛 Chuyên sâu & Re-up...")
+        self.cb_sub_style_mode.addItem("Chuẩn", "standard")
+        self.cb_sub_style_mode.addItem("🎤 Karaoke", "karaoke")
+        self.cb_sub_style_mode.addItem("🌐 Song ngữ", "bilingual")
+
+        btn_open_adv = QPushButton("⚙ Nâng cao && Re-up")
         btn_open_adv.setCursor(Qt.PointingHandCursor)
-        btn_open_adv.setToolTip("Mở cài đặt Khung Re-up 9:16 + Logo, AI Offline Qwen/Ollama, Tốc độ đọc & Vùng quét OCR")
+        btn_open_adv.setToolTip("Mở cài đặt Văn phong dịch, Khung Re-up 9:16 + Logo, AI Offline Qwen/Ollama & Đường dẫn lưu")
         btn_open_adv.setStyleSheet(
-            "QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; padding:5px 10px; border-radius:7px; }"
+            "QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; padding:5px 11px; border-radius:7px; }"
             "QPushButton:hover { background:#e0e7ff; }"
         )
         btn_open_adv.clicked.connect(self._adv_dialog_open)
 
+        sub_quick.addWidget(self.chk_demucs)
         sub_quick.addWidget(self.chk_blur)
         sub_quick.addWidget(self.chk_burn)
         sub_quick.addWidget(self.cb_sub_style_mode, 1)
         sub_quick.addWidget(btn_open_adv)
         lay.addLayout(sub_quick)
 
-        lay.addStretch(1)
-
     def _build_advanced_settings(self, parent: QWidget):
         form = QFormLayout(parent)
         form.setContentsMargins(10, 8, 10, 8)
         form.setSpacing(10)
 
+        out_row = QHBoxLayout()
+        self.ed_output = QLineEdit()
+        self.ed_output.setPlaceholderText("Tự động đặt cạnh tệp video gốc...")
+        btn_out_adv = QPushButton("Đổi nơi lưu...")
+        btn_out_adv.clicked.connect(self._browse_output)
+        out_row.addWidget(self.ed_output, 1)
+        out_row.addWidget(btn_out_adv)
+        form.addRow("Đường dẫn xuất:", out_row)
+
+        style_adv_r = QHBoxLayout()
+        self.cb_trans_style = QComboBox()
+        for scode, (stitle, _sdesc) in gemini_translate.TRANSLATION_STYLES.items():
+            self.cb_trans_style.addItem(stitle, scode)
         self.ed_trans_notes = QLineEdit()
-        self.ed_trans_notes.setPlaceholderText("VD: Xưng hô cố định Anh - Em, giữ nguyên tên riêng John...")
-        form.addRow("Ghi chú dịch thuật:", self.ed_trans_notes)
+        self.ed_trans_notes.setPlaceholderText("Ghi chú riêng (VD: Xưng hô Anh - Em, giữ tên riêng)...")
+        style_adv_r.addWidget(self.cb_trans_style, 1)
+        style_adv_r.addWidget(self.ed_trans_notes, 1)
+        form.addRow("Văn phong dịch:", style_adv_r)
 
         self.cb_sep_mode = QComboBox()
         self.cb_sep_mode.addItem("⚡ Demucs AI — Giữ chung Nhạc nền + Tiếng động (Nhanh - Mặc định)", "demucs")
@@ -1871,6 +1976,7 @@ class MainWindow(QMainWindow):
         self.sp_speed.setRange(1.0, 1.8)
         self.sp_speed.setSingleStep(0.04)
         self.sp_speed.setValue(1.28)
+        self.sp_speed.setToolTip("Trần tự động tăng tốc tối đa khi câu dịch dài hơn câu gốc")
 
         aud_row.addWidget(QLabel("Âm lồng:"))
         aud_row.addWidget(self.sp_dub_vol)
@@ -1878,7 +1984,7 @@ class MainWindow(QMainWindow):
         aud_row.addWidget(self.sp_orig_vol)
         aud_row.addWidget(QLabel("Nghỉ nối câu:"))
         aud_row.addWidget(self.sp_gap_ms)
-        aud_row.addWidget(QLabel("Tốc độ max:"))
+        aud_row.addWidget(QLabel("Trần co nhịp:"))
         aud_row.addWidget(self.sp_speed)
         form.addRow("Nhịp & Âm lượng:", aud_row)
 
@@ -2073,11 +2179,11 @@ class MainWindow(QMainWindow):
         b_act_layout.addWidget(btn_open_batch_dir)
         layout.addLayout(b_act_layout)
 
-    # ------------------------------------------------------------------ Theme & Styling (Studio v3.1 Design System)
+    # ------------------------------------------------------------------ Theme & Styling (Studio v3.3 Clean Design System)
     def _apply_theme(self):
         self.setStyleSheet(
             """
-            QMainWindow { background-color: #f8fafc; }
+            QMainWindow { background-color: #f4f7fb; }
             QWidget { font-family: 'Segoe UI', Arial; font-size: 13px; color: #1e293b; }
             QFrame#SidebarRail { background-color: #0f172a; border-right: 1px solid #1e293b; }
             QFrame#StudioCard, QFrame#HeaderBar {
@@ -2109,23 +2215,38 @@ class MainWindow(QMainWindow):
                 background-color: #ffffff;
                 border: 1px solid #cbd5e1;
                 border-radius: 8px;
-                padding: 6px 10px;
+                padding: 5px 10px;
+                min-height: 22px;
                 color: #0f172a;
+            }
+            QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+                border-color: #94a3b8;
             }
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
                 border: 1.5px solid #4f46e5;
+                background-color: #ffffff;
+            }
+            QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+                background-color: #f1f5f9;
+                color: #94a3b8;
+            }
+            QCheckBox {
+                spacing: 6px;
+                color: #334155;
+                font-weight: 600;
             }
             QPushButton {
                 background-color: #ffffff;
                 border: 1px solid #cbd5e1;
-                padding: 7px 14px;
+                padding: 6px 13px;
                 border-radius: 8px;
                 color: #1e293b;
                 font-weight: 600;
             }
-            QPushButton:hover { background-color: #f1f5f9; border-color: #94a3b8; }
+            QPushButton:hover { background-color: #f8fafc; border-color: #94a3b8; }
             QTableWidget {
                 background-color: #ffffff;
+                alternate-background-color: #f8fafc;
                 border: 1px solid #e2e8f0;
                 border-radius: 10px;
                 gridline-color: #f1f5f9;
@@ -2134,7 +2255,7 @@ class MainWindow(QMainWindow):
             }
             QHeaderView::section {
                 background-color: #f8fafc;
-                font-weight: bold;
+                font-weight: 700;
                 color: #334155;
                 border: none;
                 border-bottom: 1px solid #e2e8f0;
@@ -2180,16 +2301,16 @@ class MainWindow(QMainWindow):
         if is_ocr_only:
             self.chk_blur.setChecked(True)
             self.chk_burn.setChecked(True)
-            self.btn_analyze.setText("🔍 Bước 1: Quét chữ phụ đề & Dịch")
-            self.btn_render.setText("📝 Bước 2: Xóa sub cũ & Ghép phụ đề mới")
+            self.btn_analyze.setText("🔍 1. Quét chữ phụ đề && Dịch")
+            self.btn_render.setText("📝 2. Xóa sub cũ && Ghép phụ đề mới")
         elif pmode == "ocr_sub_dub":
             self.chk_blur.setChecked(True)
             self.chk_burn.setChecked(True)
-            self.btn_analyze.setText("🔍 Bước 1: Quét chữ phụ đề & Dịch")
-            self.btn_render.setText("🎙 Bước 2: Lồng tiếng & Xuất Video")
+            self.btn_analyze.setText("🔍 1. Quét chữ phụ đề && Dịch")
+            self.btn_render.setText("🎬 2. Xuất video từ bảng lời thoại")
         else:
-            self.btn_analyze.setText("🔍 Bước 1: Phân tích, Nhận diện vai & Dịch")
-            self.btn_render.setText("🎙 Bước 2: Lồng tiếng & Xuất Video")
+            self.btn_analyze.setText("🔍 1. Phân tích && Dịch kịch bản")
+            self.btn_render.setText("🎬 2. Xuất video từ bảng lời thoại")
 
         self._update_default_output()
 
@@ -2198,9 +2319,9 @@ class MainWindow(QMainWindow):
         is_omni = eng == "omnivoice"
         self.w_omni_box.setVisible(is_omni)
         self.w_edge_box.setVisible(not is_omni)
-        if is_omni:
-            preset = self.cb_omni_preset.currentData() or "design_auto"
-            self.w_omni_ref_row.setVisible(preset == "clone_file")
+        preset = self.cb_omni_preset.currentData() or "design_auto"
+        self.w_omni_ref_row.setVisible(is_omni and preset == "clone_file")
+        self.cb_diarize_mode.setEnabled((not is_omni) or (preset in ("design_auto", "clone_auto")))
 
     def _browse_omni_ref(self):
         p, _ = QFileDialog.getOpenFileName(
@@ -2216,6 +2337,7 @@ class MainWindow(QMainWindow):
         eng = self.cb_tts_engine.currentData() or "omnivoice"
         lang_code = self.cb_tgt.currentData() or "vi"
         sample_txt = SAMPLE_PREVIEW_TEXT.get(lang_code, SAMPLE_PREVIEW_TEXT["en"])
+        sp_val = float(self.sp_speech_speed.value())
 
         if eng == "omnivoice":
             preset = self.cb_omni_preset.currentData() or "design_auto"
@@ -2224,11 +2346,11 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "Chưa chọn file giọng mẫu",
-                    "Vui lòng bấm '📂 Chọn file giọng mẫu...' trước khi nghe thử chế độ Clone từ file.",
+                    "Vui lòng bấm '📂 Chọn mẫu...' trước khi nghe thử chế độ Clone từ file.",
                 )
                 return
             self.btn_preview_omni.setEnabled(False)
-            self.btn_preview_omni.setText("⏳ Đang tạo mẫu AI...")
+            self.btn_preview_omni.setText("⏳ Đang tạo...")
             self._preview_worker = VoicePreviewWorker(
                 engine="omnivoice",
                 voice_or_preset=preset,
@@ -2237,18 +2359,20 @@ class MainWindow(QMainWindow):
                 ref_audio_path=ref_path,
                 use_gpu=self.chk_gpu.isChecked(),
                 omni_steps=int(self.cb_omni_steps.currentData() or 16),
+                speech_speed=sp_val,
             )
         else:
             voice_spec = self.cb_voice_pick.currentData()
             if not voice_spec:
                 return
             self.btn_preview_voice.setEnabled(False)
-            self.btn_preview_voice.setText("⏳ Đang tạo mẫu...")
+            self.btn_preview_voice.setText("⏳ Đang tạo...")
             self._preview_worker = VoicePreviewWorker(
                 engine="edge",
                 voice_or_preset=voice_spec,
                 text=sample_txt,
                 target_lang=lang_code,
+                speech_speed=sp_val,
             )
 
         self._preview_worker.done_sig.connect(self._on_voice_preview_done)
@@ -2256,9 +2380,9 @@ class MainWindow(QMainWindow):
 
     def _on_voice_preview_done(self, ok: bool, err: str):
         self.btn_preview_voice.setEnabled(True)
-        self.btn_preview_voice.setText("🔊 Nghe thử giọng")
+        self.btn_preview_voice.setText("🔊 Nghe thử")
         self.btn_preview_omni.setEnabled(True)
-        self.btn_preview_omni.setText("🔊 Nghe thử giọng")
+        self.btn_preview_omni.setText("🔊 Nghe thử")
         if not ok:
             QMessageBox.warning(self, "Lỗi nghe thử giọng", f"Không tạo được giọng mẫu:\n{err}")
 
@@ -2426,6 +2550,7 @@ class MainWindow(QMainWindow):
         p, _ = QFileDialog.getSaveFileName(self, "Lưu video đầu ra", self.ed_output.text(), "MP4 Video (*.mp4)")
         if p:
             self.ed_output.setText(p)
+            self.btn_out_dir.setToolTip(f"Nơi lưu hiện tại:\n{p}\n(Bấm để đổi nơi lưu)")
 
     def _load_video(self, path: str):
         try:
@@ -2468,13 +2593,24 @@ class MainWindow(QMainWindow):
                     float(ps.get("sub_region_bottom", 0.98)),
                     emit=True,
                 )
+            if "speech_speed" in ps:
+                try:
+                    self.sp_speech_speed.setValue(float(np.clip(float(ps["speech_speed"]), 0.70, 1.50)))
+                except Exception:
+                    pass
+            if "diarization_mode" in ps:
+                idx_dm = self.cb_diarize_mode.findData(str(ps["diarization_mode"]))
+                if idx_dm >= 0:
+                    self.cb_diarize_mode.setCurrentIndex(idx_dm)
             if proj.get("segments"):
                 self._populate_table(proj["segments"])
                 self._log(f"📂 Đã tải lại bản dịch lưu sẵn ({len(proj['segments'])} câu).")
             else:
                 self.table.setRowCount(0)
+                self._refresh_script_count_badge()
         else:
             self.table.setRowCount(0)
+            self._refresh_script_count_badge()
 
     def _update_default_output(self):
         if not self.video_path:
@@ -2483,7 +2619,9 @@ class MainWindow(QMainWindow):
         pmode = self.cb_process_mode.currentData() or "dub_audio"
         suffix = "sub" if pmode == "ocr_sub_only" else "dub"
         vp = Path(self.video_path)
-        self.ed_output.setText(str(vp.with_name(f"{vp.stem}_{tgt}_{suffix}.mp4")))
+        out_str = str(vp.with_name(f"{vp.stem}_{tgt}_{suffix}.mp4"))
+        self.ed_output.setText(out_str)
+        self.btn_out_dir.setToolTip(f"Nơi lưu hiện tại:\n{out_str}\n(Bấm để đổi tên hoặc thư mục xuất ra)")
 
     def _read_current_frame(self):
         if self._cap is None or not self.video_info:
@@ -2600,10 +2738,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Lỗi xem thử OCR", str(e))
 
     # ------------------------------------------------------------------ Dialogue & Character Table
+    def _refresh_script_count_badge(self):
+        n = self.table.rowCount()
+        self.btn_view_script.setText(f"📝 Kịch bản && Phân vai ({n})" if n > 0 else "📝 Kịch bản && Phân vai")
+
     def _populate_table(self, segments: list[dict]):
         self.table.setRowCount(0)
         for seg in segments:
             self._insert_row(seg)
+        self._refresh_script_count_badge()
 
     def _insert_row(self, seg: dict):
         r = self.table.rowCount()
@@ -2687,11 +2830,13 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._insert_row({"start": last_end + 0.15, "end": last_end + 2.65, "gender": "male", "speaker": "NAM_1"})
+        self._refresh_script_count_badge()
 
     def _del_segment_row(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
         for r in rows:
             self.table.removeRow(r)
+        self._refresh_script_count_badge()
 
     def _bulk_set_role(self, spk_code: str):
         count = 0
@@ -2730,6 +2875,14 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Single Video Execution
     def _collect_settings(self) -> Settings:
         l, t, r, b = self.preview.get_roi()
+        dmode = self.cb_diarize_mode.currentData() or "auto_multi"
+        vmode_map = {
+            "auto_multi": "auto_character",
+            "single_auto": "auto",
+            "force_male": "male",
+            "force_female": "female",
+            "custom_fixed": "custom",
+        }
         return Settings(
             process_mode=self.cb_process_mode.currentData() or "dub_audio",
             source_lang=self.cb_src.currentData(),
@@ -2746,14 +2899,16 @@ class MainWindow(QMainWindow):
             separator_mode=self.cb_sep_mode.currentData() or "demucs",
             original_vocals_volume=float(self.sp_orig_vol.value()),
             dub_volume=float(self.sp_dub_vol.value()),
-            keep_orig_audio_track=self.chk_keep_track2.isChecked(),
+            speech_speed=float(self.sp_speech_speed.value()),
             max_speedup=float(self.sp_speed.value()),
             min_gap_ms=int(self.sp_gap_ms.value()),
+            keep_orig_audio_track=self.chk_keep_track2.isChecked(),
             tts_engine=self.cb_tts_engine.currentData() or "omnivoice",
             omnivoice_preset=self.cb_omni_preset.currentData() or "design_auto",
             omnivoice_ref_audio=self.ed_omni_ref.text().strip(),
             omnivoice_steps=int(self.cb_omni_steps.currentData() or 16),
-            voice_mode=self.cb_voice_mode.currentData(),
+            diarization_mode=dmode,
+            voice_mode=vmode_map.get(dmode, "auto_character"),
             custom_voice=self.cb_voice_pick.currentData() or "",
             blur_old_subs=self.chk_blur.isChecked(),
             burn_new_subs=self.chk_burn.isChecked(),
@@ -2911,6 +3066,7 @@ class MainWindow(QMainWindow):
 
     def _on_analyzed(self, segments: list, _src_lang: str):
         self._populate_table(segments)
+        self._switch_right_view(0)
 
     def _on_finished(self, out_path: str):
         self._set_running_ui(False)
@@ -2982,7 +3138,7 @@ class MainWindow(QMainWindow):
             "Video Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts);;Tất cả (*.*)"
         )
         if files:
-            self.tabs.setCurrentWidget(self.tab_batch)
+            self._switch_workspace(4)
             self._batch_add_paths(files)
 
     def _batch_add_folder(self):
@@ -3137,15 +3293,13 @@ class MainWindow(QMainWindow):
             self,
             f"Về Video Dubber Studio v{APP_VERSION}",
             f"<h3>🎬 Video Dubber Studio v{APP_VERSION}</h3>"
-            "<p>Giải pháp dịch thuật chuẩn văn phong, Clone giọng nhân vật bằng OmniVoice AI và thay thế phụ đề video chuyên nghiệp trên Windows.</p>"
+            "<p>Giải pháp dịch thuật chuẩn văn phong, nhận diện nhân vật Viterbi HMM, Clone giọng OmniVoice AI, Tóm tắt phim cắt cảnh 1.0x và thay thế phụ đề chuyên nghiệp.</p>"
             "<ul>"
-            "<li><b>Nhận diện & Tách câu thông minh:</b> Faster-Whisper (CUDA) chống cắt ngang ý</li>"
-            "<li><b>Dịch kịch bản chuẩn văn phong:</b> Google Gemini AI (tự xoay vòng 8 Model Cao ➜ Thấp) & dự phòng NLLB-200 Offline</li>"
-            "<li><b>Giọng đọc siêu thực OmniVoice AI:</b> Tự động Clone giọng gốc từng nhân vật, Clone từ file mẫu & Thiết kế giọng đa ngôn ngữ + Edge Neural TTS dự phòng</li>"
-            "<li><b>Chống dính chữ:</b> Cân bằng nhịp Elastic Timeline + Khoảng nghỉ tự nhiên</li>"
-            "<li><b>Quét chữ phụ đề trên video không tiếng (OCR + Vision AI):</b> Trích xuất chữ sub hiển thị ➜ Dịch ➜ Xóa sạch sub cũ ➜ Ghép sub mới (tùy chọn giữ nguyên âm thanh hoặc lồng tiếng)</li>"
-            "<li><b>Khung quét phụ đề linh hoạt:</b> Kéo thả di chuyển và co giãn trực tiếp khung xanh trên màn hình xem trước vào đúng vị trí phụ đề</li>"
-            "<li><b>Xóa sạch phụ đề cũ:</b> RapidOCR + Telea Stroke Inpainting & Cố định vị trí sub mới</li>"
+            "<li><b>Nhận diện giọng & Phân vai Viterbi HMM (v3.3):</b> Chống nhảy vai Nam/Nữ/Trẻ em giữa chừng, triệt tiêu nhân đôi quãng tám và hỗ trợ khóa cứng 1 người thuyết minh xuyên suốt</li>"
+            "<li><b>Chỉnh tốc độ giọng đọc linh hoạt (0.70x – 1.50x):</b> Hỗ trợ tăng/giảm tốc độ đọc mượt mà trên cả OmniVoice AI, Edge Neural TTS, Nghe thử & Tóm tắt phim</li>"
+            "<li><b>Tóm tắt phim cắt cảnh 1.0x chống chóng mặt:</b> Chọn nhiều phân cảnh tốc độ thật 1.0x sáng rõ khớp từng câu kể thay vì tua nhanh khung hình</li>"
+            "<li><b>Adaptive Turbo Engine:</b> Băng thông dải ROI giảm 96% RAM + Quét OCR song song siêu tốc thích ứng mọi cấu hình GPU/CPU</li>"
+            "<li><b>Dịch kịch bản chuẩn văn phong:</b> Google Gemini AI (8 Model Cao ➜ Thấp), Qwen Offline & NLLB-200</li>"
             "<li><b>Bảo mật & Tự cập nhật:</b> Khóa thiết bị Firebase thời gian thực + GitHub Auto-Update</li>"
             "</ul>",
         )

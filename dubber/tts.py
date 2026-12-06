@@ -224,7 +224,7 @@ def _trim_silence(y: np.ndarray) -> np.ndarray:
 def _atempo(y: np.ndarray, factor: float) -> np.ndarray:
     if abs(factor - 1.0) < 0.015 or len(y) < int(0.08 * SR):
         return y
-    factor = float(np.clip(factor, 0.75, 1.22))
+    factor = float(np.clip(factor, 0.65, 1.55))
     with tempfile.TemporaryDirectory() as td:
         src, dst = os.path.join(td, "a.wav"), os.path.join(td, "b.wav")
         save_wav(src, y[None], SR)
@@ -348,11 +348,13 @@ def place_audios_on_track(segs: list[dict], audios: list[np.ndarray], speeds: li
     return track, info
 
 
-def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str) -> str:
-    """Generate a short WAV file for the GUI 'Nghe thử giọng' button (Edge TTS)."""
+def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0) -> str:
+    """Generate a short WAV file for the GUI 'Nghe thử giọng' button (Edge TTS) with speed support."""
+    base_sp = float(np.clip(speech_speed, 0.70, 1.50))
+    rate = _rate_str(base_sp)
     with tempfile.TemporaryDirectory() as td:
         mp3_p = os.path.join(td, "preview.mp3")
-        res = _synth_many([(text, voice_spec, "+0%", mp3_p)], concurrency=1, allow_fail=False)
+        res = _synth_many([(text, voice_spec, rate, mp3_p)], concurrency=1, allow_fail=False)
         y = _load_tts(res[0] if res else "")
         if len(y) == 0:
             raise RuntimeError("Không tạo được âm thanh mẫu")
@@ -365,8 +367,9 @@ def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str) -> str:
 
 def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str,
                      max_speedup: float = 1.50, min_gap_ms: int = 150,
+                     speech_speed: float = 1.0,
                      log=print, progress=None, cancelled=None):
-    """Synthesize and place dubbed speech with Edge TTS, guaranteed breath pauses & elastic alignment.
+    """Synthesize and place dubbed speech with Edge TTS, user speed control, breath pauses & elastic alignment.
 
     Also writes 'dub_start' and 'dub_end' onto each segment dict so subtitles match 1:1.
     """
@@ -380,14 +383,18 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
         return np.zeros(n_total, np.float32), []
 
     segs = [s for _, s in active_pairs]
+    base_sp = float(np.clip(speech_speed, 0.70, 1.50))
+    base_rate = _rate_str(base_sp)
+    eff_ceil = max(float(max_speedup), base_sp)
 
-    # Pass 1: Natural +0% speed synthesis
+    # Pass 1: Synthesize at user's chosen base speaking speed
     jobs1 = [
-        (sanitize_tts_text(s["translation"]), s["voice"], "+0%",
-         _cache_name(cache_dir, sanitize_tts_text(s["translation"]), s["voice"], "+0%"))
+        (sanitize_tts_text(s["translation"]), s["voice"], base_rate,
+         _cache_name(cache_dir, sanitize_tts_text(s["translation"]), s["voice"], base_rate))
         for s in segs
     ]
-    log(f"Tạo giọng đọc tự nhiên cho {len(jobs1)} câu thoại (Edge Neural TTS)...")
+    sp_note = f" · tốc độ {base_sp:.2f}x" if abs(base_sp - 1.0) >= 0.02 else ""
+    log(f"Tạo giọng đọc tự nhiên cho {len(jobs1)} câu thoại (Edge Neural TTS{sp_note})...")
     paths1 = _synth_many(
         jobs1,
         concurrency=2,
@@ -401,17 +408,18 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
     nat_durs = [len(y) / SR for y in audios]
     budgets = compute_elastic_budgets(segs, nat_durs, total_duration, min_gap_ms=min_gap_ms)
 
-    # Pass 2: Re-synthesize cleanly via neural rate ONLY when natural speech exceeds elastic budget
+    # Pass 2: Re-synthesize cleanly via neural rate ONLY when speech exceeds elastic slot budget
     speeds = []
     jobs2 = {}
     for i, s in enumerate(segs):
-        need = nat_durs[i] / max(0.22, budgets[i]) if nat_durs[i] > 0 else 1.0
-        speeds.append(need)
-        if nat_durs[i] > 0 and need > 1.03:
-            sp = min(need * 1.03, max_speedup)
-            rate = _rate_str(sp)
-            txt = sanitize_tts_text(s["translation"])
-            jobs2[i] = (txt, s["voice"], rate, _cache_name(cache_dir, txt, s["voice"], rate))
+        need = (nat_durs[i] / max(0.22, budgets[i])) if nat_durs[i] > 0 else 1.0
+        speeds.append(need * base_sp)
+        if nat_durs[i] > 0 and need > 1.04:
+            sp = min(base_sp * need * 1.02, eff_ceil)
+            if sp > base_sp + 0.03:
+                rate = _rate_str(sp)
+                txt = sanitize_tts_text(s["translation"])
+                jobs2[i] = (txt, s["voice"], rate, _cache_name(cache_dir, txt, s["voice"], rate))
 
     if jobs2:
         log(f"Tinh chỉnh nhịp độ nói cho {len(jobs2)} câu dài để không bị dính chữ...")

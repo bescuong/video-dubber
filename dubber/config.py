@@ -223,8 +223,10 @@ class Settings:
     original_vocals_volume: float = 0.0  # 0..1, keep a bit of original voice
     dub_volume: float = 1.05
     keep_orig_audio_track: bool = False  # Keep original audio as secondary audio stream (Track 2) in MP4
+    speech_speed: float = 1.00           # User-adjustable base voice speed (0.70x slower .. 1.50x faster)
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)
     min_gap_ms: int = 240                # natural 240ms breath pause between consecutive sentences
+    diarization_mode: str = "auto_multi" # "auto_multi" | "single_auto" | "force_male" | "force_female"
     tts_engine: str = "omnivoice"        # "omnivoice" | "edge"
     omnivoice_preset: str = "design_auto" # default native clear voice design, or "myvoice:<id>" from Voice Recorder!
     omnivoice_ref_audio: str = ""        # custom .wav/.mp3 path when omnivoice_preset == "clone_file"

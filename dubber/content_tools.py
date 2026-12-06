@@ -289,14 +289,142 @@ def export_viral_clips(
 
 
 # =============================================================================
-# TOOL 2: AI MOVIE RECAP GENERATOR (`Tóm tắt phim...`)
+# TOOL 2: AI MOVIE RECAP GENERATOR (`Tóm tắt phim...` — Natural 1.0x Multi-Shot Montage!)
 # =============================================================================
+def _refine_shot_window_no_flash(
+    video_path: str,
+    cand_start: float,
+    shot_dur: float,
+    zone_min: float,
+    zone_max: float,
+) -> float:
+    """Inspect a tiny 160x90 @ 4fps grayscale window around `cand_start` to avoid starting on a black
+    fade or landing a jarring camera cut 0.2s after the shot begins."""
+    win_lo = max(0.0, max(zone_min, cand_start - 1.2))
+    win_hi = max(win_lo + shot_dur, min(zone_max, cand_start + shot_dur + 1.2))
+    span = win_hi - win_lo
+    if span <= shot_dur + 0.25:
+        return round(max(0.0, cand_start), 3)
+
+    try:
+        import subprocess
+        sfps = 4.0
+        w_s, h_s = 160, 90
+        fsize = w_s * h_s
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-ss", f"{win_lo:.3f}", "-t", f"{span:.3f}",
+                "-i", video_path, "-an",
+                "-vf", f"fps={sfps},scale={w_s}:{h_s}",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, creationflags=flags,
+        )
+        n_f = len(p.stdout) // fsize
+        if n_f < 4:
+            return round(max(0.0, cand_start), 3)
+        frames = np.frombuffer(p.stdout[: n_f * fsize], dtype=np.uint8).reshape(n_f, h_s, w_s).astype(np.float32)
+        luma = np.mean(frames, axis=(1, 2))
+        diffs = np.mean(np.abs(frames[1:] - frames[:-1]), axis=(1, 2))
+
+        need_f = max(2, int(round(shot_dur * sfps)))
+        if need_f >= n_f:
+            return round(max(0.0, cand_start), 3)
+
+        best_st = cand_start
+        best_score = -1e9
+        for si in range(0, n_f - need_f + 1):
+            sub_luma = luma[si : si + need_f]
+            sub_diff = diffs[si : si + need_f - 1]
+            # Penalize black/dark fade frames and penalize abrupt camera hard-cuts (> 28 L1 jump) inside the sub-shot!
+            dark_pen = float(np.sum(sub_luma < 16.0)) * 25.0
+            hard_cuts = float(np.sum(sub_diff > 28.0)) * 18.0
+            # Reward gentle natural cinema motion (diffs ~ 2..14) & proximity to dialogue anchor
+            motion_good = float(np.mean(np.clip(sub_diff, 0.0, 14.0)))
+            t_here = win_lo + si / sfps
+            prox_pen = abs(t_here - cand_start) * 1.2
+            sc = motion_good - dark_pen - hard_cuts - prox_pen
+            if sc > best_score:
+                best_score = sc
+                best_st = t_here
+        return round(max(0.0, best_st), 3)
+    except Exception:
+        return round(max(0.0, cand_start), 3)
+
+
+def _plan_natural_recap_subshots(
+    video_path: str,
+    sst: float,
+    sen: float,
+    beat_dur: float,
+    movie_dur: float,
+    dialogue_segs: List[dict],
+    min_allowed_start: float = 0.0,
+) -> List[Tuple[float, float]]:
+    """Select 1..4 crisp `1.0x` REAL-TIME sub-shots inside `[sst, sen]` whose exact durations sum to `beat_dur`.
+
+    Eliminates 100% of dizzying `setpts` fast-forwarding! Every shot plays at true `1.00x` cinema speed.
+    """
+    eff_st = max(min_allowed_start, max(0.0, sst))
+    if eff_st >= movie_dur - 1.5:
+        eff_st = max(0.0, sst)
+    eff_en = min(movie_dur, max(eff_st + 1.5, sen))
+    avail_span = eff_en - eff_st
+
+    # Case 1: Scene span is shorter than or equal to narration beat -> single continuous 1.0x shot!
+    if avail_span <= beat_dur * 1.12:
+        start_1x = min(eff_st, max(0.0, movie_dur - beat_dur))
+        actual_d = min(beat_dur, max(0.5, movie_dur - start_1x))
+        return [(round(start_1x, 3), round(actual_d, 3))]
+
+    # Case 2: Wide movie plot span (e.g. 40s..240s) for a ~10s narration -> Montage of 2..4 natural 1.0x shots (~3.6s..4.8s each)
+    ideal_shot_len = 4.0
+    n_shots = max(1, min(4, int(round(beat_dur / ideal_shot_len))))
+    while n_shots > 1 and (avail_span / n_shots) < (beat_dur / n_shots) + 0.8:
+        n_shots -= 1
+
+    base_d = beat_dur / n_shots
+    subshots: List[Tuple[float, float]] = []
+    zone_w = avail_span / n_shots
+    rem_dur = beat_dur
+
+    for k in range(n_shots):
+        d_k = round(base_d, 3) if k < n_shots - 1 else round(max(0.5, rem_dur), 3)
+        rem_dur -= d_k
+        z_lo = eff_st + k * zone_w
+        z_hi = eff_st + (k + 1) * zone_w
+        max_st_in_zone = max(z_lo, z_hi - d_k)
+
+        # Anchor to an active character dialogue/action moment inside this sub-zone when available
+        zone_segs = [
+            s for s in dialogue_segs
+            if float(s["end"]) > z_lo + 0.2 and float(s["start"]) < max_st_in_zone + 0.4
+        ]
+        if zone_segs:
+            # Pick the longest / most substantive line in this sub-zone
+            best_s = max(zone_segs, key=lambda s: float(s["end"]) - float(s["start"]))
+            anchor = float(np.clip(float(best_s["start"]) - 0.15, z_lo, max_st_in_zone))
+        else:
+            anchor = z_lo + 0.25 * (max_st_in_zone - z_lo)
+
+        clean_st = _refine_shot_window_no_flash(video_path, anchor, d_k, z_lo, z_hi)
+        clean_st = float(np.clip(clean_st, z_lo, max(z_lo, movie_dur - d_k)))
+        if subshots and clean_st < subshots[-1][0] + subshots[-1][1] + 0.05:
+            clean_st = min(max(0.0, movie_dur - d_k), subshots[-1][0] + subshots[-1][1] + 0.10)
+        subshots.append((round(clean_st, 3), d_k))
+
+    return subshots
+
+
 def create_movie_recap(
     source_or_url: str,
     target_minutes: float = 4.0,
     narrate_lang: str = "vi",
     tts_engine_name: str = "omnivoice",
     voice_preset_or_id: str = "male_deep",
+    speech_speed: float = 1.0,
     whisper_model: str = "medium",
     ai_mode: str = "gemini",
     offline_model_key: str = "qwen2.5-3b",
@@ -306,7 +434,7 @@ def create_movie_recap(
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, List[dict]]:
-    """Create a complete narrated Movie Recap video `<Title> - recap.mp4`."""
+    """Create a complete narrated Movie Recap video `<Title> - recap.mp4` using smooth 1.0x real-time montage cuts."""
     local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
     src_p = Path(local_v).resolve()
     info = media.probe(str(src_p))
@@ -342,18 +470,19 @@ def create_movie_recap(
     tmp_dir = Path(tempfile.mkdtemp(prefix="vd_recap_"))
     enc = pipeline._pick_encoder(use_gpu, W, H)
     enc_flags = pipeline._enc_args(enc, 20, W, H, info["fps"])
+    base_sp = float(np.clip(speech_speed, 0.70, 1.50))
 
     try:
-        # Synthesize narration per chapter to know exact spoken length of each beat!
         part_files: List[Path] = []
         recap_subs: List[dict] = []
         timeline_cursor = 0.0
+        prev_visual_end = 0.0
 
         for idx, ch in enumerate(chapters):
             if cancelled and cancelled():
                 raise InterruptedError("Đã hủy làm Tóm tắt phim")
             if log:
-                log(f"🎙 Đang tạo giọng đọc & dựng cảnh phân đoạn {idx + 1}/{len(chapters)}...")
+                log(f"🎬 Đang thu giọng kể & dựng cảnh tốc độ thật 1.0x cho phân đoạn {idx + 1}/{len(chapters)}...")
             nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
             v_choice = voice_preset_or_id or "male_deep"
             use_edge_here = v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()
@@ -366,53 +495,80 @@ def create_movie_recap(
                     out_wav=str(nar_wav),
                     use_gpu=use_gpu,
                     num_step=16,
+                    speech_speed=base_sp,
                     log=log or (lambda _m: None),
                 )
             else:
                 raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
                 v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
-                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav))
+                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
 
             nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
-            beat_dur = max(1.5, len(nar_audio) / float(SR) + 0.30)
+            beat_dur = max(1.6, round(len(nar_audio) / float(SR) + 0.28, 3))
             ch["spoken_duration"] = round(beat_dur, 2)
 
-            # Extract matching scene window from movie & time-fit smoothly to beat_dur
             sst = float(ch["scene_start"])
             sen = min(dur, max(sst + 2.5, float(ch["scene_end"])))
-            raw_scene_dur = sen - sst
-            pts_factor = beat_dur / raw_scene_dur  # stretch/compress visual slightly to match narration
+            subshots = _plan_natural_recap_subshots(
+                str(src_p), sst, sen, beat_dur, dur, segs, min_allowed_start=prev_visual_end
+            )
+            prev_visual_end = max(prev_visual_end, subshots[-1][0] + subshots[-1][1])
 
-            part_mp4 = tmp_dir / f"part_{idx:03d}.mp4"
-            # Mix movie original audio softly at 12% underneath crisp narration
-            if info["has_audio"]:
-                orig_slice_wav = tmp_dir / f"orig_{idx:03d}.wav"
-                media.run([
-                    "ffmpeg", "-y", "-v", "error", "-ss", f"{sst:.3f}", "-t", f"{beat_dur:.3f}",
-                    "-i", str(src_p), "-ac", "2", "-ar", str(SR), str(orig_slice_wav)
-                ])
-                bg_a = media.load_audio(str(orig_slice_wav), SR, 2) * 0.12
-            else:
-                bg_a = np.zeros((2, int(beat_dur * SR)), dtype=np.float32)
-
-            n_samp = int(beat_dur * SR)
+            n_samp = int(round(beat_dur * SR))
             mix_a = np.zeros((2, n_samp), dtype=np.float32)
-            bg_take = min(n_samp, bg_a.shape[1])
-            mix_a[:, :bg_take] += bg_a[:, :bg_take]
+
+            # Mix synchronized 1.0x ambient movie audio softly (10%) with smooth 50ms micro-fades across sub-cuts
+            if info["has_audio"]:
+                cur_a_off = 0
+                fade_n = max(16, int(0.05 * SR))
+                for s_st, s_du in subshots:
+                    if cur_a_off >= n_samp:
+                        break
+                    aud_chunk = media.load_audio_chunk(str(src_p), s_st, s_du, SR, 2) * 0.10
+                    c_len = min(aud_chunk.shape[1], n_samp - cur_a_off)
+                    if c_len > fade_n * 2:
+                        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                        aud_chunk[:, :fade_n] *= ramp[None, :]
+                        aud_chunk[:, c_len - fade_n : c_len] *= ramp[::-1][None, :]
+                    if c_len > 0:
+                        mix_a[:, cur_a_off : cur_a_off + c_len] += aud_chunk[:, :c_len]
+                        cur_a_off += c_len
+
             nar_take = min(n_samp, len(nar_audio))
             mix_a[:, :nar_take] += nar_audio[:nar_take][None, :] * 1.05
             mix_a = np.clip(mix_a, -0.98, 0.98)
             mix_wav = tmp_dir / f"mix_{idx:03d}.wav"
             media.save_wav(str(mix_wav), mix_a, SR)
 
-            media.run([
-                "ffmpeg", "-y", "-v", "error",
-                "-ss", f"{sst:.3f}", "-t", f"{raw_scene_dur:.3f}", "-i", str(src_p),
-                "-i", str(mix_wav),
-                "-vf", f"setpts={pts_factor:.5f}*PTS,fps={info['fps']:.3f}",
-                "-map", "0:v:0", "-map", "1:a:0",
-                *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4)
-            ])
+            part_mp4 = tmp_dir / f"part_{idx:03d}.mp4"
+            fps_v = info["fps"]
+            if len(subshots) == 1:
+                s0_st, s0_du = subshots[0]
+                media.run([
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{s0_st:.3f}", "-t", f"{s0_du:.3f}", "-i", str(src_p),
+                    "-i", str(mix_wav),
+                    "-vf", f"fps={fps_v:.3f},scale={W}:{H},setsar=1",
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4),
+                ])
+            else:
+                ff_cmd = ["ffmpeg", "-y", "-v", "error"]
+                fc_parts = []
+                concat_ins = []
+                for k_i, (sk_st, sk_du) in enumerate(subshots):
+                    ff_cmd += ["-ss", f"{sk_st:.3f}", "-t", f"{sk_du:.3f}", "-i", str(src_p)]
+                    fc_parts.append(f"[{k_i}:v]fps={fps_v:.3f},scale={W}:{H},setsar=1[v{k_i}]")
+                    concat_ins.append(f"[v{k_i}]")
+                ff_cmd += ["-i", str(mix_wav)]
+                fc_str = ";".join(fc_parts) + f";{''.join(concat_ins)}concat=n={len(subshots)}:v=1:a=0[vout]"
+                ff_cmd += [
+                    "-filter_complex", fc_str,
+                    "-map", "[vout]", "-map", f"{len(subshots)}:a:0",
+                    *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4),
+                ]
+                media.run(ff_cmd)
+
             part_files.append(part_mp4)
             recap_subs.append({
                 "start": timeline_cursor,
