@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.3.0"
+EMBEDDED_APP_VERSION = "3.3.1"
 
 
 def _boot_hotpatch_if_newer():
@@ -142,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.3.1"
 
 
 def _app_icon() -> QIcon:
@@ -1127,6 +1127,7 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._refresh_voice_combo()
         self._sync_tts_engine_ui()
+        self._sync_audio_mix_ui()
         self._sync_process_mode_ui()
         self._refresh_gemini_badge()
         prof_init = hw_profile.get_hw_profile()
@@ -1816,14 +1817,50 @@ class MainWindow(QMainWindow):
         ref_h.addWidget(btn_pick_ref)
         tts_sec_v.addWidget(self.w_omni_ref_row)
 
+        # Row 3.5: Original Audio & Voice-Over Ducking Control (1-Click TV Thuyết Minh or Clean BGM!)
+        r_audio_mix = QHBoxLayout()
+        r_audio_mix.setSpacing(6)
+        self.cb_audio_mix = QComboBox()
+        self.cb_audio_mix.setToolTip(
+            "Chọn cách xử lý tiếng gốc của phim khi lồng tiếng:\n"
+            "• Tách giọng (Mặc định): AI chỉ tách bỏ giọng nói gốc, GIỮ NGUYÊN 100% nhạc nền & tiếng động hiệu ứng.\n"
+            "• Thuyết minh (Giữ cả thoại & âm gốc nhỏ): Giữ nguyên cả tiếng diễn viên nói lẫn âm thanh phim gốc nhưng tự động hạ nhỏ xuống dưới giọng lồng mới (và tự nâng lại ở đoạn không lời).\n"
+            "• Nhạc & tiếng động 100% + Thoại gốc nhỏ: Vừa tách giữ nguyên nhạc/tiếng động 100%, vừa giữ thêm tiếng thoại gốc nhỏ lót nền.\n"
+            "• Tắt toàn bộ tiếng gốc: Xóa 100% âm thanh gốc, chỉ phát giọng lồng tiếng mới."
+        )
+        self.cb_audio_mix.addItem("🎵 Âm gốc: Tách giọng — Giữ nhạc & tiếng động (Xóa thoại gốc)", "clean_bgm")
+        self.cb_audio_mix.addItem("🎙 Âm gốc: Giữ cả thoại & âm phim nhỏ nền dưới (Thuyết minh)", "voiceover_duck")
+        self.cb_audio_mix.addItem("🎭 Âm gốc: Nhạc & tiếng động 100% + Thoại gốc nhỏ", "sep_blend")
+        self.cb_audio_mix.addItem("🔇 Âm gốc: Tắt toàn bộ tiếng gốc (Chỉ giữ giọng mới)", "dub_only")
+        self.cb_audio_mix.currentIndexChanged.connect(self._sync_audio_mix_ui)
+
+        self.sp_orig_duck_pct = QSpinBox()
+        self.sp_orig_duck_pct.setRange(5, 75)
+        self.sp_orig_duck_pct.setSingleStep(5)
+        self.sp_orig_duck_pct.setPrefix("Âm gốc: ")
+        self.sp_orig_duck_pct.setSuffix("%")
+        self.sp_orig_duck_pct.setValue(22)
+        self.sp_orig_duck_pct.setToolTip(
+            "Mức âm lượng của tiếng thoại & âm phim gốc lót nhỏ bên dưới giọng lồng tiếng:\n"
+            "• 15% – 25%: Chuẩn Thuyết minh phim (nghe rõ cảm xúc gốc nhưng không lấn giọng lồng)\n"
+            "• 30% – 45%: Nghe rõ hơn tiếng diễn viên gốc bên dưới"
+        )
+        self.sp_orig_duck_pct.valueChanged.connect(self._on_quick_duck_pct_changed)
+
+        r_audio_mix.addWidget(self.cb_audio_mix, 1)
+        r_audio_mix.addWidget(self.sp_orig_duck_pct)
+        tts_sec_v.addLayout(r_audio_mix)
+
+        # Keep hidden chk_demucs synced for backward compatibility
+        self.chk_demucs = QCheckBox("🎵 Nhạc nền")
+        self.chk_demucs.setChecked(True)
+        self.chk_demucs.setVisible(False)
+
         lay.addWidget(self.w_tts_section)
 
-        # Row 4: Clean Footer Bar (BGM + Old Sub Erase + New Sub Style + Pro Settings Button)
+        # Row 4: Clean Footer Bar (Old Sub Erase + New Sub Style + Pro Settings Button)
         sub_quick = QHBoxLayout()
         sub_quick.setSpacing(8)
-        self.chk_demucs = QCheckBox("🎵 Nhạc nền")
-        self.chk_demucs.setToolTip("Tách và giữ lại nhạc nền + tiếng động gốc của video")
-        self.chk_demucs.setChecked(True)
 
         self.chk_blur = QCheckBox("🧹 Xóa sub cũ")
         self.chk_blur.setChecked(True)
@@ -1845,7 +1882,6 @@ class MainWindow(QMainWindow):
         )
         btn_open_adv.clicked.connect(self._adv_dialog_open)
 
-        sub_quick.addWidget(self.chk_demucs)
         sub_quick.addWidget(self.chk_blur)
         sub_quick.addWidget(self.chk_burn)
         sub_quick.addWidget(self.cb_sub_style_mode, 1)
@@ -1958,12 +1994,13 @@ class MainWindow(QMainWindow):
         self.sp_dub_vol = QDoubleSpinBox()
         self.sp_dub_vol.setRange(0.2, 3.0)
         self.sp_dub_vol.setSingleStep(0.1)
-        self.sp_dub_vol.setValue(1.05)
+        self.sp_dub_vol.setValue(1.10)
 
         self.sp_orig_vol = QDoubleSpinBox()
-        self.sp_orig_vol.setRange(0.0, 1.0)
+        self.sp_orig_vol.setRange(0.0, 0.90)
         self.sp_orig_vol.setSingleStep(0.05)
-        self.sp_orig_vol.setValue(0.0)
+        self.sp_orig_vol.setValue(0.22)
+        self.sp_orig_vol.valueChanged.connect(self._on_adv_orig_vol_changed)
 
         self.sp_gap_ms = QSpinBox()
         self.sp_gap_ms.setRange(100, 600)
@@ -2295,7 +2332,6 @@ class MainWindow(QMainWindow):
         is_ocr_any = pmode in ("ocr_sub_only", "ocr_sub_dub")
 
         self.w_tts_section.setVisible(not is_ocr_only)
-        self.chk_demucs.setVisible(pmode == "dub_audio")
         self.lbl_ocr_mode_tip.setVisible(is_ocr_any)
 
         if is_ocr_only:
@@ -2322,6 +2358,25 @@ class MainWindow(QMainWindow):
         preset = self.cb_omni_preset.currentData() or "design_auto"
         self.w_omni_ref_row.setVisible(is_omni and preset == "clone_file")
         self.cb_diarize_mode.setEnabled((not is_omni) or (preset in ("design_auto", "clone_auto")))
+
+    def _sync_audio_mix_ui(self):
+        amode = self.cb_audio_mix.currentData() or "clean_bgm"
+        keep_orig_voice = amode in ("voiceover_duck", "sep_blend")
+        self.sp_orig_duck_pct.setVisible(keep_orig_voice)
+        self.chk_demucs.setChecked(amode in ("clean_bgm", "sep_blend"))
+        if hasattr(self, "cb_sep_mode"):
+            self.cb_sep_mode.setEnabled(amode in ("clean_bgm", "sep_blend"))
+
+    def _on_quick_duck_pct_changed(self, pct_val: int):
+        self.sp_orig_vol.blockSignals(True)
+        self.sp_orig_vol.setValue(round(pct_val / 100.0, 2))
+        self.sp_orig_vol.blockSignals(False)
+
+    def _on_adv_orig_vol_changed(self, flt_val: float):
+        if flt_val >= 0.05:
+            self.sp_orig_duck_pct.blockSignals(True)
+            self.sp_orig_duck_pct.setValue(int(np.clip(round(flt_val * 100), 5, 75)))
+            self.sp_orig_duck_pct.blockSignals(False)
 
     def _browse_omni_ref(self):
         p, _ = QFileDialog.getOpenFileName(
@@ -2602,6 +2657,17 @@ class MainWindow(QMainWindow):
                 idx_dm = self.cb_diarize_mode.findData(str(ps["diarization_mode"]))
                 if idx_dm >= 0:
                     self.cb_diarize_mode.setCurrentIndex(idx_dm)
+            if "audio_mix_mode" in ps:
+                idx_am = self.cb_audio_mix.findData(str(ps["audio_mix_mode"]))
+                if idx_am >= 0:
+                    self.cb_audio_mix.setCurrentIndex(idx_am)
+            if "original_vocals_volume" in ps:
+                try:
+                    ov = float(ps["original_vocals_volume"])
+                    if ov >= 0.05:
+                        self.sp_orig_duck_pct.setValue(int(np.clip(round(ov * 100), 5, 75)))
+                except Exception:
+                    pass
             if proj.get("segments"):
                 self._populate_table(proj["segments"])
                 self._log(f"📂 Đã tải lại bản dịch lưu sẵn ({len(proj['segments'])} câu).")
@@ -2883,6 +2949,9 @@ class MainWindow(QMainWindow):
             "force_female": "female",
             "custom_fixed": "custom",
         }
+        amode = self.cb_audio_mix.currentData() or "clean_bgm"
+        sep_on = amode in ("clean_bgm", "sep_blend")
+        orig_v = (float(self.sp_orig_duck_pct.value()) / 100.0) if amode in ("voiceover_duck", "sep_blend") else 0.0
         return Settings(
             process_mode=self.cb_process_mode.currentData() or "dub_audio",
             source_lang=self.cb_src.currentData(),
@@ -2895,9 +2964,10 @@ class MainWindow(QMainWindow):
             gemini_fallback_nllb=self.chk_gem_fallback.isChecked(),
             nllb_model=self.cb_nllb.currentData(),
             use_gpu=self.chk_gpu.isChecked(),
-            separate_vocals=self.chk_demucs.isChecked(),
+            separate_vocals=sep_on,
+            audio_mix_mode=amode,
             separator_mode=self.cb_sep_mode.currentData() or "demucs",
-            original_vocals_volume=float(self.sp_orig_vol.value()),
+            original_vocals_volume=orig_v,
             dub_volume=float(self.sp_dub_vol.value()),
             speech_speed=float(self.sp_speech_speed.value()),
             max_speedup=float(self.sp_speed.value()),

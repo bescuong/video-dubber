@@ -219,9 +219,10 @@ class Settings:
     nllb_model: str = "facebook/nllb-200-distilled-600M"
     use_gpu: bool = True
     separate_vocals: bool = True         # Keep background music/effects
+    audio_mix_mode: str = "clean_bgm"    # "clean_bgm" | "voiceover_duck" | "sep_blend" | "dub_only"
     separator_mode: str = "demucs"       # "demucs" (2-stem) | "bandit_keep_both" (3-stem Music+SFX) | "bandit_sfx_only" (3-stem SFX only, remove music!)
-    original_vocals_volume: float = 0.0  # 0..1, keep a bit of original voice
-    dub_volume: float = 1.05
+    original_vocals_volume: float = 0.22 # 0..1, relative level of original voice/track when kept underneath dubbing
+    dub_volume: float = 1.10
     keep_orig_audio_track: bool = False  # Keep original audio as secondary audio stream (Track 2) in MP4
     speech_speed: float = 1.00           # User-adjustable base voice speed (0.70x slower .. 1.50x faster)
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)

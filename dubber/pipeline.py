@@ -268,8 +268,14 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
         sfx_p, music_p = wd / "sfx.wav", wd / "music.wav"
         sep_mode = getattr(settings, "separator_mode", "demucs") or "demucs"
+        amode = _resolve_audio_mix_mode(settings)
+        needs_clean_clone = (
+            getattr(settings, "tts_engine", "omnivoice") == "omnivoice"
+            and getattr(settings, "omnivoice_preset", "design_auto") == "clone_auto"
+        )
+        should_separate = (amode in ("clean_bgm", "sep_blend")) or needs_clean_clone
 
-        if settings.separate_vocals:
+        if should_separate:
             if sep_mode.startswith("bandit"):
                 if not (vocals_p.exists() and sfx_p.exists() and music_p.exists()):
                     if info["duration"] > CHUNK_STREAM_THRESHOLD_SEC:
@@ -314,7 +320,9 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                     cb.log("Dùng lại kết quả tách giọng & nhạc nền đã lưu")
             asr_src = vocals_p
         else:
-            asr_src = video
+            if amode == "voiceover_duck":
+                cb.log("🎙 Chế độ Thuyết minh (giữ cả thoại & âm gốc nhỏ): giữ nguyên rãnh âm phim gốc, bỏ qua tách kênh để tăng tốc!")
+            asr_src = vocals_p if vocals_p.exists() else video
         stage_times.append(f"Tách nhạc {time.time() - ts:.1f}s")
         p(1.0)
         cb.check()
@@ -441,9 +449,109 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
 
 
 # ============================================================================ STAGE 2: RENDER
+def _resolve_audio_mix_mode(settings) -> str:
+    """Resolve effective audio mixing mode with full backward-compatibility for saved projects."""
+    amode = getattr(settings, "audio_mix_mode", "") or ""
+    if amode in ("clean_bgm", "voiceover_duck", "sep_blend", "dub_only"):
+        if amode == "clean_bgm" and not getattr(settings, "separate_vocals", True):
+            return "voiceover_duck" if float(getattr(settings, "original_vocals_volume", 0.0)) > 0.02 else "dub_only"
+        return amode
+    if getattr(settings, "separate_vocals", True):
+        return "sep_blend" if float(getattr(settings, "original_vocals_volume", 0.0)) > 0.02 else "clean_bgm"
+    return "voiceover_duck" if float(getattr(settings, "original_vocals_volume", 0.0)) > 0.02 else "dub_only"
+
+
 def _rms_active(x, thr=0.005):
     m = np.abs(x) > thr
     return float(np.sqrt(np.mean(x[m] ** 2))) if m.sum() > 100 else 0.0
+
+
+def _apply_broadcast_ducking(
+    stereo_track: np.ndarray,
+    dub_mono: np.ndarray,
+    sr: int,
+    duck_level: float,
+    idle_level: float = 0.80,
+) -> np.ndarray:
+    """Smooth TV/Cinema sidechain auto-ducker:
+    - Lowers `stereo_track` smoothly to `duck_level` 100ms BEFORE dubbed speech starts.
+    - Holds steady across short <550ms breath pauses (zero pumping between clauses).
+    - Smoothly restores `stereo_track` to `idle_level` during true non-speaking action/music scenes.
+    """
+    m = stereo_track.shape[1]
+    if m == 0 or len(dub_mono) == 0:
+        return stereo_track * float(duck_level)
+
+    blk = max(256, int(0.025 * sr))  # 25ms envelope resolution
+    n_blk = (m + blk - 1) // blk
+    pad_len = n_blk * blk - len(dub_mono)
+    dub_pad = np.pad(dub_mono[:m], (0, max(0, pad_len)))
+    b_rms = np.sqrt(np.mean(dub_pad.reshape(n_blk, blk) ** 2, axis=1))
+    peak_r = float(np.max(b_rms)) if b_rms.size else 0.0
+    if peak_r < 1e-4:
+        return stereo_track * float(max(duck_level, idle_level))
+
+    active = (b_rms > max(0.0028, peak_r * 0.045)).astype(np.float32)
+    # Asymmetric hold: 4 blocks (100ms) pre-roll lookahead + 22 blocks (550ms) post-speech hold
+    pre_b, post_b = 4, 22
+    kernel = np.ones(pre_b + 1 + post_b, dtype=np.float32)
+    conv = np.convolve(active, kernel, mode="full")[pre_b : pre_b + n_blk]
+    held = (conv > 0.5).astype(np.float32)
+
+    hi_lv = float(max(duck_level, idle_level))
+    lo_lv = float(np.clip(duck_level, 0.0, 1.0))
+    g_blk = np.where(held > 0.5, lo_lv, hi_lv).astype(np.float32)
+
+    # Smooth with a 15-block (~375ms) Hann filter for broadcast-grade transitions
+    if n_blk >= 4:
+        win = np.hanning(15).astype(np.float32)
+        win /= float(np.sum(win))
+        g_pad = np.pad(g_blk, (7, 7), mode="edge")
+        g_blk = np.convolve(g_pad, win, mode="valid")
+
+    centers = (np.arange(n_blk, dtype=np.float32) + 0.5) * blk
+    env = np.interp(np.arange(m, dtype=np.float32), centers, g_blk).astype(np.float32)
+    return stereo_track * env[None, :]
+
+
+def _ensure_separated_stems_for_render(wd: Path, video, info: dict, settings, cb) -> None:
+    """If user analyzed in Voice-over mode (skipping Demucs) and later switched to Clean BGM / Blend
+    before clicking Render, separate stems on-demand so original vocals are properly isolated."""
+    vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
+    sfx_p, music_p = wd / "sfx.wav", wd / "music.wav"
+    sep_mode = getattr(settings, "separator_mode", "demucs") or "demucs"
+    if sep_mode.startswith("bandit"):
+        if vocals_p.exists() and sfx_p.exists():
+            return
+        cb.log("🔊 Đang tách kênh âm nền 3 lớp (BandIt v2) phục vụ chế độ trộn đã chọn...")
+        if info["duration"] > CHUNK_STREAM_THRESHOLD_SEC:
+            _separate_long_video_chunked(
+                video, info["duration"], sep_mode, settings.use_gpu,
+                vocals_p, bg_p, music_p, sfx_p, cb, lambda _f: None,
+            )
+        else:
+            from . import bandit_sep
+            audio = media.load_audio(video, SR, 2)
+            stems = bandit_sep.separate_3stems_array(audio, orig_sr=SR, log=cb.log, cancelled=cb.cancelled)
+            media.save_wav(vocals_p, stems["speech"], SR)
+            media.save_wav(music_p, stems["music"], SR)
+            media.save_wav(sfx_p, stems["sfx"], SR)
+            media.save_wav(bg_p, stems["music"] + stems["sfx"], SR)
+    else:
+        if vocals_p.exists() and bg_p.exists():
+            return
+        cb.log("🎵 Đang tách riêng giọng gốc & nhạc nền (Demucs) phục vụ chế độ trộn đã chọn...")
+        if info["duration"] > CHUNK_STREAM_THRESHOLD_SEC:
+            _separate_long_video_chunked(
+                video, info["duration"], sep_mode, settings.use_gpu,
+                vocals_p, bg_p, music_p, sfx_p, cb, lambda _f: None,
+            )
+        else:
+            from .separate import separate
+            audio = media.load_audio(video, SR, 2)
+            vocals, bg = separate(audio, log=cb.log, use_gpu=settings.use_gpu, cancelled=cb.cancelled)
+            media.save_wav(vocals_p, vocals, SR)
+            media.save_wav(bg_p, bg, SR)
 
 
 def _mix(dub, wd, info, settings, video, cb):
@@ -451,32 +559,95 @@ def _mix(dub, wd, info, settings, video, cb):
     vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
     sfx_p = wd / "sfx.wav"
     sep_mode = getattr(settings, "separator_mode", "demucs") or "demucs"
+    amode = _resolve_audio_mix_mode(settings)
+    pmode = getattr(settings, "process_mode", "dub_audio")
+    duck_vol = float(np.clip(getattr(settings, "original_vocals_volume", 0.22), 0.0, 0.90))
+    dub_vol = float(np.clip(getattr(settings, "dub_volume", 1.10), 0.2, 3.0))
 
-    if not info.get("has_audio", True):
-        bg = np.zeros((2, n), np.float32)
-        vocals = np.zeros((2, n), np.float32)
-    elif settings.separate_vocals and sep_mode == "bandit_sfx_only" and sfx_p.exists() and vocals_p.exists():
-        cb.log("🔊 Chế độ chống bản quyền nhạc: giữ 100% tiếng động hiệu ứng (SFX), loại bỏ nhạc nền gốc.")
-        bg = media.load_audio(sfx_p, SR, 2)
-        vocals = media.load_audio(vocals_p, SR, 2)
-    elif settings.separate_vocals and bg_p.exists() and vocals_p.exists():
-        bg = media.load_audio(bg_p, SR, 2)
-        vocals = media.load_audio(vocals_p, SR, 2)
-    elif getattr(settings, "process_mode", "dub_audio") == "ocr_sub_dub":
-        # Keep original background music cleanly when dubbing over OCR text video
-        bg = media.load_audio(video, SR, 2) * 0.55
-        vocals = np.zeros((2, bg.shape[1]), np.float32)
+    # Normalize dubbed speech to an authoritative, clear studio loudness
+    cur_dub_rms = _rms_active(dub)
+    pad_1d = lambda a, L: np.pad(a, (0, max(0, L - len(a))))[:L]
+    pad_2d = lambda a, L: np.pad(a, ((0, 0), (0, max(0, L - a.shape[1]))))[:, :L]
+
+    if not info.get("has_audio", True) or amode == "dub_only":
+        cb.log("🔇 Trộn âm thanh: Chỉ giữ giọng lồng tiếng mới (tắt 100% âm thanh gốc).")
+        target_rms = 0.19
+        gain = float(np.clip(target_rms / cur_dub_rms, 0.65, 2.6)) if cur_dub_rms > 0 else 1.0
+        out = (dub[None, :] * gain * dub_vol).repeat(2, axis=0)
+    elif amode == "voiceover_duck":
+        # Broadcast TV / Movie Voice-Over: Keep BOTH original dialogue AND all original movie sounds
+        # intact underneath, smoothly auto-ducked strictly quieter than the dubbed voice!
+        eff_duck = duck_vol if duck_vol > 0.02 else 0.22
+        cb.log(
+            f"🎙 Trộn âm Thuyết minh (Auto-Ducking): Giữ cả thoại gốc & âm thanh phim gốc ở mức "
+            f"{int(round(eff_duck * 100))}% khi có lời lồng (tự nâng nền tự nhiên ở đoạn nghỉ không lời)."
+        )
+        orig_full = media.load_audio(video, SR, 2)
+        m = max(n, orig_full.shape[1])
+        orig_full = pad_2d(orig_full, m)
+        dub_p = pad_1d(dub, m)
+
+        orig_rms = _rms_active(orig_full.mean(0))
+        target_dub_rms = float(np.clip(max(orig_rms * 1.10, 0.185), 0.17, 0.25))
+        gain = float(np.clip(target_dub_rms / cur_dub_rms, 0.70, 2.8)) if cur_dub_rms > 0 else 1.0
+        dub_scaled = dub_p * gain * dub_vol
+
+        # Tame brickwall-compressed source audio so `eff_duck` is genuinely quieter than `dub_scaled`
+        active_dub_rms = _rms_active(dub_scaled) or target_dub_rms
+        if orig_rms > active_dub_rms * 0.95 and orig_rms > 1e-4:
+            orig_full = orig_full * (active_dub_rms * 0.95 / orig_rms)
+
+        idle_lv = float(np.clip(max(eff_duck * 2.4, 0.72), eff_duck, 0.85))
+        ducked_orig = _apply_broadcast_ducking(orig_full, dub_scaled, SR, duck_level=eff_duck, idle_level=idle_lv)
+        out = ducked_orig + dub_scaled[None, :]
+    elif pmode == "ocr_sub_dub" and not (bg_p.exists() and vocals_p.exists()):
+        orig_full = media.load_audio(video, SR, 2)
+        m = max(n, orig_full.shape[1])
+        orig_full = pad_2d(orig_full, m)
+        dub_p = pad_1d(dub, m)
+        target_dub_rms = 0.19
+        gain = float(np.clip(target_dub_rms / cur_dub_rms, 0.70, 2.6)) if cur_dub_rms > 0 else 1.0
+        dub_scaled = dub_p * gain * dub_vol
+        ducked_orig = _apply_broadcast_ducking(orig_full, dub_scaled, SR, duck_level=0.35, idle_level=0.75)
+        out = ducked_orig + dub_scaled[None, :]
     else:
-        bg = np.zeros((2, n), np.float32)
-        vocals = media.load_audio(video, SR, 2)
-    m = max(n, bg.shape[1], vocals.shape[1])
-    pad = lambda a: np.pad(a, ((0, 0), (0, m - a.shape[1]))) if a.ndim == 2 else np.pad(a, (0, m - len(a)))
-    bg, vocals, dub = pad(bg), pad(vocals), pad(dub)
-    ref = _rms_active(vocals.mean(0))
-    cur = _rms_active(dub)
-    gain = float(np.clip(ref / cur, 0.5, 2.8)) if cur > 0 and ref > 0 else 1.0
-    out = bg + vocals * settings.original_vocals_volume + dub[None, :] * gain * settings.dub_volume
-    peak = float(np.abs(out).max()) if out.size else 0
+        # Separated stems mode: "clean_bgm" (0% orig vocals) OR "sep_blend" (100% BGM/SFX + soft orig vocals)
+        _ensure_separated_stems_for_render(wd, video, info, settings, cb)
+        if sep_mode == "bandit_sfx_only" and sfx_p.exists() and vocals_p.exists():
+            cb.log("🔊 Chế độ chống bản quyền nhạc: giữ 100% tiếng động hiệu ứng (SFX), loại bỏ nhạc nền gốc.")
+            bg = media.load_audio(sfx_p, SR, 2)
+            vocals = media.load_audio(vocals_p, SR, 2)
+        else:
+            bg = media.load_audio(bg_p, SR, 2) if bg_p.exists() else np.zeros((2, n), np.float32)
+            vocals = media.load_audio(vocals_p, SR, 2) if vocals_p.exists() else np.zeros((2, n), np.float32)
+
+        m = max(n, bg.shape[1], vocals.shape[1])
+        bg, vocals, dub_p = pad_2d(bg, m), pad_2d(vocals, m), pad_1d(dub, m)
+        ref_rms = _rms_active(vocals.mean(0))
+        target_dub_rms = float(np.clip(max(ref_rms * 1.08, 0.18), 0.165, 0.25))
+        gain = float(np.clip(target_dub_rms / cur_dub_rms, 0.65, 2.8)) if cur_dub_rms > 0 else 1.0
+        dub_scaled = dub_p * gain * dub_vol
+
+        # Gently duck loud BGM slightly during dubbed lines (0.78x) so music never masks clear speech
+        bg_rms = _rms_active(bg.mean(0))
+        active_dub_rms = _rms_active(dub_scaled) or target_dub_rms
+        if bg_rms > active_dub_rms * 0.55:
+            bg_mixed = _apply_broadcast_ducking(bg, dub_scaled, SR, duck_level=0.72, idle_level=1.0)
+        else:
+            bg_mixed = bg
+
+        if amode == "sep_blend":
+            eff_v = duck_vol if duck_vol > 0.02 else 0.20
+            if ref_rms > active_dub_rms and ref_rms > 1e-4:
+                vocals = vocals * (active_dub_rms / ref_rms)
+            cb.log(
+                f"🎭 Trộn âm Tách kênh: Giữ nguyên Nhạc nền & Tiếng động + giữ Thoại gốc nhỏ bên dưới ({int(round(eff_v * 100))}%)."
+            )
+            out = bg_mixed + vocals * eff_v + dub_scaled[None, :]
+        else:
+            out = bg_mixed + dub_scaled[None, :]
+
+    peak = float(np.abs(out).max()) if out.size else 0.0
     if peak > 0.98:
         out *= 0.98 / peak
     dur_n = int(info["duration"] * SR)
