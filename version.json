@@ -2,6 +2,6 @@
   "version": "3.3.0",
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp lớn v3.3.0 — Đại tu Thuật toán Phân vai Viterbi HMM, Chỉnh Tốc Độ Giọng Đọc, Tóm Tắt Phim 1.0x Chống Chóng Mặt & Giao Diện Studio Mới:\n- Nhận diện giọng & Phân vai chuẩn xác nhất quán (`dubber/gender.py`): Thay thế hoàn toàn YIN cũ bằng Tự tương quan Wiener-Khinchin dải tần + Khử nhân đôi quãng tám (chống nhận nhầm giọng Nam sang Nữ/Trẻ em) + Giải mã chuỗi thời gian Viterbi HMM chống nhảy vai loạn xạ giữa các câu + Cổng tự khóa 1 người thuyết minh xuyên suốt (`single_auto` / `auto_multi` / `force_male` / `force_female`) kèm nút Gộp Nam 1 / Nữ 1 nhanh trên bảng kịch bản.\n- Thêm thanh chỉnh Tốc độ giọng đọc (`0.70x` đến `1.50x`): Cho phép tăng hoặc giảm tốc độ đọc tự nhiên trên OmniVoice AI, Edge Neural TTS, nút Nghe thử trực tiếp và công cụ Tóm tắt phim.\n- Khắc phục triệt để lỗi tua nhanh chóng mặt ở Tóm Tắt Phim AI (`dubber/content_tools.py`): Loại bỏ hoàn toàn kiểu nén tua nhanh `setpts`, chuyển sang thuật toán cắt dựng đa phân cảnh tốc độ thật `1.0x` bám theo cảnh có thoại rõ và tránh chớp đen chuyển cảnh, khớp mượt từng câu thuyết minh.\n- Tái thiết kế giao diện UI/UX gọn thoáng, trực quan (`app.py` & `dubber/studio_tabs.py`): Gom thanh nạp video 1 dòng tinh gọn, cụm điều khiển 4 hàng rõ ràng, thanh chuyển mượt `Kịch bản & Phân vai` | `Nhật ký tiến trình` giúp mở rộng tối đa không gian chỉnh sửa kịch bản.",
-  "hotpatch_url": "",
-  "sha256": ""
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.3.0/VideoDubber_HotPatch_v3.3.0.zip",
+  "sha256": "68fd7f4c3b8ef288f3e972983b6ef4b0ccccb6b96e3f4e3ed4ed0ba64b1c4539"
 }
