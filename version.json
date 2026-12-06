@@ -2,6 +2,6 @@
   "version": "3.3.1",
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp v3.3.1 — Thêm chế độ Thuyết Minh Giữ Thoại & Âm Thanh Phim Gốc Nhỏ Bên Dưới (Broadcast Auto-Ducking):\n- Bổ sung hộp chọn Chế độ Âm Thanh Gốc ngay ngoài màn hình chính (`app.py`, `dubber/pipeline.py`, `dubber/config.py`) với 4 chế độ rõ ràng:\n  1. `🎵 Tách giọng — Giữ nhạc & tiếng động (Xóa thoại gốc)` (Demucs/BandIt chỉ tách bỏ giọng nói cũ, giữ nguyên nhạc nền & SFX).\n  2. `🎙 Giữ cả thoại & âm phim nhỏ nền dưới (Thuyết minh Auto-Ducking)`: giữ trọn vẹn cả tiếng diễn viên nói lẫn mọi tiếng động/nhạc phim gốc nhưng tự động hạ nhỏ xuống mức tuỳ chỉnh (`5%–75%`, mặc định `22%`) khi có giọng lồng tiếng mới và tự nâng mượt lại ở các cảnh hành động không lời (đồng thời bỏ qua bước chờ tách nhạc Demucs giúp xử lý nhanh hơn gấp bội).\n  3. `🎭 Nhạc & tiếng động 100% + Thoại gốc nhỏ`: vừa giữ nguyên nhạc/SFX 100%, vừa lót nhẹ giọng gốc bên dưới.\n  4. `🔇 Tắt toàn bộ tiếng gốc (Chỉ giữ giọng mới)`.",
-  "hotpatch_url": "",
-  "sha256": ""
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.3.1/VideoDubber_HotPatch_v3.3.1.zip",
+  "sha256": "657a2462831bf31fbac50de6224c337cb4b35ac00e7868488bd180a6f8346b81"
 }
