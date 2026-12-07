@@ -43,7 +43,8 @@ def sanitize_tts_text(text: str) -> str:
 
 
 def _cache_name(cache_dir: str, text: str, voice_spec: str, rate: str) -> str:
-    h = hashlib.md5(f"v3|{voice_spec}|{rate}|{text}".encode("utf-8")).hexdigest()[:16]
+    voice_id, _pitch = decode_voice_spec(voice_spec)
+    h = hashlib.md5(f"v4|{voice_id}|{rate}|{text}".encode("utf-8")).hexdigest()[:16]
     return os.path.join(cache_dir, f"{h}.mp3")
 
 
@@ -69,7 +70,10 @@ def _sync_drm_clock_once(force: bool = False):
             if srv_date:
                 srv_ts = DRM.parse_rfc2616_date(srv_date)
                 if srv_ts:
-                    DRM.adj_clock_skew_seconds(srv_ts - DRM.get_unix_timestamp())
+                    diff = srv_ts - DRM.get_unix_timestamp()
+                    # Only adjust clock skew if system clock is genuinely off by > 3 minutes!
+                    if abs(diff) > 180.0:
+                        DRM.adj_clock_skew_seconds(diff)
         _drm_synced = True
     except Exception:
         pass
@@ -106,16 +110,11 @@ async def _synth_one(sem, text: str, voice_spec: str, rate: str, path: str,
                 if attempt > 0:
                     await asyncio.sleep(0.7 * attempt)
 
-                # Progressive fallback across retries:
-                # 0-1: full (voice_id, rate, pitch)
-                # 2-3: drop pitch (fixes Edge SSML pitch rejection on vi/ja/ko voices)
-                # 4:   drop both pitch & rate (pure default voice)
-                # 5:   re-sync Microsoft clock & pure default voice
+                # Request pure natural neural voice from Edge (no SSML pitch that triggers NoAudioReceived);
+                # age/character vocal-tract timbre is applied cleanly on the PCM waveform locally!
                 kwargs = {}
                 if attempt < 4 and rate and rate != "+0%":
                     kwargs["rate"] = rate
-                if attempt < 2 and pitch and pitch != "+0Hz":
-                    kwargs["pitch"] = pitch
                 if attempt == retries - 1:
                     _sync_drm_clock_once(force=True)
 
@@ -233,11 +232,47 @@ def _atempo(y: np.ndarray, factor: float) -> np.ndarray:
         return _apply_micro_fades(out, fade_in_ms=10.0, fade_out_ms=24.0)
 
 
-def _load_tts(path: str) -> np.ndarray:
+def _apply_age_timbre_shift(y: np.ndarray, pitch_spec: str) -> np.ndarray:
+    """Shift both F0 AND vocal-tract formants cleanly for Child / Middle-Aged / Elderly character roles."""
+    if len(y) < int(0.08 * SR) or not pitch_spec or pitch_spec == "+0Hz":
+        return y
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)", pitch_spec)
+    if not m:
+        return y
+    hz = float(m.group(1))
+    if abs(hz) < 1.5:
+        return y
+
+    semitones = float(np.clip(hz * 0.15, -3.4, 3.8))
+    ratio = float(2.0 ** (semitones / 12.0))
+    # Elderly roles speak with a calmer cadence (~0.94x); child roles speak slightly livelier (~1.03x)
+    pace_bias = 0.94 if hz <= -12.0 else (1.03 if hz >= 15.0 else 1.0)
+    tempo_comp = float(np.clip(pace_bias / ratio, 0.55, 1.85))
+
+    af_chain = f"asetrate={int(round(SR * ratio))},aresample={SR},atempo={tempo_comp:.4f}"
+    if hz <= -12.0:
+        af_chain += ",lowpass=f=6800"
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = os.path.join(td, "in.wav"), os.path.join(td, "out.wav")
+            save_wav(src, y[None], SR)
+            run(["ffmpeg", "-v", "error", "-y", "-i", src, "-filter:a", af_chain, dst])
+            out = load_audio(dst, SR, 1)[0]
+            return _apply_micro_fades(out, fade_in_ms=12.0, fade_out_ms=26.0)
+    except Exception:
+        return y
+
+
+def _load_tts(path: str, voice_spec: str = "") -> np.ndarray:
     if not path or not os.path.exists(path) or os.path.getsize(path) < 128:
         return np.zeros(0, np.float32)
     try:
-        return _trim_silence(load_audio(path, SR, 1)[0])
+        y = _trim_silence(load_audio(path, SR, 1)[0])
+        if voice_spec:
+            _, pitch = decode_voice_spec(voice_spec)
+            y = _apply_age_timbre_shift(y, pitch)
+        return y
     except Exception:
         return np.zeros(0, np.float32)
 
@@ -355,7 +390,7 @@ def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_spee
     with tempfile.TemporaryDirectory() as td:
         mp3_p = os.path.join(td, "preview.mp3")
         res = _synth_many([(text, voice_spec, rate, mp3_p)], concurrency=1, allow_fail=False)
-        y = _load_tts(res[0] if res else "")
+        y = _load_tts(res[0] if res else "", voice_spec=voice_spec)
         if len(y) == 0:
             raise RuntimeError("Không tạo được âm thanh mẫu")
         peak = float(np.max(np.abs(y)))
@@ -404,7 +439,7 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
         log=log,
     )
 
-    audios = [_load_tts(p) for p in paths1]
+    audios = [_load_tts(p, voice_spec=s["voice"]) for p, s in zip(paths1, segs)]
     nat_durs = [len(y) / SR for y in audios]
     budgets = compute_elastic_budgets(segs, nat_durs, total_duration, min_gap_ms=min_gap_ms)
 
@@ -434,7 +469,7 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
             log=log,
         )
         for k, p2 in zip(job2_keys, paths2):
-            y2 = _load_tts(p2)
+            y2 = _load_tts(p2, voice_spec=segs[k]["voice"])
             if len(y2) > 0:
                 audios[k] = y2
 

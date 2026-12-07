@@ -47,12 +47,15 @@ LANGUAGES: Dict[str, Language] = {
 # 100% Live Server-Verified Neural Voices per language (multi-character ready)
 VOICE_CATALOG: Dict[str, List[VoiceOption]] = {
     "vi": [
-        VoiceOption("vi-VN-HoaiMyNeural", "Hoài My — Nữ chuẩn, tự nhiên & truyền cảm", "female", "Việt Nam", "+0Hz"),
-        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh — Nam chuẩn, ấm áp & rõ ràng", "male", "Việt Nam", "+0Hz"),
-        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh (Trầm) — Nam trầm thuyết minh điện ảnh", "male", "Việt Nam", "-7Hz"),
-        VoiceOption("vi-VN-HoaiMyNeural", "Hoài My (Trẻ) — Nữ trẻ trung, trong trẻo", "female", "Việt Nam", "+6Hz"),
-        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh (Thanh niên) — Nam năng động, vlog", "male", "Việt Nam", "+5Hz"),
-        VoiceOption("vi-VN-HoaiMyNeural", "Bé Mai — Giọng cao Thiếu nhi / Hoạt hình", "child", "Việt Nam", "+15Hz"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Hoài My — Nữ trẻ chuẩn, tự nhiên & truyền cảm", "female", "Việt Nam", "+0Hz"),
+        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh — Nam trẻ chuẩn, ấm áp & rõ ràng", "male", "Việt Nam", "+0Hz"),
+        VoiceOption("vi-VN-NamMinhNeural", "Chú Hùng — Nam trung niên trầm ấm, thuyết minh", "male", "Việt Nam", "-8Hz"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Cô Lan — Nữ trung niên đằm thắm, chín chắn", "female", "Việt Nam", "-7Hz"),
+        VoiceOption("vi-VN-NamMinhNeural", "Ông An — Ông lão điềm đạm, trầm ấm (Người già)", "male", "Việt Nam", "-15Hz"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Bà Hiền — Bà lão hiền hậu, ấm áp (Người già)", "female", "Việt Nam", "-13Hz"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Bé Mai — Giọng Trẻ em trong trẻo, lanh lợi", "child", "Việt Nam", "+20Hz"),
+        VoiceOption("vi-VN-NamMinhNeural", "Minh Khôi — Nam thanh niên năng động (Vai phụ)", "male", "Việt Nam", "+6Hz"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Thảo Vy — Nữ trẻ trung, hoạt bát (Vai phụ)", "female", "Việt Nam", "+7Hz"),
     ],
     "en": [
         VoiceOption("en-US-AndrewMultilingualNeural", "Andrew HD — Nam Mỹ tự nhiên nhất, ấm áp (Đề xuất)", "male", "Mỹ (US)"),

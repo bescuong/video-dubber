@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.3.1"
+EMBEDDED_APP_VERSION = "3.4.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -142,7 +142,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.3.1"
+APP_VERSION = "3.4.0"
 
 
 def _app_icon() -> QIcon:
@@ -1722,12 +1722,12 @@ class MainWindow(QMainWindow):
 
         self.cb_diarize_mode = QComboBox()
         self.cb_diarize_mode.setToolTip(
-            "Chọn chế độ nhận diện nhân vật:\n"
-            "• Đa nhân vật mượt mà: Tự tách vai hội thoại bằng thuật toán mượt chuỗi Viterbi HMM chống nhảy giọng.\n"
-            "• Khóa 1 người nói xuyên suốt: Tự nhận Nam/Nữ 1 lần và khóa cứng 100% cùng 1 giọng từ đầu tới cuối!\n"
+            "Chọn chế độ nhận diện nhân vật Đa giác quan (ONNX CAM++ Vân tay giọng + SCRFD Khẩu hình mặt + Tuổi):\n"
+            "• Đa nhân vật mượt mà: Tự tách Nam trẻ / Trung niên / Ông lão / Nữ trẻ / Bà lão / Trẻ em khớp hình & tiếng.\n"
+            "• Khóa 1 người nói xuyên suốt: Tự nhận diện 1 lần và khóa cứng 100% cùng 1 giọng từ đầu tới cuối!\n"
             "• Cố định Nam / Nữ / Giọng đang chọn: Ép toàn bộ câu thoại dùng đúng 1 giọng chỉ định."
         )
-        self.cb_diarize_mode.addItem("🎭 Phân vai: Đa nhân vật mượt mà", "auto_multi")
+        self.cb_diarize_mode.addItem("🎭 Phân vai AI: Đa độ tuổi & Nhân vật (Nam/Nữ/Trẻ/Già)", "auto_multi")
         self.cb_diarize_mode.addItem("🎙 Phân vai: Khóa 1 người nói xuyên suốt", "single_auto")
         self.cb_diarize_mode.addItem("👨 Phân vai: Cố định Nam chính", "force_male")
         self.cb_diarize_mode.addItem("👩 Phân vai: Cố định Nữ chính", "force_female")
@@ -2323,7 +2323,21 @@ class MainWindow(QMainWindow):
         voices = get_voices_for_lang(lang_code)
         self.cb_voice_pick.clear()
         for v in voices:
-            icon = "👩" if v.gender == "female" else ("🧒" if v.gender == "child" else "👨")
+            nm_lo = v.name.lower()
+            if "ông lão" in nm_lo:
+                icon = "👴"
+            elif "bà lão" in nm_lo:
+                icon = "👵"
+            elif "nam trung niên" in nm_lo:
+                icon = "🧔"
+            elif "nữ trung niên" in nm_lo:
+                icon = "👩‍💼"
+            elif v.gender == "child":
+                icon = "🧒"
+            elif v.gender == "female":
+                icon = "👩"
+            else:
+                icon = "👨"
             self.cb_voice_pick.addItem(f"{icon} {v.name}", encode_voice_spec(v))
 
     def _sync_process_mode_ui(self):
@@ -2828,17 +2842,22 @@ class MainWindow(QMainWindow):
         self.table.setItem(r, 1, QTableWidgetItem(f"{end:.2f}"))
 
         cb = QComboBox()
-        # Character role presets
+        # Full 7-Age & Multi-Character Role Presets (Child / Young / Middle-Aged / Elderly)
         role_options = [
             ("📝 Phụ đề OCR", ("female", "SUB_1", "📝 Phụ đề OCR", "auto")),
-            ("👨 Nam 1 (Chính)", ("male", "NAM_1", "Nam 1", "auto")),
-            ("👨 Nam 2 (Phụ/Trầm)", ("male", "NAM_2", "Nam 2", "auto")),
-            ("👨 Nam 3", ("male", "NAM_3", "Nam 3", "auto")),
-            ("👩 Nữ 1 (Chính)", ("female", "NU_1", "Nữ 1", "auto")),
-            ("👩 Nữ 2 (Phụ/Trẻ)", ("female", "NU_2", "Nữ 2", "auto")),
-            ("🧒 Trẻ em / Giọng cao", ("child", "TRE_1", "Trẻ em", "auto")),
+            ("👨 Nam trẻ 1 (Chính)", ("male", "NAM_1", "👨 Nam trẻ", "auto")),
+            ("👨 Nam trẻ 2 (Phụ)", ("male", "NAM_2", "👨 Nam trẻ 2", "auto")),
+            ("👨 Nam trẻ 3", ("male", "NAM_3", "👨 Nam trẻ 3", "auto")),
+            ("🧔 Nam trung niên", ("male", "NAM_TRUNG", "🧔 Nam trung niên", "auto")),
+            ("👴 Ông lão (Người già)", ("male", "ONG_LAO", "👴 Ông lão", "auto")),
+            ("👩 Nữ trẻ 1 (Chính)", ("female", "NU_1", "👩 Nữ trẻ", "auto")),
+            ("👩 Nữ trẻ 2 (Phụ)", ("female", "NU_2", "👩 Nữ trẻ 2", "auto")),
+            ("👩 Nữ trẻ 3", ("female", "NU_3", "👩 Nữ trẻ 3", "auto")),
+            ("👩‍💼 Nữ trung niên", ("female", "NU_TRUNG", "👩‍💼 Nữ trung niên", "auto")),
+            ("👵 Bà lão (Người già)", ("female", "BA_LAO", "👵 Bà lão", "auto")),
+            ("🧒 Trẻ em (Thiếu nhi)", ("child", "TRE_1", "🧒 Trẻ em", "auto")),
         ]
-        selected_idx = 1  # Default Nam 1 when unspecified
+        selected_idx = 1  # Default Nam trẻ 1 when unspecified
         for idx, (label, meta) in enumerate(role_options):
             cb.addItem(label, meta)
             if voice_ov in ("", "auto") and meta[1] == spk:

@@ -55,15 +55,27 @@ _PRESET_MAP: dict[str, tuple[str, str, str]] = {
     pid: (label, instruct, gender) for pid, label, instruct, gender in OMNIVOICE_PRESETS
 }
 
-# Distinct validated instruct profiles per diarized character slot
+# Distinct validated instruct profiles & natural age cadence per diarized character slot (7 Age-Gender Groups!)
 _SPEAKER_INSTRUCTS: dict[str, str] = {
     "NAM_1": "male, young adult, moderate pitch",
-    "NAM_2": "male, middle-aged, low pitch",
+    "NAM_2": "male, young adult, high pitch",
     "NAM_3": "male, middle-aged, very low pitch",
+    "NAM_TRUNG": "male, middle-aged, low pitch",
+    "ONG_LAO": "male, elderly, low pitch",
     "NU_1": "female, young adult, moderate pitch",
     "NU_2": "female, young adult, high pitch",
-    "NU_3": "female, middle-aged, low pitch",
+    "NU_3": "female, middle-aged, moderate pitch",
+    "NU_TRUNG": "female, middle-aged, low pitch",
+    "BA_LAO": "female, elderly, moderate pitch",
     "TRE_1": "child, high pitch",
+}
+
+_SPEAKER_PACE_BIAS: dict[str, float] = {
+    "ONG_LAO": 0.94,
+    "BA_LAO": 0.94,
+    "NAM_TRUNG": 0.97,
+    "NU_TRUNG": 0.97,
+    "TRE_1": 1.04,
 }
 
 _MODEL_CACHE: dict[str, object] = {}
@@ -730,12 +742,14 @@ def synthesize_track_omnivoice(
 
             est_dur = _estimate_duration_sec(model, txt, prompt_now)
             need = est_dur / max(0.32, slot_budget)
-            if base_sp < 0.98:
-                # User requested slower reading; only nudge up if slot would overflow badly
-                gen_speed = float(np.clip(max(base_sp, need * 0.92 if need > 1.08 else base_sp), 0.70, omni_speed_cap))
+            age_pace = _SPEAKER_PACE_BIAS.get(spk, 1.0) if preset in ("clone_auto", "design_auto") else 1.0
+            eff_base_sp = float(np.clip(base_sp * age_pace, 0.70, 1.50))
+            if eff_base_sp < 0.98:
+                # User or Elderly role requested calmer reading; only nudge up if slot would overflow badly
+                gen_speed = float(np.clip(max(eff_base_sp, need * 0.92 if need > 1.08 else eff_base_sp), 0.70, omni_speed_cap))
             else:
                 auto_fit = float(np.clip(need, 1.0, omni_speed_cap)) if need > 1.05 else 1.0
-                gen_speed = max(base_sp, auto_fit)
+                gen_speed = max(eff_base_sp, auto_fit)
             speeds[i] = gen_speed
             cache_key = f"ov3|{ref_sig}|{spk_key}|{lang_code}|{steps}|{gen_speed:.2f}|{txt}"
             cache_p = _ov_cache_path(cache_dir, cache_key)

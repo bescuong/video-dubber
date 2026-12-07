@@ -73,7 +73,12 @@ def _split_words(words, max_len=4.5):
     for p in pieces:
         text = "".join(x.word for x in p).strip()
         if text:
-            out.append({"start": float(p[0].start), "end": float(p[-1].end), "text": text})
+            out.append({
+                "start": float(p[0].start),
+                "end": float(p[-1].end),
+                "text": text,
+                "words": [{"s": round(float(x.start), 2), "e": round(float(x.end), 2), "w": x.word} for x in p],
+            })
     return out
 
 
@@ -110,9 +115,14 @@ def _clean_and_merge_fragments(segs: list[dict], max_merged_dur: float = 7.5) ->
                 sep = "" if prev["text"][-1:] in " \u3000" else " "
                 prev["text"] = (prev["text"] + sep + txt).strip()
                 prev["end"] = en
+                if s.get("words"):
+                    prev.setdefault("words", []).extend(s["words"])
                 continue
 
-        cleaned.append({"start": round(st, 3), "end": round(en, 3), "text": txt})
+        item = {"start": round(st, 3), "end": round(en, 3), "text": txt}
+        if s.get("words"):
+            item["words"] = s["words"]
+        cleaned.append(item)
 
     return cleaned
 
@@ -197,7 +207,8 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
                 else:
                     t = seg.text.strip()
                     if t:
-                        raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t})
+                        w_list = [{"s": round(float(w.start), 2), "e": round(float(w.end), 2), "w": w.word} for w in (seg.words or [])]
+                        raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t, "words": w_list})
                 if progress and duration:
                     progress(min(1.0, seg.end / duration))
             del batched_pipe
@@ -214,7 +225,8 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
             else:
                 t = seg.text.strip()
                 if t:
-                    raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t})
+                    w_list = [{"s": round(float(w.start), 2), "e": round(float(w.end), 2), "w": w.word} for w in (seg.words or [])]
+                    raw_out.append({"start": float(seg.start), "end": float(seg.end), "text": t, "words": w_list})
             if progress and duration:
                 progress(min(1.0, seg.end / duration))
 

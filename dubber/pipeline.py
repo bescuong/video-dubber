@@ -347,27 +347,39 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                 "sang '📝 Chỉ dịch phụ đề chữ trên video (OCR)'."
             )
 
-        # 3. Speaker Gender / Age / Multi-Character Diarization (runs BEFORE translation so AI knows speaker roles!)
+        # 3. Audio-Visual Neural Speaker Diarization & 7-Age Demographic Casting (runs BEFORE translation!)
         ts = time.time()
         p = cb.stage(STAGE_DIARIZE)
         try:
+            from . import neural_casting
             from .gender import analyze_speakers
             y16 = media.load_audio(wav16, 16000, 1)[0]
-            p(0.3)
+            p(0.18)
             dmode = getattr(settings, "diarization_mode", "auto_multi") or "auto_multi"
-            spk_infos = analyze_speakers(y16, segs, diarization_mode=dmode)
+            if dmode == "auto_multi":
+                segs = neural_casting.split_multi_speaker_segments(y16, segs, sr=16000, log=cb.log)
+            p(0.38)
+            spk_infos = analyze_speakers(
+                y16, segs, diarization_mode=dmode, video_path=video, log=cb.log
+            )
             unique_labels = sorted({x["speaker_label"] for x in spk_infos})
-            cb.log(f"Phân tích giọng đọc & nhân vật ({dmode}): {len(unique_labels)} vai ({', '.join(unique_labels)})")
+            cb.log(
+                f"🎭 Đạo diễn Phân vai Đa giác quan ({dmode}): phát hiện {len(unique_labels)} nhân vật ({', '.join(unique_labels)})"
+            )
             for s, sp in zip(segs, spk_infos):
                 s["gender"] = sp["gender"]
+                s["age_group"] = sp.get("age_group", "young")
                 s["speaker"] = sp["speaker"]
                 s["speaker_label"] = sp["speaker_label"]
+                s.pop("words", None)
         except Exception as e:
             cb.log(f"Không phân tích chi tiết được nhân vật ({e}), dùng mặc định Nam")
             for s in segs:
                 s["gender"] = "male"
+                s["age_group"] = "young"
                 s["speaker"] = "NAM_1"
-                s["speaker_label"] = "Nam 1"
+                s["speaker_label"] = "👨 Nam trẻ"
+                s.pop("words", None)
         stage_times.append(f"Phân vai {time.time() - ts:.1f}s")
         p(1.0)
         cb.check()
