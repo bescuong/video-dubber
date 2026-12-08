@@ -1,6 +1,6 @@
 ; Inno Setup Script for Video Dubber
 #define MyAppName "Video Dubber"
-#define MyAppVersion "3.5.1"
+#define MyAppVersion "3.5.2"
 #define MyAppPublisher "AI Video Tools"
 #define MyAppExeName "VideoDubber.exe"
 

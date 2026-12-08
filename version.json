@@ -1,7 +1,5 @@
 {
-  "version": "3.5.1",
+  "version": "3.5.2",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản cập nhật v3.5.1 — Nâng cấp mẫu nghe thử giọng đọc 15 ngôn ngữ:\n- Thay mới toàn bộ đoạn văn mẫu khi bấm '🔊 Nghe thử' cho Tiếng Việt và bản dịch tự nhiên tương ứng cho cả 14 ngôn ngữ khác (Anh-Mỹ, Anh-Anh, Hàn, Nhật, Trung, Thái, Indonesia, Pháp, Đức, Tây Ban Nha, Bồ Đào Nha, Ý, Nga, Ấn Độ).\n- Tự động tách câu thông minh khi nghe thử bằng OmniVoice AI để đọc trọn vẹn đoạn mẫu dài không bị hụt chữ, đồng thời tự ngắt âm thanh cũ khi bấm Nghe thử liên tiếp trên Windows.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.5.1/VideoDubber_HotPatch_v3.5.1.zip",
-  "sha256": "c201a7c4f90aea7aa416845d56c62b181606688a28a16367e1c80ef12893c797"
+  "notes": "Bản vá nóng v3.5.2 — Khắc phục lỗi `name 're' is not defined` khi nghe thử giọng bằng OmniVoice AI với đoạn văn mẫu mới."
 }
