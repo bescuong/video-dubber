@@ -550,17 +550,38 @@ def synthesize_preview_wav_omnivoice(
             instruct = _apply_locale_accent(raw_inst, target_lang)
         prompt = _get_or_build_native_anchor_prompt(model, target_lang, instruct, log=log)
 
-    audios = model.generate(
-        text=cleaned,
-        language=lang_code,
-        voice_clone_prompt=prompt,
-        instruct=instruct if prompt is None else None,
-        speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
-        num_step=max(8, min(32, int(num_step))),
-        denoise=True,
-        postprocess_output=True,
-    )
-    y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
+    # Split long multi-sentence previews cleanly so OmniVoice never rushes or truncates endings
+    if len(cleaned) > 140:
+        raw_parts = [p.strip() for p in re.split(r"(?<=[.!?。！？।])\s+", cleaned) if p.strip()]
+        chunks: list[str] = []
+        for p in raw_parts:
+            if chunks and len(chunks[-1]) + len(p) + 1 <= 150:
+                chunks[-1] = f"{chunks[-1]} {p}"
+            else:
+                chunks.append(p)
+    else:
+        chunks = [cleaned]
+
+    parts_audio: list[np.ndarray] = []
+    pause = np.zeros(int(round(0.22 * SR)), dtype=np.float32)
+    for ch_txt in chunks:
+        audios = model.generate(
+            text=ch_txt,
+            language=lang_code,
+            voice_clone_prompt=prompt,
+            instruct=instruct if prompt is None else None,
+            speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
+            num_step=max(8, min(32, int(num_step))),
+            denoise=True,
+            postprocess_output=True,
+        )
+        seg_y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
+        if len(seg_y) > 0:
+            if parts_audio:
+                parts_audio.append(pause)
+            parts_audio.append(seg_y)
+
+    y = np.concatenate(parts_audio) if parts_audio else np.zeros(0, dtype=np.float32)
     if len(y) == 0:
         raise RuntimeError("OmniVoice không tạo được âm thanh mẫu.")
     peak = float(np.max(np.abs(y)))

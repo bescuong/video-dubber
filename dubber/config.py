@@ -158,21 +158,90 @@ VOICE_CATALOG: Dict[str, List[VoiceOption]] = {
 
 
 SAMPLE_PREVIEW_TEXT: Dict[str, str] = {
-    "vi": "Xin chào, đây là giọng đọc trí tuệ nhân tạo tự nhiên của ứng dụng Video Dubber.",
-    "en": "Hello! Welcome to Video Dubber Studio. This is a natural AI voice preview for your video.",
-    "en-GB": "Good day! Welcome to Video Dubber Studio. Here is a preview of the British neural voice.",
-    "ko": "안녕하세요, 비디오 더버 스튜디오의 자연스러운 인공지능 음성 미리듣기입니다.",
-    "ja": "こんにちは、ビデオダバースタジオの自然なAI音声のサンプルです。",
-    "zh": "你好，欢迎使用智能视频配音软件，这是自然语音试听。",
-    "th": "สวัสดีครับ นี่คือเสียงพากย์อัจฉริยะที่เป็นธรรมชาติสำหรับวิดีโอของคุณ",
-    "id": "Halo, selamat datang di Video Dubber. Ini adalah contoh suara AI yang alami.",
-    "fr": "Bonjour et bienvenue sur Video Dubber. Voici un aperçu de la voix naturelle.",
-    "de": "Hallo und willkommen bei Video Dubber. Dies ist eine Vorschau der KI-Stimme.",
-    "es": "Hola, bienvenido a Video Dubber. Esta es una muestra de voz artificial natural.",
-    "pt": "Olá, bem-vindo ao Video Dubber. Esta é uma prévia da nossa voz neural.",
-    "it": "Ciao e benvenuto in Video Dubber. Questa è un'anteprima della voce naturale.",
-    "ru": "Здравствуйте! Это пример естественного нейронного голоса для озвучки видео.",
-    "hi": "नमस्ते, वीडियो डबर में आपका स्वागत है। यह प्राकृतिक एआई आवाज़ का नमूना है।",
+    "vi": (
+        "Các em cứ thử luộc đúng một con gà lên. Không cần chặt, các em để nó nguội xong các em ngồi xé, "
+        "hai vợ chồng xé, cả những đứa con nhỏ các cháu nó không ăn được thì các em xé nhỏ đút cho các cháu ăn. "
+        "Xong hai vợ chồng em ăn bằng một con gà luộc lên không chặt ra, mà chỉ xé trên mâm, "
+        "các em ăn cảm thấy ngon và thú vị như thế nào."
+    ),
+    "en": (
+        "Just try boiling one whole chicken. Don't chop it up — let it cool down, then sit together and shred it by hand. "
+        "You and your spouse tear it apart, and for the little kids who can't eat big pieces, shred it finely and feed them. "
+        "Then the two of you eat that whole boiled chicken without chopping it, just tearing it right on the tray — "
+        "see how delicious and fun it feels."
+    ),
+    "en-GB": (
+        "Just try boiling one whole chicken. No need to chop it — leave it to cool, then sit down and shred it by hand. "
+        "Both of you pull it apart, and for the little ones who can't manage big pieces, tear it up finely and feed them. "
+        "Then the two of you eat that whole boiled chicken unchopped, simply shredded straight on the platter — "
+        "just imagine how tasty and delightful it feels."
+    ),
+    "ko": (
+        "닭 한 마리를 통째로 삶아 보세요. 자르지 말고 식힌 다음에 앉아서 부부가 같이 손으로 찢어 보세요. "
+        "어린 아이들이 못 먹으면 잘게 찢어서 입에 넣어 주고요. "
+        "그렇게 자르지 않은 통닭 한 마리를 쟁반 위에서 손으로 찢어 부부가 같이 먹어 보면 얼마나 맛있고 재미있는지 느껴 보세요."
+    ),
+    "ja": (
+        "丸鶏を一羽そのまま茹でてみてください。切らずに冷ましてから、夫婦で座って手でほぐしてみましょう。"
+        "小さなお子さんが食べにくければ、細かく裂いて食べさせてあげてください。"
+        "切らずに大皿の上で手でほぐしながら夫婦で食べる茹で鶏が、どれほど美味しくて楽しいか味わってみてください。"
+    ),
+    "zh": (
+        "你们就试着煮一整只鸡吧。不用切，放凉之后夫妻俩坐在一起手撕，家里的小孩子咬不动的话，就撕碎了喂给他们吃。"
+        "就这样夫妻俩吃着一整只没切开的白斩鸡，直接在盘子里手撕着吃，感受一下那是多么美味又有趣啊。"
+    ),
+    "th": (
+        "ลองต้มไก่ทั้งตัวดูสักตัวสิครับ ไม่ต้องสับนะ ปล่อยให้เย็นแล้วมานั่งฉีกกินกันสองสามีภรรยา "
+        "ส่วนลูกเล็กๆ ที่ยังเคี้ยวไม่ได้ก็ฉีกเป็นชิ้นเล็กๆ ป้อนให้ลูกกิน "
+        "แล้วสองสามีภรรยาก็กินไก่ต้มทั้งตัวแบบไม่ต้องสับ แค่ฉีกกินกันบนถาด ลองดูสิว่าจะอร่อยและสนุกแค่ไหน"
+    ),
+    "id": (
+        "Coba saja rebus satu ekor ayam utuh. Tidak perlu dipotong, biarkan dingin lalu duduk berdua suami istri sambil menyuwirnya. "
+        "Untuk anak-anak kecil yang belum bisa makan potongan besar, suwir kecil-kecil lalu suapi mereka. "
+        "Lalu kalian berdua makan satu ekor ayam rebus utuh tanpa dipotong, hanya disuwir langsung di atas nampan, "
+        "rasakan betapa nikmat dan serunya."
+    ),
+    "fr": (
+        "Essayez donc de faire bouillir un poulet entier. Pas besoin de le découper : laissez-le refroidir, "
+        "puis asseyez-vous tous les deux pour l'effilocher à la main. Pour les petits enfants qui ne peuvent pas manger de gros morceaux, "
+        "effilochez-le finement pour les nourrir. Ensuite, dégustez à deux ce poulet entier sans le couper, "
+        "simplement effiloché sur le plateau, et voyez comme c'est délicieux et convivial."
+    ),
+    "de": (
+        "Probiert doch einfach mal aus, ein ganzes Hähnchen zu kochen. Nicht zerschneiden — lasst es abkühlen "
+        "und zupft es dann gemeinsam als Ehepaar mit den Händen auseinander. Für die kleinen Kinder, die große Stücke nicht essen können, "
+        "zupft ihr es fein und füttert sie. Und dann esst ihr zu zweit dieses ganze gekochte Hähnchen ungeschnitten, "
+        "einfach direkt vom Tablett gezupft — spürt mal, wie lecker und schön das ist."
+    ),
+    "es": (
+        "Prueben a hervir un pollo entero. No hace falta cortarlo: déjenlo enfriar y siéntense en pareja a desmenuzarlo con las manos. "
+        "Si los niños pequeños no pueden comer trozos grandes, desmenúcenlo bien finito para darles de comer. "
+        "Luego disfruten entre los dos de ese pollo entero sin cortar, solo desmenuzado sobre la bandeja, "
+        "y sientan lo delicioso y divertido que es."
+    ),
+    "pt": (
+        "Experimentem cozinhar um frango inteiro. Não precisa cortar: deixem esfriar e sentem-se juntos, marido e mulher, "
+        "para desfiar com as mãos. Para as crianças pequenas que não conseguem comer pedaços grandes, "
+        "desfiem bem fininho e deem na boca delas. Depois, comam juntos esse frango inteiro sem cortar, "
+        "só desfiando direto na bandeja, e sintam como fica delicioso e divertido."
+    ),
+    "it": (
+        "Provate a bollire un pollo intero. Non serve tagliarlo: lasciatelo raffreddare e poi sedetevi insieme, "
+        "marito e moglie, a sfilacciarlo con le mani. Per i bambini piccoli che non riescono a mangiare i pezzi grandi, "
+        "sfilacciatelo finemente e imboccateli. Poi gustate in due quel pollo bollito intero senza tagliarlo, "
+        "semplicemente sfilacciato sul vassoio, e sentite quanto è buono e divertente."
+    ),
+    "ru": (
+        "Попробуйте просто сварить целую курицу. Не нужно её резать — дайте ей остыть, а потом садитесь вдвоём и разбирайте руками. "
+        "Если маленькие дети не могут жевать большие куски, нарвите помельче и покормите их. "
+        "А потом поешьте вдвоём эту целую варёную курицу, не разрезая, а просто разбирая прямо на подносе — "
+        "почувствуйте, как это вкусно и душевно."
+    ),
+    "hi": (
+        "आप बस एक पूरा चिकन उबालकर देखिए। इसे काटने की ज़रूरत नहीं है, ठंडा होने के बाद पति-पत्नी साथ बैठकर हाथ से इसके रेशे तोड़िए। "
+        "जो छोटे बच्चे बड़े टुकड़े नहीं खा सकते, उनके लिए बारीक तोड़कर उन्हें खिलाइए। "
+        "फिर पति-पत्नी बिना काटे उस पूरे उबले चिकन को सीधे थाली में हाथ से तोड़कर खाइए, और महसूस कीजिए कि यह कितना स्वादिष्ट और मज़ेदार लगता है।"
+    ),
 }
 
 

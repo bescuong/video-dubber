@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.5.0"
+EMBEDDED_APP_VERSION = "3.5.1"
 
 
 def _boot_hotpatch_if_newer():
@@ -143,7 +143,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
 
 
 def _app_icon() -> QIcon:
@@ -209,6 +209,12 @@ class VoicePreviewWorker(QThread):
 
     def run(self):
         try:
+            if sys.platform == "win32":
+                import winsound
+                try:
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:
+                    pass
             out_wav = os.path.join(tempfile.gettempdir(), "videodubber_voice_preview.wav")
             if self.engine == "omnivoice":
                 omnivoice_tts.synthesize_preview_wav_omnivoice(
@@ -225,7 +231,11 @@ class VoicePreviewWorker(QThread):
                 from dubber.tts import synthesize_preview_wav
                 synthesize_preview_wav(self.voice_or_preset, self.text, out_wav, speech_speed=self.speech_speed)
             if sys.platform == "win32":
+                import soundfile as sf
                 import winsound
+                # Ensure PCM_16 WAV format so Windows winsound.PlaySound plays reliably on all drivers
+                data_p, sr_p = sf.read(out_wav, dtype="float32")
+                sf.write(out_wav, data_p, sr_p, subtype="PCM_16")
                 winsound.PlaySound(out_wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
             self.done_sig.emit(True, "")
         except Exception as e:
