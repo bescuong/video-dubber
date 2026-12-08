@@ -1,5 +1,7 @@
 {
   "version": "3.5.2",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản vá nóng v3.5.2 — Khắc phục lỗi `name 're' is not defined` khi nghe thử giọng bằng OmniVoice AI với đoạn văn mẫu mới."
+  "notes": "Bản vá nóng v3.5.2 — Khắc phục lỗi `name 're' is not defined` khi nghe thử giọng bằng OmniVoice AI với đoạn văn mẫu mới.",
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.5.2/VideoDubber_HotPatch_v3.5.2.zip",
+  "sha256": "4439834c9950875fe90055705a15f0c8fd53116e6dd6e2e229a10c82d30b3d00"
 }
