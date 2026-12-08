@@ -27,6 +27,7 @@ TRACKED_FILES = [
     ".gitignore",
     "app.py",
     "cli.py",
+    "DESIGN.md",
     "VideoDubber.spec",
     "installer.iss",
     "Chay_ung_dung.bat",

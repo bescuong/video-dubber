@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.4.0"
+EMBEDDED_APP_VERSION = "3.5.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -91,6 +91,7 @@ from dubber import (
     pipeline,
     reup,
     studio_tabs,
+    ui_theme,
     updater,
     voice_recorder,
 )
@@ -142,7 +143,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 
 
 def _app_icon() -> QIcon:
@@ -625,17 +626,22 @@ class PipelineProgressCard(QFrame):
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(10)
-        self.bar.setStyleSheet(
-            "QProgressBar { background-color: #e5e7eb; border: none; border-radius: 5px; }"
-            "QProgressBar::chunk { background-color: #2563eb; border-radius: 5px; }"
-        )
+        self.bar.setFixedHeight(8)
         lay.addWidget(self.bar)
 
         # Step pills row
         self.pills_layout = QHBoxLayout()
         self.pills_layout.setSpacing(6)
         lay.addLayout(self.pills_layout)
+
+    def refresh_theme(self, mode: str | None = None):
+        t = ui_theme.get_tokens(mode)
+        self.lbl_title.setStyleSheet(f"font-weight: 700; color: {t['text_primary']}; font-size: 12.5px; border: none; background: transparent;")
+        self.lbl_timer.setStyleSheet(f"color: {t['text_muted']}; font-size: 11.5px; font-family: 'Cascadia Mono', Consolas; border: none; background: transparent;")
+        self.lbl_pct.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {t['accent_tint_text']}; font-family: 'Cascadia Mono', Consolas; border: none; background: transparent;")
+        for lbl in self._pill_labels:
+            st = lbl.property("pill_state") or "pending"
+            lbl.setStyleSheet(self._pill_style(st, mode=mode))
 
     def _rebuild_pills(self, mode: str):
         self._mode = mode if mode in self.MODE_STEPS else "both"
@@ -649,25 +655,27 @@ class PipelineProgressCard(QFrame):
         for _, short_label, _ in self._steps:
             lbl = QLabel(short_label)
             lbl.setAlignment(Qt.AlignCenter)
+            lbl.setProperty("pill_state", "pending")
             lbl.setStyleSheet(self._pill_style("pending"))
             self.pills_layout.addWidget(lbl, 1)
             self._pill_labels.append(lbl)
 
     @staticmethod
-    def _pill_style(state: str) -> str:
+    def _pill_style(state: str, mode: str | None = None) -> str:
+        t = ui_theme.get_tokens(mode)
         if state == "done":
             return (
-                "background-color: #dcfce7; color: #15803d; border: 1px solid #86efac; "
-                "border-radius: 4px; padding: 3px 6px; font-size: 11px; font-weight: bold;"
+                f"background-color: {t['success_bg']}; color: {t['success_fg']}; border: 1px solid {t['success_border']}; "
+                f"border-radius: 6px; padding: 3px 6px; font-size: 11px; font-weight: 700;"
             )
         if state == "active":
             return (
-                "background-color: #dbeafe; color: #1d4ed8; border: 1px solid #60a5fa; "
-                "border-radius: 4px; padding: 3px 6px; font-size: 11px; font-weight: bold;"
+                f"background-color: {t['accent_tint']}; color: {t['accent_tint_text']}; border: 1px solid {t['accent_tint_border']}; "
+                f"border-radius: 6px; padding: 3px 6px; font-size: 11px; font-weight: 700;"
             )
         return (
-            "background-color: #f3f4f6; color: #9ca3af; border: 1px solid #e5e7eb; "
-            "border-radius: 4px; padding: 3px 6px; font-size: 11px;"
+            f"background-color: {t['bg_subtle']}; color: {t['text_muted']}; border: 1px solid {t['border_subtle']}; "
+            f"border-radius: 6px; padding: 3px 6px; font-size: 11px;"
         )
 
     def start(self, mode: str):
@@ -718,12 +726,15 @@ class PipelineProgressCard(QFrame):
                 base_txt = self._steps[idx][1]
                 if idx < active_idx:
                     lbl.setText(f"✓ {base_txt.split('. ', 1)[-1]}")
+                    lbl.setProperty("pill_state", "done")
                     lbl.setStyleSheet(self._pill_style("done"))
                 elif idx == active_idx:
                     lbl.setText(f"● {base_txt} ({self._cur_stage_pct}%)")
+                    lbl.setProperty("pill_state", "active")
                     lbl.setStyleSheet(self._pill_style("active"))
                 else:
                     lbl.setText(base_txt)
+                    lbl.setProperty("pill_state", "pending")
                     lbl.setStyleSheet(self._pill_style("pending"))
 
         self.bar.setValue(int(round(self._overall_pct * 10)))
@@ -757,6 +768,7 @@ class PipelineProgressCard(QFrame):
         for idx, lbl in enumerate(self._pill_labels):
             base_txt = self._steps[idx][1]
             lbl.setText(f"✓ {base_txt.split('. ', 1)[-1]}")
+            lbl.setProperty("pill_state", "done")
             lbl.setStyleSheet(self._pill_style("done"))
 
     def fail(self):
@@ -780,12 +792,12 @@ class PreviewLabel(QLabel):
     def __init__(self):
         super().__init__("🎬 Kéo thả video vào đây\nhoặc bấm '📂 Chọn Video' ở trên")
         self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(440, 250)
+        self.setMinimumSize(420, 210)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setStyleSheet(
-            "QLabel { background-color: #111827; color: #9ca3af; font-size: 13px; "
-            "border: 1px solid #374151; border-radius: 8px; }"
+            "QLabel { background-color: #111114; color: #a1a1aa; font-size: 13px; "
+            "border: 1px solid #27272a; border-radius: 8px; }"
         )
         self._pixmap: QPixmap | None = None
         self._scaled_pixmap: QPixmap | None = None
@@ -1121,6 +1133,9 @@ class MainWindow(QMainWindow):
         self._cap = None
         self._tray = None
         self._signing_out = False
+        self._theme_mode = ui_theme.load_theme_mode()
+        self._active_ws_idx = 0
+        self._active_right_idx = 0
 
         self._build_ui()
         self._apply_theme()
@@ -1177,8 +1192,8 @@ class MainWindow(QMainWindow):
         lbl_brand.setStyleSheet("color: #f8fafc; background: transparent;")
         lbl_ver = QLabel(f"v{APP_VERSION}")
         lbl_ver.setStyleSheet(
-            "background: #312e81; color: #c7d2fe; font-size: 10px; font-weight: bold; "
-            "padding: 2px 7px; border-radius: 8px;"
+            "background: #0c2726; color: #5eead4; border: 1px solid #115e59; font-size: 10px; font-weight: bold; "
+            "padding: 2px 7px; border-radius: 6px;"
         )
         brand_row.addWidget(lbl_brand)
         brand_row.addStretch(1)
@@ -1222,15 +1237,26 @@ class MainWindow(QMainWindow):
 
         sb.addStretch(1)
 
-        # Sidebar Footer: GPU Badge + Gemini Key + Update + Account
+        # Sidebar Footer: GPU Badge + Theme Toggle + Gemini Key + Update + Account
         prof = hw_profile.get_hw_profile()
         lbl_gpu = QLabel(prof.badge_text)
         lbl_gpu.setWordWrap(True)
         lbl_gpu.setStyleSheet(
-            "background: #1e293b; color: #38bdf8; border: 1px solid #334155; "
+            "background: #18181b; color: #5eead4; border: 1px solid #27272a; "
             "border-radius: 8px; padding: 7px 9px; font-size: 11px; font-weight: 600;"
         )
         sb.addWidget(lbl_gpu)
+
+        self.btn_theme_toggle = QPushButton("🌙 Chế độ Tối Studio")
+        self.btn_theme_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_theme_toggle.setMinimumHeight(34)
+        self.btn_theme_toggle.setToolTip("Chuyển đổi nhanh giữa Giao diện Sáng và Giao diện Tối Studio (tự động lưu)")
+        self.btn_theme_toggle.setStyleSheet(
+            "QPushButton { background: #18181b; color: #e4e4e7; border: 1px solid #27272a; padding: 5px 10px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background: #27272a; color: #ffffff; }"
+        )
+        self.btn_theme_toggle.clicked.connect(self._toggle_theme_mode)
+        sb.addWidget(self.btn_theme_toggle)
 
         self.btn_gemini_key = QPushButton("🔑 Gemini API")
         self.btn_gemini_key.setCursor(Qt.PointingHandCursor)
@@ -1243,14 +1269,14 @@ class MainWindow(QMainWindow):
         self.btn_check_upd.setCursor(Qt.PointingHandCursor)
         self.btn_check_upd.setMinimumHeight(34)
         self.btn_check_upd.setStyleSheet(
-            "QPushButton { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 5px 10px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background: #334155; color: #ffffff; }"
+            "QPushButton { background: #18181b; color: #d4d4d8; border: 1px solid #27272a; padding: 5px 10px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background: #27272a; color: #ffffff; }"
         )
         self.btn_check_upd.clicked.connect(lambda: self._check_updates(silent=False))
         sb.addWidget(self.btn_check_upd)
 
         acc_card = QFrame()
-        acc_card.setStyleSheet("QFrame { background: #1e293b; border: 1px solid #334155; border-radius: 8px; }")
+        acc_card.setStyleSheet("QFrame { background: #18181b; border: 1px solid #27272a; border-radius: 8px; }")
         ac_v = QVBoxLayout(acc_card)
         ac_v.setContentsMargins(10, 8, 10, 8)
         ac_v.setSpacing(5)
@@ -1302,24 +1328,25 @@ class MainWindow(QMainWindow):
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
         self._status_bar.showMessage(
-            f"{prof.badge_text}  ·  Mã thiết bị: {auth.get_short_machine_id()}  ·  Bảo mật phiên: Windows DPAPI Encrypted"
+            f"Video Dubber Studio v{APP_VERSION}  ·  Mã máy: {auth.get_short_machine_id()}  ·  Bảo mật phiên: Windows DPAPI"
         )
         self._build_menu()
         self._switch_workspace(0)
 
     def _switch_workspace(self, idx: int):
+        self._active_ws_idx = idx
         self.workspace_stack.setCurrentIndex(idx)
         for i, b in enumerate(self._nav_buttons):
             if i == idx:
                 b.setStyleSheet(
-                    "QPushButton { background: #4f46e5; color: #ffffff; border: none; border-radius: 9px; "
-                    "text-align: left; padding-left: 14px; font-weight: bold; font-size: 13px; }"
+                    "QPushButton { background: #0d9488; color: #ffffff; border: none; border-radius: 8px; "
+                    "text-align: left; padding-left: 14px; font-weight: 700; font-size: 13px; }"
                 )
             else:
                 b.setStyleSheet(
-                    "QPushButton { background: transparent; color: #cbd5e1; border: none; border-radius: 9px; "
+                    "QPushButton { background: transparent; color: #a1a1aa; border: none; border-radius: 8px; "
                     "text-align: left; padding-left: 14px; font-weight: 600; font-size: 13px; }"
-                    "QPushButton:hover { background: #1e293b; color: #ffffff; }"
+                    "QPushButton:hover { background: #18181b; color: #f4f4f5; }"
                 )
 
     def _build_menu(self):
@@ -1373,14 +1400,11 @@ class MainWindow(QMainWindow):
         file_bar.setContentsMargins(12, 9, 12, 9)
         file_bar.setSpacing(8)
 
-        btn_browse = QPushButton("📂 Chọn Video")
-        btn_browse.setCursor(Qt.PointingHandCursor)
-        btn_browse.setMinimumHeight(36)
-        btn_browse.setStyleSheet(
-            "QPushButton { background-color: #4f46e5; color: white; font-weight: bold; padding: 0 16px; border-radius: 8px; border: none; }"
-            "QPushButton:hover { background-color: #4338ca; }"
-        )
-        btn_browse.clicked.connect(self._browse_video)
+        self.btn_browse_vid = QPushButton("📂 Chọn Video")
+        self.btn_browse_vid.setCursor(Qt.PointingHandCursor)
+        self.btn_browse_vid.setMinimumHeight(36)
+        self.btn_browse_vid.clicked.connect(self._browse_video)
+        btn_browse = self.btn_browse_vid
 
         self.ed_input = QLineEdit()
         self.ed_input.setMinimumHeight(36)
@@ -1423,15 +1447,25 @@ class MainWindow(QMainWindow):
         prev_v.setSpacing(7)
 
         prev_hdr = QHBoxLayout()
-        lbl_prev_t = QLabel("🎬 Khung hình & Vùng quét phụ đề")
-        lbl_prev_t.setStyleSheet("font-weight: 700; color: #0f172a; font-size: 13px; border: none;")
-        self.lbl_roi_info = QLabel("🎯 Khung quét: X 2%→98% · Y 72%→98%")
-        self.lbl_roi_info.setStyleSheet(
-            "background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
-        )
-        prev_hdr.addWidget(lbl_prev_t)
+        prev_hdr.setSpacing(6)
+        self.lbl_prev_t = QLabel("🎬 Khung hình & Vùng phụ đề")
+        self.lbl_roi_info = QLabel("🎯 X 2→98% · Y 72→98%")
+        self.btn_reset_roi = QPushButton("↺ Khung chuẩn")
+        self.btn_reset_roi.setToolTip("Đặt lại khung quét phụ đề về vùng mặc định bên dưới (hoặc nhấp đúp lên video)")
+        self.btn_reset_roi.setMinimumHeight(26)
+        self.btn_reset_roi.clicked.connect(self._reset_roi_box)
+
+        self.btn_test_blur = QPushButton("🔍 Thử xóa sub")
+        self.btn_test_blur.setEnabled(False)
+        self.btn_test_blur.setMinimumHeight(26)
+        self.btn_test_blur.setToolTip("Xem thử kết quả xóa phụ đề cũ ngay tại khung hình đang dừng")
+        self.btn_test_blur.clicked.connect(self._preview_blur_frame)
+
+        prev_hdr.addWidget(self.lbl_prev_t)
         prev_hdr.addStretch(1)
         prev_hdr.addWidget(self.lbl_roi_info)
+        prev_hdr.addWidget(self.btn_reset_roi)
+        prev_hdr.addWidget(self.btn_test_blur)
         prev_v.addLayout(prev_hdr)
 
         self.preview = PreviewLabel()
@@ -1439,32 +1473,23 @@ class MainWindow(QMainWindow):
         self.preview.roi_changed.connect(self._on_preview_roi_changed)
         prev_v.addWidget(self.preview, 1)
 
+        # Full-Width Video Timeline Scrub Bar (Zero Squishing!)
         scrub_row = QHBoxLayout()
-        scrub_row.setSpacing(6)
+        scrub_row.setContentsMargins(0, 2, 0, 2)
+        scrub_row.setSpacing(10)
         self.lbl_time = QLabel("00:00 / 00:00")
-        self.lbl_time.setStyleSheet("font-family: Consolas; font-size: 12px; font-weight: bold; color: #334155; border: none;")
+        self.lbl_time.setFixedHeight(22)
         self.slider_time = QSlider(Qt.Horizontal)
+        self.slider_time.setFixedHeight(22)
         self.slider_time.setRange(0, 1000)
         self.slider_time.setEnabled(False)
         self.slider_time.valueChanged.connect(self._on_scrub)
 
-        self.btn_reset_roi = QPushButton("↺ Khung chuẩn")
-        self.btn_reset_roi.setToolTip("Đặt lại khung quét phụ đề về vùng mặc định bên dưới (hoặc nhấp đúp lên video)")
-        self.btn_reset_roi.clicked.connect(self._reset_roi_box)
-
-        self.btn_test_blur = QPushButton("🔍 Thử xóa sub")
-        self.btn_test_blur.setEnabled(False)
-        self.btn_test_blur.setToolTip("Xem thử kết quả xóa phụ đề cũ ngay tại khung hình đang dừng")
-        self.btn_test_blur.clicked.connect(self._preview_blur_frame)
-
         scrub_row.addWidget(self.lbl_time)
         scrub_row.addWidget(self.slider_time, 1)
-        scrub_row.addWidget(self.btn_reset_roi)
-        scrub_row.addWidget(self.btn_test_blur)
         prev_v.addLayout(scrub_row)
 
-        self.lbl_meta = QLabel("Chưa nạp video — Kéo thả video vào khung đen hoặc bấm '📂 Chọn Video'")
-        self.lbl_meta.setStyleSheet("color: #64748b; font-size: 11.5px; border: none;")
+        self.lbl_meta = QLabel("Chưa nạp video — Kéo thả video vào khung xem trước hoặc bấm '📂 Chọn Video'")
         prev_v.addWidget(self.lbl_meta)
         left_layout.addWidget(prev_card, 5)
 
@@ -1482,11 +1507,10 @@ class MainWindow(QMainWindow):
         adv_dlg_v.addWidget(adv_inner, 1)
         adv_btn_r = QHBoxLayout()
         adv_btn_r.addStretch(1)
-        btn_close_adv = QPushButton("✅ Xong — Áp dụng thiết lập")
-        btn_close_adv.setCursor(Qt.PointingHandCursor)
-        btn_close_adv.setStyleSheet("background:#4f46e5; color:white; font-weight:bold; padding:8px 22px; border-radius:8px; border:none;")
-        btn_close_adv.clicked.connect(self._adv_dialog.accept)
-        adv_btn_r.addWidget(btn_close_adv)
+        self.btn_close_adv = QPushButton("✅ Xong — Áp dụng thiết lập")
+        self.btn_close_adv.setCursor(Qt.PointingHandCursor)
+        self.btn_close_adv.clicked.connect(self._adv_dialog.accept)
+        adv_btn_r.addWidget(self.btn_close_adv)
         adv_dlg_v.addLayout(adv_btn_r)
 
         splitter.addWidget(left_w)
@@ -1503,7 +1527,7 @@ class MainWindow(QMainWindow):
         right_top.setSpacing(6)
 
         pill_wrap = QFrame()
-        pill_wrap.setStyleSheet("QFrame { background: #f1f5f9; border-radius: 9px; border: 1px solid #e2e8f0; }")
+        pill_wrap.setObjectName("PillRail")
         pill_lay = QHBoxLayout(pill_wrap)
         pill_lay.setContentsMargins(3, 3, 3, 3)
         pill_lay.setSpacing(3)
@@ -1522,11 +1546,12 @@ class MainWindow(QMainWindow):
         pill_lay.addWidget(self.btn_view_log)
         right_top.addWidget(pill_wrap)
         right_top.addStretch(1)
+        right_layout.addLayout(right_top)
 
         self.w_tbl_tools = QWidget()
         tbl_btns = QHBoxLayout(self.w_tbl_tools)
         tbl_btns.setContentsMargins(0, 0, 0, 0)
-        tbl_btns.setSpacing(5)
+        tbl_btns.setSpacing(6)
 
         btn_add_row = QPushButton("➕ Dòng")
         btn_add_row.setToolTip("Chèn thêm 1 câu thoại mới vào cuối bảng")
@@ -1544,56 +1569,59 @@ class MainWindow(QMainWindow):
         btn_all_female.setToolTip("Đưa đồng loạt toàn bộ câu thoại trong bảng về 1 vai Nữ 1 duy nhất")
         btn_all_female.clicked.connect(lambda: self._bulk_set_role("NU_1"))
 
-        btn_save_proj = QPushButton("💾 Lưu")
+        btn_save_proj = QPushButton("💾 Lưu kịch bản")
         btn_save_proj.setToolTip("Lưu lại nội dung lời dịch và vai nhân vật đã chỉnh sửa")
         btn_save_proj.clicked.connect(self._save_edits)
 
-        for b_t in (btn_add_row, btn_del_row, btn_all_male, btn_all_female, btn_save_proj):
-            b_t.setMinimumHeight(30)
-            b_t.setStyleSheet(
-                "QPushButton { background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; border-radius: 7px; padding: 2px 9px; font-size: 11.5px; font-weight: 600; }"
-                "QPushButton:hover { background: #eef2ff; color: #4338ca; border-color: #a5b4fc; }"
-            )
-            tbl_btns.addWidget(b_t)
+        self._tbl_tool_btns = [btn_add_row, btn_del_row, btn_all_male, btn_all_female, btn_save_proj]
+        for b_t in self._tbl_tool_btns:
+            b_t.setMinimumHeight(28)
+        tbl_btns.addWidget(btn_add_row)
+        tbl_btns.addWidget(btn_del_row)
+        tbl_btns.addWidget(btn_all_male)
+        tbl_btns.addWidget(btn_all_female)
+        tbl_btns.addStretch(1)
+        tbl_btns.addWidget(btn_save_proj)
 
-        right_top.addWidget(self.w_tbl_tools)
-        right_layout.addLayout(right_top)
+        right_layout.addWidget(self.w_tbl_tools)
 
         self.right_stack = QStackedWidget()
 
-        # Page 0: Clean Full-Height Script & Character Table
+        # Page 0: Clean Full-Height Script & Character Table (Balanced Column Widths!)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
             "Bắt đầu", "Kết thúc", "Nhân vật / Giọng", "Lời gốc", "Bản dịch lồng tiếng"
         ])
-        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.verticalHeader().setVisible(False)
+        self.table.setWordWrap(True)
         hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 64)
+        self.table.setColumnWidth(1, 64)
         hdr.setSectionResizeMode(2, QHeaderView.Interactive)
-        self.table.setColumnWidth(2, 175)
+        self.table.setColumnWidth(2, 165)
         hdr.setSectionResizeMode(3, QHeaderView.Stretch)
         hdr.setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.setAlternatingRowColors(True)
         self.table.cellClicked.connect(self._jump_to_segment)
         self.right_stack.addWidget(self.table)
 
-        # Page 1: Clean Dark-Slate Console Log
+        # Page 1: Clean Obsidian Console Log
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setFont(QFont("Consolas", 9))
         self.txt_log.setMaximumBlockCount(1500)
-        self.txt_log.setStyleSheet(
-            "QPlainTextEdit { background-color: #0f172a; color: #e2e8f0; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; }"
-        )
         self.right_stack.addWidget(self.txt_log)
 
         right_layout.addWidget(self.right_stack, 1)
         self._switch_right_view(0)
 
         splitter.addWidget(right_card)
-        splitter.setSizes([560, 800])
+        splitter.setStretchFactor(0, 45)
+        splitter.setStretchFactor(1, 55)
+        splitter.setSizes([510, 620])
 
         # ── 3. Step-by-Step Visual Progress Tracker ─────────────────────
         self.prog_card = PipelineProgressCard()
@@ -1627,19 +1655,11 @@ class MainWindow(QMainWindow):
         self.btn_cancel = QPushButton("⏹ Dừng")
         self.btn_cancel.setMinimumHeight(40)
         self.btn_cancel.setEnabled(False)
-        self.btn_cancel.setStyleSheet(
-            "QPushButton:enabled { background-color: #fee2e2; color: #dc2626; font-weight: bold; border: 1px solid #fca5a5; padding: 0 16px; border-radius: 8px; }"
-        )
         self.btn_cancel.clicked.connect(self._cancel_worker)
 
         self.btn_both = QPushButton("⚡ BẮT ĐẦU DỊCH && LỒNG TIẾNG (A → Z)")
         self.btn_both.setMinimumHeight(42)
         self.btn_both.setCursor(Qt.PointingHandCursor)
-        self.btn_both.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; font-size: 13.5px; padding: 0 26px; border-radius: 9px; border: none; }"
-            "QPushButton:hover { background-color: #15803d; }"
-            "QPushButton:disabled { background-color: #94a3b8; color: #f1f5f9; }"
-        )
         self.btn_both.clicked.connect(lambda: self._start_worker("both"))
 
         act_row.addWidget(self.btn_open_out)
@@ -1648,14 +1668,18 @@ class MainWindow(QMainWindow):
         layout.addLayout(act_row)
 
     def _switch_right_view(self, idx: int):
+        self._active_right_idx = idx
         self.right_stack.setCurrentIndex(idx)
         self.w_tbl_tools.setVisible(idx == 0)
+        t = ui_theme.get_tokens(getattr(self, "_theme_mode", "light"))
         active_css = (
-            "QPushButton { background: #ffffff; color: #4f46e5; font-weight: bold; border: none; border-radius: 7px; padding: 4px 12px; font-size: 12px; }"
+            f"QPushButton {{ background: {t['bg_surface']}; color: {t['accent_tint_text']}; font-weight: 700; "
+            f"border: 1px solid {t['border_subtle']}; border-radius: 6px; padding: 4px 12px; font-size: 12px; }}"
         )
         idle_css = (
-            "QPushButton { background: transparent; color: #64748b; font-weight: 600; border: none; border-radius: 7px; padding: 4px 12px; font-size: 12px; }"
-            "QPushButton:hover { color: #0f172a; }"
+            f"QPushButton {{ background: transparent; color: {t['text_secondary']}; font-weight: 600; "
+            f"border: none; border-radius: 6px; padding: 4px 12px; font-size: 12px; }}"
+            f"QPushButton:hover {{ color: {t['text_primary']}; }}"
         )
         self.btn_view_script.setStyleSheet(active_css if idx == 0 else idle_css)
         self.btn_view_log.setStyleSheet(active_css if idx == 1 else idle_css)
@@ -1669,24 +1693,30 @@ class MainWindow(QMainWindow):
         r_lang = QHBoxLayout()
         r_lang.setSpacing(6)
         self.cb_src = QComboBox()
+        self.cb_src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_src.setMinimumContentsLength(8)
         self.cb_src.addItem("🌐 Nguồn: Tự động", "auto")
         for code, lang in LANGUAGES.items():
             self.cb_src.addItem(f"Nguồn: {lang.name}", code)
 
         self.cb_tgt = QComboBox()
+        self.cb_tgt.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_tgt.setMinimumContentsLength(8)
         for code, lang in LANGUAGES.items():
             self.cb_tgt.addItem(f"Đích: {lang.name}", code)
         self.cb_tgt.setCurrentIndex(list(LANGUAGES.keys()).index("vi"))
         self.cb_tgt.currentIndexChanged.connect(self._on_target_lang_changed)
 
         self.cb_process_mode = QComboBox()
+        self.cb_process_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_process_mode.setMinimumContentsLength(10)
         self.cb_process_mode.addItem("🎬 Lồng tiếng + Phụ đề", "dub_audio")
         self.cb_process_mode.addItem("📝 Chỉ dịch phụ đề chữ (OCR)", "ocr_sub_only")
         self.cb_process_mode.addItem("🎙 Quét chữ OCR ➜ Lồng tiếng", "ocr_sub_dub")
         self.cb_process_mode.currentIndexChanged.connect(self._sync_process_mode_ui)
 
         lbl_arr = QLabel("➔")
-        lbl_arr.setStyleSheet("color: #6366f1; font-weight: bold; border: none;")
+        lbl_arr.setStyleSheet("color: #0d9488; font-weight: bold; border: none; background: transparent;")
         r_lang.addWidget(self.cb_src, 3)
         r_lang.addWidget(lbl_arr)
         r_lang.addWidget(self.cb_tgt, 3)
@@ -1714,6 +1744,8 @@ class MainWindow(QMainWindow):
         r_role = QHBoxLayout()
         r_role.setSpacing(6)
         self.cb_tts_engine = QComboBox()
+        self.cb_tts_engine.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_tts_engine.setMinimumContentsLength(10)
         self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
         self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
         if not omnivoice_tts.is_omnivoice_available():
@@ -1721,6 +1753,8 @@ class MainWindow(QMainWindow):
         self.cb_tts_engine.currentIndexChanged.connect(self._sync_tts_engine_ui)
 
         self.cb_diarize_mode = QComboBox()
+        self.cb_diarize_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_diarize_mode.setMinimumContentsLength(12)
         self.cb_diarize_mode.setToolTip(
             "Chọn chế độ nhận diện nhân vật Đa giác quan (ONNX CAM++ Vân tay giọng + SCRFD Khẩu hình mặt + Tuổi):\n"
             "• Đa nhân vật mượt mà: Tự tách Nam trẻ / Trung niên / Ông lão / Nữ trẻ / Bà lão / Trẻ em khớp hình & tiếng.\n"
@@ -1737,7 +1771,7 @@ class MainWindow(QMainWindow):
         r_role.addWidget(self.cb_diarize_mode, 5)
         tts_sec_v.addLayout(r_role)
 
-        # Row 3: Active Voice Picker + Speed Control (0.70x..1.50x) + Preview + Mic
+        # Row 3: Full-Width Voice Picker + Voice Recorder (Zero Squishing!)
         r_voice_main = QHBoxLayout()
         r_voice_main.setSpacing(6)
 
@@ -1746,16 +1780,15 @@ class MainWindow(QMainWindow):
         omni_h.setContentsMargins(0, 0, 0, 0)
         omni_h.setSpacing(6)
         self.cb_omni_preset = QComboBox()
+        self.cb_omni_preset.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_omni_preset.setMinimumContentsLength(14)
+        self.cb_omni_preset.setMinimumWidth(200)
         self._refresh_omni_presets_combo()
         self.cb_omni_preset.currentIndexChanged.connect(self._sync_tts_engine_ui)
 
         self.btn_rec_my_voice = QPushButton("🎙 Thu giọng")
         self.btn_rec_my_voice.setCursor(Qt.PointingHandCursor)
         self.btn_rec_my_voice.setToolTip("Thu giọng cá nhân 10 giây qua Micro để lồng tiếng sang Tiếng Việt & 600+ ngoại ngữ")
-        self.btn_rec_my_voice.setStyleSheet(
-            "QPushButton { background: #fef2f2; color: #dc2626; font-weight: bold; border: 1px solid #fecaca; padding: 5px 9px; border-radius: 7px; }"
-            "QPushButton:hover { background: #fee2e2; }"
-        )
         self.btn_rec_my_voice.clicked.connect(self._open_voice_recorder_dialog)
         omni_h.addWidget(self.cb_omni_preset, 1)
         omni_h.addWidget(self.btn_rec_my_voice)
@@ -1765,6 +1798,7 @@ class MainWindow(QMainWindow):
         edge_h.setContentsMargins(0, 0, 0, 0)
         edge_h.setSpacing(6)
         self.cb_voice_pick = QComboBox()
+        self.cb_voice_pick.setMinimumWidth(260)
         self.cb_voice_pick.setToolTip(
             "Chọn giọng mẫu để Nghe thử hoặc khóa cố định toàn video khi chọn '🎯 Dùng cố định giọng đang chọn'"
         )
@@ -1775,6 +1809,53 @@ class MainWindow(QMainWindow):
         self.cb_voice_mode.addItem("Auto Character", "auto_character")
         self.cb_voice_mode.addItem("Custom", "custom")
         self.cb_voice_mode.setVisible(False)
+
+        r_voice_main.addWidget(self.w_omni_box, 1)
+        r_voice_main.addWidget(self.w_edge_box, 1)
+        tts_sec_v.addLayout(r_voice_main)
+
+        self.w_omni_ref_row = QWidget()
+        ref_h = QHBoxLayout(self.w_omni_ref_row)
+        ref_h.setContentsMargins(0, 0, 0, 0)
+        ref_h.setSpacing(6)
+        self.ed_omni_ref = QLineEdit()
+        self.ed_omni_ref.setPlaceholderText("Chọn file giọng mẫu rõ ràng dài 3–10 giây (.wav, .mp3, .m4a)...")
+        btn_pick_ref = QPushButton("📂 Chọn mẫu...")
+        btn_pick_ref.clicked.connect(self._browse_omni_ref)
+        ref_h.addWidget(self.ed_omni_ref, 1)
+        ref_h.addWidget(btn_pick_ref)
+        tts_sec_v.addWidget(self.w_omni_ref_row)
+
+        # Row 4: Original Audio Mix + Ducking % + Reading Speed (0.70x..1.50x) + Live Preview
+        r_audio_mix = QHBoxLayout()
+        r_audio_mix.setSpacing(6)
+        self.cb_audio_mix = QComboBox()
+        self.cb_audio_mix.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_audio_mix.setMinimumContentsLength(12)
+        self.cb_audio_mix.setMinimumWidth(170)
+        self.cb_audio_mix.setToolTip(
+            "Chọn cách xử lý tiếng gốc của phim khi lồng tiếng:\n"
+            "• Tách giọng (Mặc định): AI chỉ tách bỏ giọng nói gốc, GIỮ NGUYÊN 100% nhạc nền & tiếng động hiệu ứng.\n"
+            "• Thuyết minh (Giữ cả thoại & âm gốc nhỏ): Giữ nguyên cả tiếng diễn viên nói lẫn âm thanh phim gốc nhưng tự động hạ nhỏ xuống dưới giọng lồng mới (và tự nâng lại ở đoạn không lời).\n"
+            "• Nhạc & tiếng động 100% + Thoại gốc nhỏ: Vừa tách giữ nguyên nhạc/tiếng động 100%, vừa giữ thêm tiếng thoại gốc nhỏ lót nền.\n"
+            "• Tắt toàn bộ tiếng gốc: Xóa 100% âm thanh gốc, chỉ phát giọng lồng tiếng mới."
+        )
+        self.cb_audio_mix.addItem("🎵 Âm gốc: Tách giọng — Giữ nhạc & SFX", "clean_bgm")
+        self.cb_audio_mix.addItem("🎙 Âm gốc: Giữ thoại & âm phim nhỏ (Thuyết minh)", "voiceover_duck")
+        self.cb_audio_mix.addItem("🎭 Âm gốc: Nhạc/SFX 100% + Thoại gốc nhỏ", "sep_blend")
+        self.cb_audio_mix.addItem("🔇 Âm gốc: Tắt toàn bộ tiếng gốc", "dub_only")
+        self.cb_audio_mix.currentIndexChanged.connect(self._sync_audio_mix_ui)
+
+        self.sp_orig_duck_pct = QSpinBox()
+        self.sp_orig_duck_pct.setRange(5, 75)
+        self.sp_orig_duck_pct.setSingleStep(5)
+        self.sp_orig_duck_pct.setPrefix("Gốc ")
+        self.sp_orig_duck_pct.setSuffix("%")
+        self.sp_orig_duck_pct.setValue(22)
+        self.sp_orig_duck_pct.setToolTip(
+            "Mức âm lượng của tiếng thoại & âm phim gốc lót nhỏ bên dưới giọng lồng tiếng (khuyên dùng 18% – 28%)"
+        )
+        self.sp_orig_duck_pct.valueChanged.connect(self._on_quick_duck_pct_changed)
 
         self.sp_speech_speed = QDoubleSpinBox()
         self.sp_speech_speed.setRange(0.70, 1.50)
@@ -1792,63 +1873,13 @@ class MainWindow(QMainWindow):
 
         self.btn_preview_omni = QPushButton("🔊 Nghe thử")
         self.btn_preview_omni.setCursor(Qt.PointingHandCursor)
-        self.btn_preview_omni.setStyleSheet(
-            "QPushButton { background: #eff6ff; color: #1d4ed8; font-weight: bold; border: 1px solid #bfdbfe; padding: 5px 11px; border-radius: 7px; }"
-            "QPushButton:hover { background: #dbeafe; }"
-        )
         self.btn_preview_omni.clicked.connect(self._play_voice_preview)
         self.btn_preview_voice = self.btn_preview_omni
 
-        r_voice_main.addWidget(self.w_omni_box, 1)
-        r_voice_main.addWidget(self.w_edge_box, 1)
-        r_voice_main.addWidget(self.sp_speech_speed)
-        r_voice_main.addWidget(self.btn_preview_omni)
-        tts_sec_v.addLayout(r_voice_main)
-
-        self.w_omni_ref_row = QWidget()
-        ref_h = QHBoxLayout(self.w_omni_ref_row)
-        ref_h.setContentsMargins(0, 0, 0, 0)
-        ref_h.setSpacing(6)
-        self.ed_omni_ref = QLineEdit()
-        self.ed_omni_ref.setPlaceholderText("Chọn file giọng mẫu rõ ràng dài 3–10 giây (.wav, .mp3, .m4a)...")
-        btn_pick_ref = QPushButton("📂 Chọn mẫu...")
-        btn_pick_ref.clicked.connect(self._browse_omni_ref)
-        ref_h.addWidget(self.ed_omni_ref, 1)
-        ref_h.addWidget(btn_pick_ref)
-        tts_sec_v.addWidget(self.w_omni_ref_row)
-
-        # Row 3.5: Original Audio & Voice-Over Ducking Control (1-Click TV Thuyết Minh or Clean BGM!)
-        r_audio_mix = QHBoxLayout()
-        r_audio_mix.setSpacing(6)
-        self.cb_audio_mix = QComboBox()
-        self.cb_audio_mix.setToolTip(
-            "Chọn cách xử lý tiếng gốc của phim khi lồng tiếng:\n"
-            "• Tách giọng (Mặc định): AI chỉ tách bỏ giọng nói gốc, GIỮ NGUYÊN 100% nhạc nền & tiếng động hiệu ứng.\n"
-            "• Thuyết minh (Giữ cả thoại & âm gốc nhỏ): Giữ nguyên cả tiếng diễn viên nói lẫn âm thanh phim gốc nhưng tự động hạ nhỏ xuống dưới giọng lồng mới (và tự nâng lại ở đoạn không lời).\n"
-            "• Nhạc & tiếng động 100% + Thoại gốc nhỏ: Vừa tách giữ nguyên nhạc/tiếng động 100%, vừa giữ thêm tiếng thoại gốc nhỏ lót nền.\n"
-            "• Tắt toàn bộ tiếng gốc: Xóa 100% âm thanh gốc, chỉ phát giọng lồng tiếng mới."
-        )
-        self.cb_audio_mix.addItem("🎵 Âm gốc: Tách giọng — Giữ nhạc & tiếng động (Xóa thoại gốc)", "clean_bgm")
-        self.cb_audio_mix.addItem("🎙 Âm gốc: Giữ cả thoại & âm phim nhỏ nền dưới (Thuyết minh)", "voiceover_duck")
-        self.cb_audio_mix.addItem("🎭 Âm gốc: Nhạc & tiếng động 100% + Thoại gốc nhỏ", "sep_blend")
-        self.cb_audio_mix.addItem("🔇 Âm gốc: Tắt toàn bộ tiếng gốc (Chỉ giữ giọng mới)", "dub_only")
-        self.cb_audio_mix.currentIndexChanged.connect(self._sync_audio_mix_ui)
-
-        self.sp_orig_duck_pct = QSpinBox()
-        self.sp_orig_duck_pct.setRange(5, 75)
-        self.sp_orig_duck_pct.setSingleStep(5)
-        self.sp_orig_duck_pct.setPrefix("Âm gốc: ")
-        self.sp_orig_duck_pct.setSuffix("%")
-        self.sp_orig_duck_pct.setValue(22)
-        self.sp_orig_duck_pct.setToolTip(
-            "Mức âm lượng của tiếng thoại & âm phim gốc lót nhỏ bên dưới giọng lồng tiếng:\n"
-            "• 15% – 25%: Chuẩn Thuyết minh phim (nghe rõ cảm xúc gốc nhưng không lấn giọng lồng)\n"
-            "• 30% – 45%: Nghe rõ hơn tiếng diễn viên gốc bên dưới"
-        )
-        self.sp_orig_duck_pct.valueChanged.connect(self._on_quick_duck_pct_changed)
-
         r_audio_mix.addWidget(self.cb_audio_mix, 1)
         r_audio_mix.addWidget(self.sp_orig_duck_pct)
+        r_audio_mix.addWidget(self.sp_speech_speed)
+        r_audio_mix.addWidget(self.btn_preview_omni)
         tts_sec_v.addLayout(r_audio_mix)
 
         # Keep hidden chk_demucs synced for backward compatibility
@@ -1858,7 +1889,7 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(self.w_tts_section)
 
-        # Row 4: Clean Footer Bar (Old Sub Erase + New Sub Style + Pro Settings Button)
+        # Row 5: Clean Footer Bar (Old Sub Erase + New Sub Style + Pro Settings Button)
         sub_quick = QHBoxLayout()
         sub_quick.setSpacing(8)
 
@@ -1873,19 +1904,15 @@ class MainWindow(QMainWindow):
         self.cb_sub_style_mode.addItem("🎤 Karaoke", "karaoke")
         self.cb_sub_style_mode.addItem("🌐 Song ngữ", "bilingual")
 
-        btn_open_adv = QPushButton("⚙ Nâng cao && Re-up")
-        btn_open_adv.setCursor(Qt.PointingHandCursor)
-        btn_open_adv.setToolTip("Mở cài đặt Văn phong dịch, Khung Re-up 9:16 + Logo, AI Offline Qwen/Ollama & Đường dẫn lưu")
-        btn_open_adv.setStyleSheet(
-            "QPushButton { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; font-weight:bold; padding:5px 11px; border-radius:7px; }"
-            "QPushButton:hover { background:#e0e7ff; }"
-        )
-        btn_open_adv.clicked.connect(self._adv_dialog_open)
+        self.btn_open_adv = QPushButton("⚙ Nâng cao && Re-up")
+        self.btn_open_adv.setCursor(Qt.PointingHandCursor)
+        self.btn_open_adv.setToolTip("Mở cài đặt Văn phong dịch, Khung Re-up 9:16 + Logo, AI Offline Qwen/Ollama & Đường dẫn lưu")
+        self.btn_open_adv.clicked.connect(self._adv_dialog_open)
 
         sub_quick.addWidget(self.chk_blur)
         sub_quick.addWidget(self.chk_burn)
         sub_quick.addWidget(self.cb_sub_style_mode, 1)
-        sub_quick.addWidget(btn_open_adv)
+        sub_quick.addWidget(self.btn_open_adv)
         lay.addLayout(sub_quick)
 
     def _build_advanced_settings(self, parent: QWidget):
@@ -2105,16 +2132,23 @@ class MainWindow(QMainWindow):
         mdl_row.addWidget(self.chk_gpu)
         form.addRow("Mô hình Offline:", mdl_row)
 
-    # ------------------------------------------------------------------ Tab 2: Batch Queue
+    # ------------------------------------------------------------------ Tab 2: Batch Queue (Clean 2-Row Header Card)
     def _build_batch_tab(self, parent: QWidget):
         layout = QVBoxLayout(parent)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        top_card = QFrame()
+        top_card.setObjectName("HeaderBar")
+        tc_v = QVBoxLayout(top_card)
+        tc_v.setContentsMargins(14, 10, 14, 10)
+        tc_v.setSpacing(8)
 
         bar = QHBoxLayout()
-        btn_add_files = QPushButton("➕ Thêm nhiều video...")
-        btn_add_files.setStyleSheet("font-weight: bold;")
-        btn_add_files.clicked.connect(self._batch_add_files)
+        bar.setSpacing(8)
+        self.btn_batch_add = QPushButton("➕ Thêm nhiều video...")
+        self.btn_batch_add.setCursor(Qt.PointingHandCursor)
+        self.btn_batch_add.clicked.connect(self._batch_add_files)
 
         btn_add_folder = QPushButton("📁 Quét cả thư mục...")
         btn_add_folder.clicked.connect(self._batch_add_folder)
@@ -2125,25 +2159,31 @@ class MainWindow(QMainWindow):
         btn_clear = QPushButton("🧹 Xóa danh sách")
         btn_clear.clicked.connect(self._batch_clear)
 
-        bar.addWidget(btn_add_files)
+        bar.addWidget(self.btn_batch_add)
         bar.addWidget(btn_add_folder)
         bar.addWidget(btn_del_item)
         bar.addWidget(btn_clear)
-        bar.addSpacing(14)
+        bar.addStretch(1)
+        tc_v.addLayout(bar)
 
-        bar.addWidget(QLabel("Thư mục lưu kết quả:"))
+        bar2 = QHBoxLayout()
+        bar2.setSpacing(8)
+        bar2.addWidget(QLabel("Thư mục lưu kết quả:"))
         self.ed_batch_out = QLineEdit()
-        self.ed_batch_out.setPlaceholderText("Để trống = Lưu ngay cạnh từng file video gốc")
-        btn_browse_batch_out = QPushButton("Chọn thư mục...")
+        self.ed_batch_out.setMinimumWidth(260)
+        self.ed_batch_out.setPlaceholderText("Để trống = Tự động lưu ngay cạnh từng tệp video gốc")
+        btn_browse_batch_out = QPushButton("📂 Chọn thư mục...")
         btn_browse_batch_out.clicked.connect(self._batch_browse_out_dir)
-        bar.addWidget(self.ed_batch_out, 1)
-        bar.addWidget(btn_browse_batch_out)
-        layout.addLayout(bar)
+        bar2.addWidget(self.ed_batch_out, 1)
+        bar2.addWidget(btn_browse_batch_out)
+        tc_v.addLayout(bar2)
+        layout.addWidget(top_card)
 
         self.batch_table = BatchTableWidget(0, 6)
         self.batch_table.setHorizontalHeaderLabels([
             "#", "Tên video", "Thời lượng", "Bước hiện tại", "Tiến trình file", "Đường dẫn gốc"
         ])
+        self.batch_table.verticalHeader().setVisible(False)
         b_hdr = self.batch_table.horizontalHeader()
         b_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         b_hdr.setSectionResizeMode(1, QHeaderView.Interactive)
@@ -2169,12 +2209,10 @@ class MainWindow(QMainWindow):
         b_card = QFrame()
         b_card.setObjectName("ProgressCard")
         bc_lay = QVBoxLayout(b_card)
-        bc_lay.setContentsMargins(14, 8, 14, 8)
+        bc_lay.setContentsMargins(14, 10, 14, 10)
         top_b = QHBoxLayout()
         self.lbl_batch_status = QLabel("Danh sách trống · Thêm hoặc kéo thả nhiều video vào bảng trên")
-        self.lbl_batch_status.setStyleSheet("font-weight: bold; color: #111827;")
         self.lbl_batch_pct = QLabel("0%")
-        self.lbl_batch_pct.setStyleSheet("font-weight: bold; font-size: 14px; color: #16a34a;")
         top_b.addWidget(self.lbl_batch_status)
         top_b.addStretch(1)
         top_b.addWidget(self.lbl_batch_pct)
@@ -2184,30 +2222,23 @@ class MainWindow(QMainWindow):
         self.progress_batch.setRange(0, 1000)
         self.progress_batch.setValue(0)
         self.progress_batch.setTextVisible(False)
-        self.progress_batch.setFixedHeight(10)
-        self.progress_batch.setStyleSheet(
-            "QProgressBar { background-color: #e5e7eb; border: none; border-radius: 5px; }"
-            "QProgressBar::chunk { background-color: #16a34a; border-radius: 5px; }"
-        )
+        self.progress_batch.setFixedHeight(8)
         bc_lay.addWidget(self.progress_batch)
         layout.addWidget(b_card)
 
         b_act_layout = QHBoxLayout()
         self.btn_batch_start = QPushButton("▶ BẮT ĐẦU CHẠY TOÀN BỘ DANH SÁCH")
+        self.btn_batch_start.setMinimumHeight(40)
         self.btn_batch_start.setCursor(Qt.PointingHandCursor)
-        self.btn_batch_start.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; font-size: 13px; padding: 10px 24px; border-radius: 6px; }"
-            "QPushButton:hover { background-color: #15803d; }"
-            "QPushButton:disabled { background-color: #9ca3af; }"
-        )
         self.btn_batch_start.clicked.connect(self._batch_start)
 
         self.btn_batch_stop = QPushButton("⏹ Dừng danh sách")
+        self.btn_batch_stop.setMinimumHeight(40)
         self.btn_batch_stop.setEnabled(False)
-        self.btn_batch_stop.setStyleSheet("padding: 10px 20px; font-weight: bold;")
         self.btn_batch_stop.clicked.connect(self._batch_cancel)
 
         btn_open_batch_dir = QPushButton("📁 Mở thư mục kết quả")
+        btn_open_batch_dir.setMinimumHeight(40)
         btn_open_batch_dir.clicked.connect(self._batch_open_output_dir)
 
         b_act_layout.addWidget(self.btn_batch_start)
@@ -2216,98 +2247,71 @@ class MainWindow(QMainWindow):
         b_act_layout.addWidget(btn_open_batch_dir)
         layout.addLayout(b_act_layout)
 
-    # ------------------------------------------------------------------ Theme & Styling (Studio v3.3 Clean Design System)
+    # ------------------------------------------------------------------ Theme & Styling (Google Stitch Zinc + Teal Dual-Mode System)
+    def _toggle_theme_mode(self):
+        new_mode = "dark" if getattr(self, "_theme_mode", "light") == "light" else "light"
+        self._theme_mode = new_mode
+        ui_theme.save_theme_mode(new_mode)
+        self._apply_theme()
+
     def _apply_theme(self):
-        self.setStyleSheet(
-            """
-            QMainWindow { background-color: #f4f7fb; }
-            QWidget { font-family: 'Segoe UI', Arial; font-size: 13px; color: #1e293b; }
-            QFrame#SidebarRail { background-color: #0f172a; border-right: 1px solid #1e293b; }
-            QFrame#StudioCard, QFrame#HeaderBar {
-                background-color: #ffffff;
-                border: 1px solid #e2e8f0;
-                border-radius: 12px;
-            }
-            QFrame#ProgressCard {
-                background-color: #ffffff;
-                border: 1px solid #c7d2fe;
-                border-radius: 12px;
-            }
-            QGroupBox {
-                background-color: #ffffff;
-                font-weight: bold;
-                border: 1px solid #e2e8f0;
-                border-radius: 12px;
-                margin-top: 10px;
-                padding-top: 12px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 14px;
-                padding: 0 6px;
-                color: #0f172a;
-                font-size: 13px;
-            }
-            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
-                background-color: #ffffff;
-                border: 1px solid #cbd5e1;
-                border-radius: 8px;
-                padding: 5px 10px;
-                min-height: 22px;
-                color: #0f172a;
-            }
-            QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
-                border-color: #94a3b8;
-            }
-            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                border: 1.5px solid #4f46e5;
-                background-color: #ffffff;
-            }
-            QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
-                background-color: #f1f5f9;
-                color: #94a3b8;
-            }
-            QCheckBox {
-                spacing: 6px;
-                color: #334155;
-                font-weight: 600;
-            }
-            QPushButton {
-                background-color: #ffffff;
-                border: 1px solid #cbd5e1;
-                padding: 6px 13px;
-                border-radius: 8px;
-                color: #1e293b;
-                font-weight: 600;
-            }
-            QPushButton:hover { background-color: #f8fafc; border-color: #94a3b8; }
-            QTableWidget {
-                background-color: #ffffff;
-                alternate-background-color: #f8fafc;
-                border: 1px solid #e2e8f0;
-                border-radius: 10px;
-                gridline-color: #f1f5f9;
-                selection-background-color: #eef2ff;
-                selection-color: #1e1b4b;
-            }
-            QHeaderView::section {
-                background-color: #f8fafc;
-                font-weight: 700;
-                color: #334155;
-                border: none;
-                border-bottom: 1px solid #e2e8f0;
-                padding: 8px 6px;
-            }
-            QScrollBar:vertical {
-                background: #f8fafc; width: 9px; margin: 2px; border-radius: 4px;
-            }
-            QScrollBar::handle:vertical {
-                background: #cbd5e1; min-height: 24px; border-radius: 4px;
-            }
-            QScrollBar::handle:vertical:hover { background: #94a3b8; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-            """
+        mode = getattr(self, "_theme_mode", "light")
+        t = ui_theme.get_tokens(mode)
+        self.setStyleSheet(ui_theme.build_app_stylesheet(mode))
+        self._adv_dialog.setStyleSheet(ui_theme.build_app_stylesheet(mode))
+
+        if hasattr(self, "btn_theme_toggle"):
+            self.btn_theme_toggle.setText("☀ Chế độ Sáng Studio" if mode == "dark" else "🌙 Chế độ Tối Studio")
+
+        # Tab 1 Primary / Tonal / Subtle Hierarchy
+        self.btn_browse_vid.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=12.5, pad="0 16px"))
+        self.lbl_prev_t.setStyleSheet(f"font-weight: 700; color: {t['text_primary']}; font-size: 13px; border: none; background: transparent;")
+        self.lbl_roi_info.setStyleSheet(
+            f"background: {t['accent_tint']}; color: {t['accent_tint_text']}; border: 1px solid {t['accent_tint_border']}; "
+            f"border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
         )
+        self.btn_reset_roi.setStyleSheet(ui_theme.btn_subtle_css(mode, font_px=11, pad="2px 9px"))
+        self.btn_test_blur.setStyleSheet(ui_theme.btn_subtle_css(mode, font_px=11, pad="2px 9px"))
+        self.lbl_time.setStyleSheet(f"font-family: 'Cascadia Mono', Consolas; font-size: 12px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
+        self.lbl_meta.setStyleSheet(f"color: {t['text_muted']}; font-size: 11.5px; border: none; background: transparent;")
+
+        self.btn_rec_my_voice.setStyleSheet(ui_theme.btn_danger_css(mode, font_px=12, pad="5px 10px"))
+        self.btn_preview_omni.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12, pad="5px 12px"))
+        self.btn_open_adv.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12, pad="5px 12px"))
+        self.btn_close_adv.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=12.5, pad="8px 22px"))
+
+        for b_t in getattr(self, "_tbl_tool_btns", []):
+            b_t.setStyleSheet(ui_theme.btn_subtle_css(mode, font_px=11.5, pad="2px 9px"))
+
+        self.txt_log.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {t['console_bg']}; color: {t['console_fg']}; "
+            f"border: 1px solid {t['console_border']}; border-radius: 8px; padding: 10px; }}"
+        )
+        self.btn_analyze.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12.5, pad="0 16px"))
+        self.btn_cancel.setStyleSheet(ui_theme.btn_danger_css(mode, font_px=12.5, pad="0 16px"))
+        self.btn_both.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13.5, pad="0 26px"))
+        self.lbl_ocr_mode_tip.setStyleSheet(
+            f"background: {t['accent_tint']}; color: {t['accent_tint_text']}; border: 1px solid {t['accent_tint_border']}; "
+            f"border-radius: 7px; padding: 5px 8px; font-size: 11.5px;"
+        )
+
+        # Tab 5 Batch Controls
+        self.btn_batch_add.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12, pad="6px 14px"))
+        self.lbl_batch_status.setStyleSheet(f"font-weight: 700; color: {t['text_primary']}; border: none; background: transparent;")
+        self.lbl_batch_pct.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {t['accent_tint_text']}; font-family: 'Cascadia Mono', Consolas; border: none; background: transparent;")
+        self.btn_batch_start.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13, pad="0 24px"))
+        self.btn_batch_stop.setStyleSheet(ui_theme.btn_danger_css(mode, font_px=12.5, pad="0 18px"))
+        self.txt_batch_log.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {t['console_bg']}; color: {t['console_fg']}; "
+            f"border: 1px solid {t['console_border']}; border-radius: 8px; padding: 8px; }}"
+        )
+
+        # Sync child Studio tabs & active pills
+        self.prog_card.refresh_theme(mode)
+        self._switch_right_view(getattr(self, "_active_right_idx", 0))
+        self.tab_downloader.apply_theme(mode)
+        self.tab_content.apply_theme(mode)
+        self.tab_social.apply_theme(mode)
 
     # ------------------------------------------------------------------ Voice Catalog & Live Preview
     def _on_target_lang_changed(self):
@@ -2876,7 +2880,6 @@ class MainWindow(QMainWindow):
         self.table.setCellWidget(r, 2, cb)
 
         it_src = QTableWidgetItem(seg.get("text", ""))
-        it_src.setBackground(QColor("#f9fafb"))
         self.table.setItem(r, 3, it_src)
         self.table.setItem(r, 4, QTableWidgetItem(seg.get("translation", "")))
 

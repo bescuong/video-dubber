@@ -1,7 +1,7 @@
 {
-  "version": "3.4.0",
+  "version": "3.5.0",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản nâng cấp lớn v3.4.0 — Đạo Diễn Phân Vai Đa Giác Quan ONNX Siêu Nhẹ (Nam · Nữ · Trẻ Em · Trung Niên · Ông Lão · Bà Lão):\n- Tích hợp Combo 5 Mô Hình ONNX Siêu Nhẹ (`dubber/neural_casting.py` + `dubber/gender.py`, chạy thuần CPU ~0 MB VRAM):\n  1. `pyannote-segmentation-3.0 INT8` (1.5 MB) + Tách câu theo từ (`word_timestamps`): tự động cắt đôi câu hỏi-đáp nhanh của 2 người nói sát nhau.\n  2. `3D-Speaker CAM++` (27 MB, 192 chiều): khóa cứng vân tay thanh quản từng nhân vật xuyên suốt bộ phim.\n  3. `ECAPA-TDNN Q8` (15 MB): nhận diện giới tính bằng cấu trúc ống thanh đạo (không còn nhầm Bà lão giọng trầm sang Nam).\n  4. `InsightFace SCRFD` (2.4 MB) + Theo dõi khẩu hình môi + `GenderAge` (1.3 MB): nhìn trực tiếp khuôn mặt đang cử động miệng trên khung hình để chấm tuổi thật (`0..100`) & giới tính.\n  5. Sinh trắc học lão hóa thanh quản + Ngữ cảnh xưng hô (`Ông/Bà/Cháu/Bố/Mẹ`).\n- Mở rộng hệ thống lồng tiếng khớp 7 nhóm lứa tuổi (`🧒 Trẻ em`, `👨 Nam trẻ`, `🧔 Nam trung niên`, `👴 Ông lão`, `👩 Nữ trẻ`, `👩‍💼 Nữ trung niên`, `👵 Bà lão`) đồng bộ trên cả OmniVoice AI, Edge Neural TTS (biến đổi âm sắc thanh quản địa phương không lỗi mạng) và AI dịch kịch bản.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.4.0/VideoDubber_HotPatch_v3.4.0.zip",
-  "sha256": "2fe897fe23ba7100b329fbf8aa8fb4cf6477de41929e7c0f47b68b5c774efc07"
+  "notes": "Bản nâng cấp Giao diện v3.5.0 — Ứng dụng chuẩn Google Stitch Semantic Design System (DESIGN.md + taste-design):\n- Hệ thống thiết kế thống nhất Zinc + 1 màu nhấn Studio Teal (`DESIGN.md`, `dubber/ui_theme.py`), loại bỏ hoàn toàn kiểu nút cầu vồng rối mắt và khung điều khiển Windows cũ kỹ bằng icon vector SVG sắc nét (mũi tên dropdown, nút tăng/giảm, ô tích chọn, thanh tua video).\n- Thêm nút chuyển tức thì **🌙 Chế độ Tối Studio ⇄ ☀ Chế độ Sáng Studio** ngay trên thanh điều hướng trái (tự động ghi nhớ).\n- Khắc phục triệt để 6 lỗi bố cục thực tế trên cả 5 màn hình: thanh tua video rộng hết cỡ, ô chọn kiểu giọng rộng thoáng không bị bóp ngắn, bảng kịch bản cân đối cột lời gốc/lời dịch, thanh lọc từ khóa Săn Xu Hướng & thư mục Chạy Hàng Loạt thoáng rộng, 6 thẻ Kho Công Cụ AI đồng bộ chuẩn phòng thu.",
+  "hotpatch_url": "",
+  "sha256": ""
 }
