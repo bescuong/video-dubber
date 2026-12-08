@@ -2,6 +2,6 @@
   "version": "3.5.0",
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp Giao diện v3.5.0 — Ứng dụng chuẩn Google Stitch Semantic Design System (DESIGN.md + taste-design):\n- Hệ thống thiết kế thống nhất Zinc + 1 màu nhấn Studio Teal (`DESIGN.md`, `dubber/ui_theme.py`), loại bỏ hoàn toàn kiểu nút cầu vồng rối mắt và khung điều khiển Windows cũ kỹ bằng icon vector SVG sắc nét (mũi tên dropdown, nút tăng/giảm, ô tích chọn, thanh tua video).\n- Thêm nút chuyển tức thì **🌙 Chế độ Tối Studio ⇄ ☀ Chế độ Sáng Studio** ngay trên thanh điều hướng trái (tự động ghi nhớ).\n- Khắc phục triệt để 6 lỗi bố cục thực tế trên cả 5 màn hình: thanh tua video rộng hết cỡ, ô chọn kiểu giọng rộng thoáng không bị bóp ngắn, bảng kịch bản cân đối cột lời gốc/lời dịch, thanh lọc từ khóa Săn Xu Hướng & thư mục Chạy Hàng Loạt thoáng rộng, 6 thẻ Kho Công Cụ AI đồng bộ chuẩn phòng thu.",
-  "hotpatch_url": "",
-  "sha256": ""
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.5.0/VideoDubber_HotPatch_v3.5.0.zip",
+  "sha256": "c0bd766c82590cec5fc02a04fce56d612644dd792c1c1cad0e284d6632f08033"
 }
