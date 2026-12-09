@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.5.2"
+EMBEDDED_APP_VERSION = "3.6.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -80,6 +80,7 @@ _boot_hotpatch_if_newer()
 import dubber  # noqa: F401 - initializes Windows DLL directories first
 from dubber import (
     auth,
+    batch_studio,
     content_tools,
     downloader,
     ext_tools,
@@ -93,6 +94,7 @@ from dubber import (
     studio_tabs,
     ui_theme,
     updater,
+    video_player,
     voice_recorder,
 )
 from dubber.config import (
@@ -143,7 +145,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.5.2"
+APP_VERSION = "3.6.0"
 
 
 def _app_icon() -> QIcon:
@@ -195,6 +197,7 @@ class VoicePreviewWorker(QThread):
         use_gpu: bool = True,
         omni_steps: int = 16,
         speech_speed: float = 1.0,
+        pitch_hz: int = 0,
     ):
         super().__init__()
         studio_tabs.keep_qthread_alive(self)
@@ -206,6 +209,7 @@ class VoicePreviewWorker(QThread):
         self.use_gpu = use_gpu
         self.omni_steps = omni_steps
         self.speech_speed = float(speech_speed)
+        self.pitch_hz = int(pitch_hz or 0)
 
     def run(self):
         try:
@@ -226,10 +230,14 @@ class VoicePreviewWorker(QThread):
                     use_gpu=self.use_gpu,
                     num_step=self.omni_steps,
                     speech_speed=self.speech_speed,
+                    pitch_hz=self.pitch_hz,
                 )
             else:
                 from dubber.tts import synthesize_preview_wav
-                synthesize_preview_wav(self.voice_or_preset, self.text, out_wav, speech_speed=self.speech_speed)
+                synthesize_preview_wav(
+                    self.voice_or_preset, self.text, out_wav,
+                    speech_speed=self.speech_speed, pitch_hz=self.pitch_hz,
+                )
             if sys.platform == "win32":
                 import soundfile as sf
                 import winsound
@@ -791,9 +799,10 @@ class PipelineProgressCard(QFrame):
 # PREVIEW & BATCH TABLE WIDGETS
 # =============================================================================
 class PreviewLabel(QLabel):
-    """Interactive video frame preview with a draggable & 8-handle resizable Subtitle Detection ROI box."""
+    """Interactive video frame preview with a draggable green Subtitle ROI box & multi-box orange Logo/Watermark boxes."""
     file_dropped = Signal(str)
     roi_changed = Signal(float, float, float, float)  # (left, top, right, bottom) in [0..1]
+    wm_boxes_changed = Signal(list)                   # list of [x1, y1, x2, y2] in [0..1]
 
     _MIN_W = 0.08
     _MIN_H = 0.04
@@ -802,7 +811,7 @@ class PreviewLabel(QLabel):
     def __init__(self):
         super().__init__("🎬 Kéo thả video vào đây\nhoặc bấm '📂 Chọn Video' ở trên")
         self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(420, 210)
+        self.setMinimumSize(420, 200)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setStyleSheet(
@@ -813,9 +822,40 @@ class PreviewLabel(QLabel):
         self._scaled_pixmap: QPixmap | None = None
         self._roi: list[float] = [0.02, 0.72, 0.98, 0.98]  # [left, top, right, bottom]
         self._show_roi: bool = True
-        self._drag_mode: str | None = None  # None | 'move' | 'draw' | 'tl'|'tr'|'bl'|'br'|'t'|'b'|'l'|'r'
+        self._wm_boxes: list[list[float]] = []
+        self._draw_wm_mode: bool = False
+        self._wm_draft: list[float] | None = None
+        self._drag_mode: str | None = None  # None | 'move' | 'draw' | 'wm_draw' | 'tl'|'tr'|'bl'|'br'|'t'|'b'|'l'|'r'
         self._drag_start_norm: tuple[float, float] = (0.0, 0.0)
         self._drag_orig_roi: list[float] = list(self._roi)
+
+    def set_draw_wm_mode(self, enabled: bool):
+        self._draw_wm_mode = bool(enabled)
+        self._wm_draft = None
+        self.setCursor(Qt.CrossCursor if self._draw_wm_mode else Qt.ArrowCursor)
+        self.update()
+
+    def set_wm_boxes(self, boxes: list[list[float]], emit: bool = False):
+        cleaned = []
+        for b in (boxes or []):
+            if len(b) == 4:
+                x1, y1 = float(np.clip(min(b[0], b[2]), 0.0, 0.99)), float(np.clip(min(b[1], b[3]), 0.0, 0.99))
+                x2, y2 = float(np.clip(max(b[0], b[2]), x1 + 0.01, 1.0)), float(np.clip(max(b[1], b[3]), y1 + 0.01, 1.0))
+                cleaned.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)])
+        self._wm_boxes = cleaned[:10]
+        self.update()
+        if emit:
+            self.wm_boxes_changed.emit([list(b) for b in self._wm_boxes])
+
+    def get_wm_boxes(self) -> list[list[float]]:
+        return [list(b) for b in self._wm_boxes]
+
+    def clear_wm_boxes(self, emit: bool = True):
+        self._wm_boxes.clear()
+        self._wm_draft = None
+        self.update()
+        if emit:
+            self.wm_boxes_changed.emit([])
 
     def set_frame(self, bgr: np.ndarray):
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -984,32 +1024,91 @@ class PreviewLabel(QLabel):
             painter.setPen(QColor("#86efac"))
             painter.drawText(badge_rect, Qt.AlignCenter, badge_txt)
 
+        # Orange Multi-Box Static Logo / Watermark Removal Overlays
+        if not ir.isNull() and (self._wm_boxes or self._wm_draft):
+            draw_list = [(i + 1, b, False) for i, b in enumerate(self._wm_boxes)]
+            if self._wm_draft is not None:
+                draw_list.append((len(self._wm_boxes) + 1, self._wm_draft, True))
+            for idx_wm, wb, is_draft in draw_list:
+                wx1 = int(round(ir.left() + wb[0] * ir.width()))
+                wy1 = int(round(ir.top() + wb[1] * ir.height()))
+                wx2 = int(round(ir.left() + wb[2] * ir.width()))
+                wy2 = int(round(ir.top() + wb[3] * ir.height()))
+                wr = QRect(wx1, wy1, max(4, wx2 - wx1), max(4, wy2 - wy1))
+                painter.fillRect(wr, QColor(249, 115, 22, 62 if is_draft else 48))
+                pen_wm = QPen(QColor("#fb923c" if is_draft else "#f97316"), 2, Qt.DashLine if is_draft else Qt.SolidLine)
+                painter.setPen(pen_wm)
+                painter.drawRect(wr)
+                lbl_wm = f"🚫 Logo #{idx_wm}"
+                painter.setFont(QFont("Segoe UI", 7.5, QFont.Bold))
+                fm2 = painter.fontMetrics()
+                tw2 = fm2.horizontalAdvance(lbl_wm) + 8
+                th2 = fm2.height() + 2
+                bx2 = max(ir.left() + 2, min(wr.left(), ir.right() - tw2 - 2))
+                by2 = wr.top() - th2 - 2 if (wr.top() - th2 - 2 >= ir.top() + 2) else (wr.top() + 2)
+                br2 = QRect(bx2, by2, tw2, th2)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(154, 52, 18, 220))
+                painter.drawRoundedRect(br2, 3, 3)
+                painter.setPen(QColor("#ffedd5"))
+                painter.drawText(br2, Qt.AlignCenter, lbl_wm)
+
         painter.end()
 
     def mousePressEvent(self, ev):
-        if ev.button() == Qt.LeftButton and self._scaled_pixmap is not None and self._show_roi:
+        if self._scaled_pixmap is not None:
             pos = ev.position()
-            hit = self._hit_test(pos.x(), pos.y())
-            if hit is not None:
-                self._drag_mode = hit
-                self._drag_start_norm = self._pos_to_norm(pos.x(), pos.y())
-                self._drag_orig_roi = list(self._roi)
-                if hit == "move":
-                    self.setCursor(Qt.ClosedHandCursor)
-                ev.accept()
-                return
+            # Right-click inside any orange Logo box removes that exact box
+            if ev.button() == Qt.RightButton and self._wm_boxes:
+                nx, ny = self._pos_to_norm(pos.x(), pos.y())
+                for i in range(len(self._wm_boxes) - 1, -1, -1):
+                    b = self._wm_boxes[i]
+                    if b[0] <= nx <= b[2] and b[1] <= ny <= b[3]:
+                        self._wm_boxes.pop(i)
+                        self.update()
+                        self.wm_boxes_changed.emit([list(x) for x in self._wm_boxes])
+                        ev.accept()
+                        return
+            if ev.button() == Qt.LeftButton and self._draw_wm_mode:
+                ir = self._image_rect()
+                if ir.contains(int(pos.x()), int(pos.y())):
+                    self._drag_mode = "wm_draw"
+                    self._drag_start_norm = self._pos_to_norm(pos.x(), pos.y())
+                    sx, sy = self._drag_start_norm
+                    self._wm_draft = [sx, sy, sx + 0.02, sy + 0.02]
+                    ev.accept()
+                    return
+            if ev.button() == Qt.LeftButton and self._show_roi:
+                hit = self._hit_test(pos.x(), pos.y())
+                if hit is not None:
+                    self._drag_mode = hit
+                    self._drag_start_norm = self._pos_to_norm(pos.x(), pos.y())
+                    self._drag_orig_roi = list(self._roi)
+                    if hit == "move":
+                        self.setCursor(Qt.ClosedHandCursor)
+                    ev.accept()
+                    return
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
         pos = ev.position()
         if self._drag_mode is None:
-            hit = self._hit_test(pos.x(), pos.y())
-            self.setCursor(self._cursor_for_hit(hit))
+            if self._draw_wm_mode:
+                self.setCursor(Qt.CrossCursor)
+            else:
+                hit = self._hit_test(pos.x(), pos.y())
+                self.setCursor(self._cursor_for_hit(hit))
             super().mouseMoveEvent(ev)
             return
 
         nx, ny = self._pos_to_norm(pos.x(), pos.y())
         sx, sy = self._drag_start_norm
+        if self._drag_mode == "wm_draw":
+            self._wm_draft = [min(sx, nx), min(sy, ny), max(sx, nx), max(sy, ny)]
+            self.update()
+            ev.accept()
+            return
+
         ol, ot, or_, ob = self._drag_orig_roi
         l, t, r, b = ol, ot, or_, ob
         mode = self._drag_mode
@@ -1050,6 +1149,18 @@ class PreviewLabel(QLabel):
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
+        if self._drag_mode == "wm_draw":
+            if self._wm_draft is not None:
+                x1, y1, x2, y2 = self._wm_draft
+                if (x2 - x1) >= 0.015 and (y2 - y1) >= 0.012:
+                    self._wm_boxes.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)])
+                    self._wm_boxes = self._wm_boxes[:10]
+                    self.wm_boxes_changed.emit([list(b) for b in self._wm_boxes])
+            self._wm_draft = None
+            self._drag_mode = None
+            self.update()
+            ev.accept()
+            return
         if self._drag_mode is not None:
             self._drag_mode = None
             pos = ev.position()
@@ -1135,6 +1246,10 @@ class MainWindow(QMainWindow):
         self.last_output: str = ""
         self.worker: PipelineWorker | None = None
         self.batch_worker: BatchWorker | None = None
+        self._global_logs: list[str] = []
+        self._logs_dialog: video_player.SystemLogsDialog | None = None
+        self._open_players: list[video_player.VideoPlayerDialog] = []
+        self._sidebar_collapsed: bool = False
         self._preview_worker: VoicePreviewWorker | None = None
         self._upd_worker: updater.UpdateCheckWorker | None = None
         self._verify_worker: SessionVerifyWorker | None = None
@@ -1188,57 +1303,78 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ── 1. Sleek Dark-Slate Left Navigation Rail (232px) ─────────────
+        # ── 1. Sleek Dark-Slate Left Navigation Rail (232px, Collapsible to 62px!) ──
         sidebar = QFrame()
         sidebar.setObjectName("SidebarRail")
         sidebar.setFixedWidth(232)
+        self._sidebar = sidebar
         sb = QVBoxLayout(sidebar)
-        sb.setContentsMargins(14, 18, 14, 14)
+        sb.setContentsMargins(14, 16, 14, 14)
         sb.setSpacing(6)
+        self._sb_layout = sb
 
         brand_row = QHBoxLayout()
-        lbl_brand = QLabel("🎬 Video Dubber")
-        lbl_brand.setFont(QFont("Segoe UI", 14, QFont.Bold))
-        lbl_brand.setStyleSheet("color: #f8fafc; background: transparent;")
-        lbl_ver = QLabel(f"v{APP_VERSION}")
-        lbl_ver.setStyleSheet(
+        brand_row.setSpacing(6)
+        self._lbl_brand = QLabel("🎬 Video Dubber")
+        self._lbl_brand.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        self._lbl_brand.setStyleSheet("color: #f8fafc; background: transparent;")
+        self._lbl_ver = QLabel(f"v{APP_VERSION}")
+        self._lbl_ver.setStyleSheet(
             "background: #0c2726; color: #5eead4; border: 1px solid #115e59; font-size: 10px; font-weight: bold; "
-            "padding: 2px 7px; border-radius: 6px;"
+            "padding: 2px 6px; border-radius: 6px;"
         )
-        brand_row.addWidget(lbl_brand)
+        self.btn_toggle_sidebar = QPushButton("◧")
+        self.btn_toggle_sidebar.setFixedSize(26, 26)
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_sidebar.setToolTip("Thu gọn / Mở rộng thanh điều hướng trái để mở rộng 100% không gian làm việc")
+        self.btn_toggle_sidebar.setStyleSheet(
+            "QPushButton { background: #18181b; color: #a1a1aa; border: 1px solid #27272a; border-radius: 6px; font-size: 13px; padding: 0; }"
+            "QPushButton:hover { background: #27272a; color: #ffffff; }"
+        )
+        self.btn_toggle_sidebar.clicked.connect(self._toggle_sidebar_collapsed)
+        brand_row.addWidget(self._lbl_brand)
         brand_row.addStretch(1)
-        brand_row.addWidget(lbl_ver)
+        brand_row.addWidget(self._lbl_ver)
+        brand_row.addWidget(self.btn_toggle_sidebar)
         sb.addLayout(brand_row)
 
-        lbl_tag = QLabel("Studio Dịch · Lồng Tiếng · Sáng Tạo AI")
-        lbl_tag.setStyleSheet("color: #94a3b8; font-size: 11px; margin-bottom: 10px; background: transparent;")
-        sb.addWidget(lbl_tag)
+        self._lbl_tag = QLabel("Studio Dịch · Lồng Tiếng · Sáng Tạo AI")
+        self._lbl_tag.setStyleSheet("color: #94a3b8; font-size: 11px; margin-bottom: 10px; background: transparent;")
+        sb.addWidget(self._lbl_tag)
 
         self.workspace_stack = QStackedWidget()
         self.tab_single = QWidget()
         self.tab_downloader = studio_tabs.DownloaderTab(self)
         self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
         self.tab_social = studio_tabs.SocialEcosystemTab(self)
-        self.tab_batch = QWidget()
+        self.tab_batch = batch_studio.BatchStudioTab(
+            get_settings_fn=self._collect_settings,
+            append_global_log_fn=self._log,
+            open_logs_dialog_fn=self._open_system_logs_dialog,
+            parent=self,
+        )
+        self.batch_studio = self.tab_batch
+        self.ed_batch_out = self.batch_studio.ed_batch_out
 
         self._build_single_tab(self.tab_single)
-        self._build_batch_tab(self.tab_batch)
 
         self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
+        self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
 
-        nav_specs = [
-            ("🎬   Dịch && Lồng Tiếng", self.tab_single),
-            ("⬇   Tải Video && Nhạc", self.tab_downloader),
-            ("✨   Kho Công Cụ AI", self.tab_content),
-            ("🌐   Đa Kênh && Xu Hướng", self.tab_social),
-            ("📋   Chạy Hàng Loạt", self.tab_batch),
+        self._nav_specs = [
+            ("🎬", "🎬   Dịch && Lồng Tiếng", "Dịch & Lồng Tiếng", self.tab_single),
+            ("⬇", "⬇   Tải Video && Nhạc", "Tải Video & Nhạc", self.tab_downloader),
+            ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI", self.tab_content),
+            ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng", self.tab_social),
+            ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh & Lồng Tiếng Hàng Loạt", self.tab_batch),
         ]
         self._nav_buttons: list[QPushButton] = []
-        for idx, (nav_title, page_w) in enumerate(nav_specs):
+        for idx, (_icon, nav_title, nav_tip, page_w) in enumerate(self._nav_specs):
             self.workspace_stack.addWidget(page_w)
             btn = QPushButton(nav_title)
+            btn.setToolTip(nav_tip)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setMinimumHeight(42)
             btn.clicked.connect(lambda _=False, i=idx: self._switch_workspace(i))
@@ -1247,26 +1383,41 @@ class MainWindow(QMainWindow):
 
         sb.addStretch(1)
 
-        # Sidebar Footer: GPU Badge + Theme Toggle + Gemini Key + Update + Account
+        # Sidebar Footer: GPU Badge + Theme Toggle + Logs + Gemini Key + Update + Account
         prof = hw_profile.get_hw_profile()
-        lbl_gpu = QLabel(prof.badge_text)
-        lbl_gpu.setWordWrap(True)
-        lbl_gpu.setStyleSheet(
+        self._lbl_gpu = QLabel(prof.badge_text)
+        self._lbl_gpu.setWordWrap(True)
+        self._lbl_gpu.setStyleSheet(
             "background: #18181b; color: #5eead4; border: 1px solid #27272a; "
             "border-radius: 8px; padding: 7px 9px; font-size: 11px; font-weight: 600;"
         )
-        sb.addWidget(lbl_gpu)
+        sb.addWidget(self._lbl_gpu)
 
-        self.btn_theme_toggle = QPushButton("🌙 Chế độ Tối Studio")
+        theme_log_row = QHBoxLayout()
+        theme_log_row.setSpacing(6)
+        self.btn_theme_toggle = QPushButton("🌙 Tối")
         self.btn_theme_toggle.setCursor(Qt.PointingHandCursor)
         self.btn_theme_toggle.setMinimumHeight(34)
         self.btn_theme_toggle.setToolTip("Chuyển đổi nhanh giữa Giao diện Sáng và Giao diện Tối Studio (tự động lưu)")
         self.btn_theme_toggle.setStyleSheet(
-            "QPushButton { background: #18181b; color: #e4e4e7; border: 1px solid #27272a; padding: 5px 10px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
+            "QPushButton { background: #18181b; color: #e4e4e7; border: 1px solid #27272a; padding: 5px 8px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
             "QPushButton:hover { background: #27272a; color: #ffffff; }"
         )
         self.btn_theme_toggle.clicked.connect(self._toggle_theme_mode)
-        sb.addWidget(self.btn_theme_toggle)
+
+        self.btn_sys_logs = QPushButton("📜 Logs")
+        self.btn_sys_logs.setCursor(Qt.PointingHandCursor)
+        self.btn_sys_logs.setMinimumHeight(34)
+        self.btn_sys_logs.setToolTip("Mở hộp thoại Nhật ký hoạt động hệ thống (có nút Sao chép & Xóa log)")
+        self.btn_sys_logs.setStyleSheet(
+            "QPushButton { background: #18181b; color: #d4d4d8; border: 1px solid #27272a; padding: 5px 8px; border-radius: 7px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background: #27272a; color: #ffffff; }"
+        )
+        self.btn_sys_logs.clicked.connect(self._open_system_logs_dialog)
+
+        theme_log_row.addWidget(self.btn_theme_toggle, 1)
+        theme_log_row.addWidget(self.btn_sys_logs)
+        sb.addLayout(theme_log_row)
 
         self.btn_gemini_key = QPushButton("🔑 Gemini API")
         self.btn_gemini_key.setCursor(Qt.PointingHandCursor)
@@ -1286,6 +1437,7 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.btn_check_upd)
 
         acc_card = QFrame()
+        self._acc_card = acc_card
         acc_card.setStyleSheet("QFrame { background: #18181b; border: 1px solid #27272a; border-radius: 8px; }")
         ac_v = QVBoxLayout(acc_card)
         ac_v.setContentsMargins(10, 8, 10, 8)
@@ -1346,18 +1498,70 @@ class MainWindow(QMainWindow):
     def _switch_workspace(self, idx: int):
         self._active_ws_idx = idx
         self.workspace_stack.setCurrentIndex(idx)
+        collapsed = getattr(self, "_sidebar_collapsed", False)
+        align_css = "text-align: center; padding: 0px;" if collapsed else "text-align: left; padding-left: 14px;"
         for i, b in enumerate(self._nav_buttons):
             if i == idx:
                 b.setStyleSheet(
-                    "QPushButton { background: #0d9488; color: #ffffff; border: none; border-radius: 8px; "
-                    "text-align: left; padding-left: 14px; font-weight: 700; font-size: 13px; }"
+                    f"QPushButton {{ background: #0d9488; color: #ffffff; border: none; border-radius: 8px; "
+                    f"{align_css} font-weight: 700; font-size: 13px; }}"
                 )
             else:
                 b.setStyleSheet(
-                    "QPushButton { background: transparent; color: #a1a1aa; border: none; border-radius: 8px; "
-                    "text-align: left; padding-left: 14px; font-weight: 600; font-size: 13px; }"
+                    f"QPushButton {{ background: transparent; color: #a1a1aa; border: none; border-radius: 8px; "
+                    f"{align_css} font-weight: 600; font-size: 13px; }}"
                     "QPushButton:hover { background: #18181b; color: #f4f4f5; }"
                 )
+
+    def _toggle_sidebar_collapsed(self):
+        self._sidebar_collapsed = not getattr(self, "_sidebar_collapsed", False)
+        c = self._sidebar_collapsed
+        self._sidebar.setFixedWidth(60 if c else 232)
+        self._sb_layout.setContentsMargins(8 if c else 14, 16, 8 if c else 14, 14)
+        self._lbl_brand.setVisible(not c)
+        self._lbl_ver.setVisible(not c)
+        self._lbl_tag.setVisible(not c)
+        self._lbl_gpu.setVisible(not c)
+        self.btn_sys_logs.setVisible(not c)
+        self.btn_gemini_key.setVisible(not c)
+        self.btn_check_upd.setVisible(not c)
+        self._acc_card.setVisible(not c)
+        self.btn_toggle_sidebar.setText("◨" if c else "◧")
+        mode = getattr(self, "_theme_mode", "light")
+        self.btn_theme_toggle.setText(
+            ("☀" if mode == "dark" else "🌙") if c else ("☀ Sáng" if mode == "dark" else "🌙 Tối")
+        )
+        for btn, (icon, full_title, _tip, _pg) in zip(self._nav_buttons, self._nav_specs):
+            btn.setText(icon if c else full_title)
+        self._switch_workspace(getattr(self, "_active_ws_idx", 0))
+
+    def _open_system_logs_dialog(self):
+        if self._logs_dialog is None or not self._logs_dialog.isVisible():
+            self._logs_dialog = video_player.SystemLogsDialog(
+                get_logs_fn=lambda: "\n".join(self._global_logs[-2000:]),
+                clear_logs_fn=self._clear_global_logs,
+                parent=self,
+                theme_mode=getattr(self, "_theme_mode", "light"),
+            )
+            self._logs_dialog.show()
+        else:
+            self._logs_dialog.refresh_text()
+            self._logs_dialog.raise_()
+            self._logs_dialog.activateWindow()
+
+    def _clear_global_logs(self):
+        self._global_logs.clear()
+        self.txt_log.clear()
+
+    def _play_output_video(self):
+        target = self.last_output or self.ed_output.text().strip()
+        if not target or not os.path.isfile(target):
+            QMessageBox.information(self, "Chưa có video thành phẩm", "Chưa tìm thấy tệp video kết quả để phát xem trước.")
+            return
+        dlg = video_player.VideoPlayerDialog(target, parent=self, theme_mode=getattr(self, "_theme_mode", "light"))
+        self._open_players = [p for p in self._open_players if p.isVisible()]
+        self._open_players.append(dlg)
+        dlg.show()
 
     def _build_menu(self):
         mb = self.menuBar()
@@ -1481,7 +1685,56 @@ class MainWindow(QMainWindow):
         self.preview = PreviewLabel()
         self.preview.file_dropped.connect(self._load_video)
         self.preview.roi_changed.connect(self._on_preview_roi_changed)
+        self.preview.wm_boxes_changed.connect(self._on_wm_boxes_changed)
         prev_v.addWidget(self.preview, 1)
+
+        # Compact Logo / Watermark Removal Toolbar (Orange Multi-Box + Auto-Detect + Moving WM + 3-Tier Eraser)
+        wm_bar = QHBoxLayout()
+        wm_bar.setContentsMargins(0, 0, 0, 0)
+        wm_bar.setSpacing(5)
+
+        self.btn_draw_wm = QPushButton("🚫 Vẽ xóa Logo")
+        self.btn_draw_wm.setCheckable(True)
+        self.btn_draw_wm.setMinimumHeight(25)
+        self.btn_draw_wm.setCursor(Qt.PointingHandCursor)
+        self.btn_draw_wm.setToolTip("Bật để kéo vẽ nhiều khung màu cam xóa Logo góc (chuột phải lên khung cam để xóa riêng khung đó)")
+        self.btn_draw_wm.toggled.connect(self._toggle_draw_wm_mode)
+
+        self.btn_auto_wm = QPushButton("🔍 Tự dò Logo")
+        self.btn_auto_wm.setMinimumHeight(25)
+        self.btn_auto_wm.setCursor(Qt.PointingHandCursor)
+        self.btn_auto_wm.setToolTip("Tự động quét video phát hiện các Logo tĩnh ở 4 góc và vẽ sẵn khung xóa")
+        self.btn_auto_wm.clicked.connect(self._auto_detect_static_logos)
+
+        self.btn_clear_wm = QPushButton("✕ Xoá (0)")
+        self.btn_clear_wm.setMinimumHeight(25)
+        self.btn_clear_wm.setVisible(False)
+        self.btn_clear_wm.setToolTip("Xóa sạch toàn bộ các khung xóa Logo màu cam")
+        self.btn_clear_wm.clicked.connect(lambda: self.preview.clear_wm_boxes(emit=True))
+
+        self.chk_wm_moving = QCheckBox("🔄 Bám WM chạy")
+        self.chk_wm_moving.setToolTip("Tự bám & xóa Watermark nhảy góc / chạy ngang (ID TikTok, Douyin, Kuaishou, Bilibili...)")
+
+        self.cb_wm_method = QComboBox()
+        self.cb_wm_method.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_wm_method.setMinimumContentsLength(8)
+        self.cb_wm_method.setMinimumHeight(25)
+        self.cb_wm_method.addItem("✨ Telea (Sạch)", "telea")
+        self.cb_wm_method.addItem("⚡ Delogo (Nhanh)", "delogo")
+        self.cb_wm_method.addItem("🧠 AI LaMa (Siêu sạch)", "lama_ai")
+        self.cb_wm_method.setToolTip(
+            "Chọn thuật toán xóa Logo & Watermark:\n"
+            "• Telea: Inpaint sạch chi tiết, nhanh, 0 MB VRAM\n"
+            "• Delogo: Nội suy biên siêu tốc (tốt cho logo bán trong suốt ở góc)\n"
+            "• AI LaMa Patch (ONNX): Tái tạo vân nền bằng AI siêu sạch (tự tải 198MB lần đầu, chạy mượt GTX 1060 3GB)"
+        )
+
+        wm_bar.addWidget(self.btn_draw_wm)
+        wm_bar.addWidget(self.btn_auto_wm)
+        wm_bar.addWidget(self.btn_clear_wm)
+        wm_bar.addWidget(self.chk_wm_moving)
+        wm_bar.addWidget(self.cb_wm_method, 1)
+        prev_v.addLayout(wm_bar)
 
         # Full-Width Video Timeline Scrub Bar (Zero Squishing!)
         scrub_row = QHBoxLayout()
@@ -1657,6 +1910,13 @@ class MainWindow(QMainWindow):
         act_row.addWidget(self.btn_render)
         act_row.addStretch(1)
 
+        self.btn_play_out = QPushButton("▶ Xem video")
+        self.btn_play_out.setMinimumHeight(40)
+        self.btn_play_out.setEnabled(False)
+        self.btn_play_out.setCursor(Qt.PointingHandCursor)
+        self.btn_play_out.setToolTip("Mở trình phát xem trước tích hợp để xem ngay video đã lồng tiếng")
+        self.btn_play_out.clicked.connect(self._play_output_video)
+
         self.btn_open_out = QPushButton("📂 Mở kết quả")
         self.btn_open_out.setMinimumHeight(40)
         self.btn_open_out.setEnabled(False)
@@ -1672,6 +1932,7 @@ class MainWindow(QMainWindow):
         self.btn_both.setCursor(Qt.PointingHandCursor)
         self.btn_both.clicked.connect(lambda: self._start_worker("both"))
 
+        act_row.addWidget(self.btn_play_out)
         act_row.addWidget(self.btn_open_out)
         act_row.addWidget(self.btn_cancel)
         act_row.addWidget(self.btn_both)
@@ -1881,6 +2142,19 @@ class MainWindow(QMainWindow):
             "• 1.10x – 1.30x: Đọc nhanh gọn kiểu Review / Shorts"
         )
 
+        self.sp_voice_pitch = QSpinBox()
+        self.sp_voice_pitch.setRange(-20, 20)
+        self.sp_voice_pitch.setSingleStep(2)
+        self.sp_voice_pitch.setPrefix("🎚 ")
+        self.sp_voice_pitch.setSuffix("Hz")
+        self.sp_voice_pitch.setValue(0)
+        self.sp_voice_pitch.setToolTip(
+            "Tinh chỉnh Tông giọng (Pitch) không làm đổi tốc độ nói:\n"
+            "• Âm (-4Hz .. -16Hz): Giọng trầm ấm, dày hơn\n"
+            "• 0Hz: Tông tự nhiên chuẩn\n"
+            "• Dương (+4Hz .. +16Hz): Giọng sáng, trẻ trung hơn"
+        )
+
         self.btn_preview_omni = QPushButton("🔊 Nghe thử")
         self.btn_preview_omni.setCursor(Qt.PointingHandCursor)
         self.btn_preview_omni.clicked.connect(self._play_voice_preview)
@@ -1889,6 +2163,7 @@ class MainWindow(QMainWindow):
         r_audio_mix.addWidget(self.cb_audio_mix, 1)
         r_audio_mix.addWidget(self.sp_orig_duck_pct)
         r_audio_mix.addWidget(self.sp_speech_speed)
+        r_audio_mix.addWidget(self.sp_voice_pitch)
         r_audio_mix.addWidget(self.btn_preview_omni)
         tts_sec_v.addLayout(r_audio_mix)
 
@@ -2066,8 +2341,9 @@ class MainWindow(QMainWindow):
         eng_row = QHBoxLayout()
         self.cb_trans_engine = QComboBox()
         self.cb_trans_engine.addItem("✨ Gemini AI Online (Dịch kịch bản chuẩn văn phong - Đề xuất)", "gemini")
+        self.cb_trans_engine.addItem("🌐 Google Dịch Miễn Phí 100% (Siêu nhanh, không cần API Key)", "google_free")
         self.cb_trans_engine.addItem("🖥 AI Offline trên máy (Qwen 2.5 GGUF / Ollama — Hỗ trợ cả Cắt Shorts & Tóm tắt)", "offline_llm")
-        self.cb_trans_engine.addItem("💻 NLLB-200 Offline (Chỉ dịch máy nhanh không cần API)", "nllb")
+        self.cb_trans_engine.addItem("💻 NLLB-200 Offline (Dịch máy không cần mạng)", "nllb")
 
         self.cb_offline_llm = QComboBox()
         self.cb_offline_llm.addItem("Qwen 2.5 3B (~1.9GB)", "qwen2.5-3b")
@@ -2271,7 +2547,10 @@ class MainWindow(QMainWindow):
         self._adv_dialog.setStyleSheet(ui_theme.build_app_stylesheet(mode))
 
         if hasattr(self, "btn_theme_toggle"):
-            self.btn_theme_toggle.setText("☀ Chế độ Sáng Studio" if mode == "dark" else "🌙 Chế độ Tối Studio")
+            c = getattr(self, "_sidebar_collapsed", False)
+            self.btn_theme_toggle.setText(
+                ("☀" if mode == "dark" else "🌙") if c else ("☀ Sáng" if mode == "dark" else "🌙 Tối")
+            )
 
         # Tab 1 Primary / Tonal / Subtle Hierarchy
         self.btn_browse_vid.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=12.5, pad="0 16px"))
@@ -2282,6 +2561,7 @@ class MainWindow(QMainWindow):
         )
         self.btn_reset_roi.setStyleSheet(ui_theme.btn_subtle_css(mode, font_px=11, pad="2px 9px"))
         self.btn_test_blur.setStyleSheet(ui_theme.btn_subtle_css(mode, font_px=11, pad="2px 9px"))
+        self._style_wm_buttons(mode)
         self.lbl_time.setStyleSheet(f"font-family: 'Cascadia Mono', Consolas; font-size: 12px; font-weight: 700; color: {t['text_secondary']}; border: none; background: transparent;")
         self.lbl_meta.setStyleSheet(f"color: {t['text_muted']}; font-size: 11.5px; border: none; background: transparent;")
 
@@ -2305,16 +2585,9 @@ class MainWindow(QMainWindow):
             f"border-radius: 7px; padding: 5px 8px; font-size: 11.5px;"
         )
 
-        # Tab 5 Batch Controls
-        self.btn_batch_add.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12, pad="6px 14px"))
-        self.lbl_batch_status.setStyleSheet(f"font-weight: 700; color: {t['text_primary']}; border: none; background: transparent;")
-        self.lbl_batch_pct.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {t['accent_tint_text']}; font-family: 'Cascadia Mono', Consolas; border: none; background: transparent;")
-        self.btn_batch_start.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13, pad="0 24px"))
-        self.btn_batch_stop.setStyleSheet(ui_theme.btn_danger_css(mode, font_px=12.5, pad="0 18px"))
-        self.txt_batch_log.setStyleSheet(
-            f"QPlainTextEdit {{ background-color: {t['console_bg']}; color: {t['console_fg']}; "
-            f"border: 1px solid {t['console_border']}; border-radius: 8px; padding: 8px; }}"
-        )
+        # Tab 5 Batch Studio Theme Sync
+        if hasattr(self, "batch_studio"):
+            self.batch_studio.apply_theme(mode)
 
         # Sync child Studio tabs & active pills
         self.prog_card.refresh_theme(mode)
@@ -2421,6 +2694,7 @@ class MainWindow(QMainWindow):
         lang_code = self.cb_tgt.currentData() or "vi"
         sample_txt = SAMPLE_PREVIEW_TEXT.get(lang_code, SAMPLE_PREVIEW_TEXT["en"])
         sp_val = float(self.sp_speech_speed.value())
+        pitch_val = int(self.sp_voice_pitch.value()) if hasattr(self, "sp_voice_pitch") else 0
 
         if eng == "omnivoice":
             preset = self.cb_omni_preset.currentData() or "design_auto"
@@ -2443,6 +2717,7 @@ class MainWindow(QMainWindow):
                 use_gpu=self.chk_gpu.isChecked(),
                 omni_steps=int(self.cb_omni_steps.currentData() or 16),
                 speech_speed=sp_val,
+                pitch_hz=pitch_val,
             )
         else:
             voice_spec = self.cb_voice_pick.currentData()
@@ -2456,6 +2731,7 @@ class MainWindow(QMainWindow):
                 text=sample_txt,
                 target_lang=lang_code,
                 speech_speed=sp_val,
+                pitch_hz=pitch_val,
             )
 
         self._preview_worker.done_sig.connect(self._on_voice_preview_done)
@@ -2751,6 +3027,56 @@ class MainWindow(QMainWindow):
             sp.blockSignals(False)
         self.lbl_roi_info.setText(f"🎯 Khung quét: X {li}%→{ri}% · Y {ti}%→{bi}%")
 
+    def _style_wm_buttons(self, mode: str | None = None):
+        m = mode or getattr(self, "_theme_mode", "light")
+        if hasattr(self, "btn_draw_wm"):
+            if self.btn_draw_wm.isChecked():
+                self.btn_draw_wm.setStyleSheet(
+                    "QPushButton { background: #ea580c; color: #ffffff; border: 1px solid #c2410c; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 700; }"
+                )
+            else:
+                self.btn_draw_wm.setStyleSheet(ui_theme.btn_subtle_css(m, font_px=11, pad="2px 8px"))
+        if hasattr(self, "btn_auto_wm"):
+            self.btn_auto_wm.setStyleSheet(ui_theme.btn_subtle_css(m, font_px=11, pad="2px 8px"))
+        if hasattr(self, "btn_clear_wm"):
+            self.btn_clear_wm.setStyleSheet(ui_theme.btn_danger_css(m, font_px=11, pad="2px 7px"))
+
+    def _toggle_draw_wm_mode(self, checked: bool):
+        self.preview.set_draw_wm_mode(bool(checked))
+        self._style_wm_buttons()
+        if checked:
+            self.lbl_meta.setText("🚫 Chế độ vẽ khung xóa Logo: Kéo chuột vẽ khung màu cam lên góc logo · Chuột phải vào khung cam để xóa.")
+
+    def _on_wm_boxes_changed(self, boxes: list):
+        n = len(boxes or [])
+        self.btn_clear_wm.setVisible(n > 0)
+        self.btn_clear_wm.setText(f"✕ Xoá ({n})")
+        if n > 0:
+            self._log(f"🚫 Đang đặt {n} vùng xóa Logo tĩnh (bấm '🔍 Thử xóa sub' để xem thử kết quả xóa Logo ngay).")
+
+    def _auto_detect_static_logos(self):
+        if not self.video_path or not os.path.isfile(self.video_path):
+            QMessageBox.information(self, "Chưa nạp video", "Hãy chọn video trước khi dùng '🔍 Tự dò Logo'.")
+            return
+        try:
+            from dubber import watermark
+            sub_roi = self.preview.get_roi()
+            boxes = watermark.detect_static_corner_logos(self.video_path, sub_roi=sub_roi, log=self._log)
+            if not boxes:
+                QMessageBox.information(
+                    self,
+                    "Chưa thấy Logo tĩnh rõ rệt",
+                    "Không tự dò thấy logo cố định ở 4 góc.\n"
+                    "👉 Bạn có thể bấm '🚫 Vẽ xóa Logo' để kéo vẽ khung màu cam trực tiếp lên vị trí logo, "
+                    "hoặc tích '🔄 Bám WM chạy' nếu là watermark chạy/nhảy góc.",
+                )
+                return
+            self.preview.set_wm_boxes(boxes, emit=True)
+            self.lbl_meta.setText(f"🔍 Đã tự dò {len(boxes)} vùng Logo góc! Bấm '🔍 Thử xóa sub' để kiểm tra kết quả xóa.")
+        except Exception as e:
+            QMessageBox.warning(self, "Lỗi tự dò Logo", str(e))
+
     def _reset_roi_box(self):
         self.preview.set_roi(0.02, 0.72, 0.98, 0.98, emit=True)
 
@@ -2825,9 +3151,15 @@ class MainWindow(QMainWindow):
             out = blurrer.apply(frame, 0.0)
             for rx1, ry1, rx2, ry2 in blurrer.rects_at(0.0):
                 cv2.rectangle(out, (rx1, ry1), (rx2, ry2), (0, 210, 255), max(2, h // 360))
+            wm_boxes = self.preview.get_wm_boxes()
+            if wm_boxes:
+                from dubber import watermark
+                wm_m = self.cb_wm_method.currentData() or "telea"
+                out = watermark.preview_frame_erasure(out, wm_boxes, method=wm_m, use_gpu=self.chk_gpu.isChecked(), log=self._log)
             self.preview.set_frame(out)
             txt_hint = f' — Chữ OCR sơ bộ: "{ocr_preview_txt}"' if ocr_preview_txt else ""
-            self._log(f"🔍 Xem thử xóa phụ đề tại {t:.2f}s: đã xử lý sạch {len(blocks)} cụm chữ{txt_hint}.")
+            wm_hint = f" + {len(wm_boxes)} vùng Logo ({self.cb_wm_method.currentData()})" if wm_boxes else ""
+            self._log(f"🔍 Xem thử tại {t:.2f}s: đã xóa {len(blocks)} cụm phụ đề{wm_hint}{txt_hint}.")
         except Exception as e:
             QMessageBox.warning(self, "Lỗi xem thử OCR", str(e))
 
@@ -3002,6 +3334,7 @@ class MainWindow(QMainWindow):
             original_vocals_volume=orig_v,
             dub_volume=float(self.sp_dub_vol.value()),
             speech_speed=float(self.sp_speech_speed.value()),
+            voice_pitch_hz=int(self.sp_voice_pitch.value()) if hasattr(self, "sp_voice_pitch") else 0,
             max_speedup=float(self.sp_speed.value()),
             min_gap_ms=int(self.sp_gap_ms.value()),
             keep_orig_audio_track=self.chk_keep_track2.isChecked(),
@@ -3025,6 +3358,11 @@ class MainWindow(QMainWindow):
             sub_font_size=int(self.sp_fontsize.value()),
             sub_place_on_old=self.chk_place_old.isChecked(),
             sub_bg_box=self.chk_sub_bg.isChecked(),
+            remove_watermarks=bool(self.preview.get_wm_boxes()) or self.chk_wm_moving.isChecked(),
+            wm_boxes=self.preview.get_wm_boxes(),
+            wm_auto_static=False,
+            wm_auto_moving=self.chk_wm_moving.isChecked(),
+            wm_method=self.cb_wm_method.currentData() or "telea",
             reup_enabled=self.chk_reup_on.isChecked(),
             reup_aspect=self.cb_reup_aspect.currentData() or "9:16",
             reup_layout=self.cb_reup_layout.currentData() or "blur_pad",
@@ -3165,6 +3503,11 @@ class MainWindow(QMainWindow):
 
     def _log(self, msg: str):
         self.txt_log.appendPlainText(msg)
+        self._global_logs.append(str(msg))
+        if len(self._global_logs) > 4000:
+            self._global_logs = self._global_logs[-2500:]
+        if self._logs_dialog is not None and self._logs_dialog.isVisible():
+            self._logs_dialog.append_line(str(msg))
 
     def _on_analyzed(self, segments: list, _src_lang: str):
         self._populate_table(segments)
@@ -3177,6 +3520,7 @@ class MainWindow(QMainWindow):
         if out_path:
             self.last_output = out_path
             self.btn_open_out.setEnabled(True)
+            self.btn_play_out.setEnabled(True)
             QMessageBox.information(self, "Xuất video hoàn tất", f"🎉 Video đã được xuất thành công tại:\n{out_path}")
 
     def _on_error(self, err: str):
@@ -3235,13 +3579,9 @@ class MainWindow(QMainWindow):
         self.lbl_batch_status.setText(f"📋 Danh sách sẵn sàng: {self.batch_table.rowCount()} video")
 
     def _batch_add_files(self):
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "Chọn danh sách video", "",
-            "Video Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts);;Tất cả (*.*)"
-        )
-        if files:
-            self._switch_workspace(4)
-            self._batch_add_paths(files)
+        self._switch_workspace(4)
+        if hasattr(self, "batch_studio"):
+            self.batch_studio.add_local_files_dialog()
 
     def _batch_add_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa video")
@@ -3408,7 +3748,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         if not self._signing_out:
-            if (self.worker and self.worker.isRunning()) or (self.batch_worker and self.batch_worker.isRunning()):
+            bs_run = (
+                hasattr(self, "batch_studio")
+                and self.batch_studio._run_worker is not None
+                and self.batch_studio._run_worker.isRunning()
+            )
+            if (self.worker and self.worker.isRunning()) or (self.batch_worker and self.batch_worker.isRunning()) or bs_run:
                 ret = QMessageBox.question(
                     self,
                     "Đang xử lý video",
@@ -3425,6 +3770,9 @@ class MainWindow(QMainWindow):
                 if self.batch_worker:
                     self.batch_worker.cancel()
                     self.batch_worker.wait(1500)
+                if bs_run:
+                    self.batch_studio._run_worker.cancel()
+                    self.batch_studio._run_worker.wait(1500)
 
         self._auth_timer.stop()
         if hasattr(self, "_ext_bridge") and self._ext_bridge is not None:

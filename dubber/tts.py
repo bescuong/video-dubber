@@ -264,14 +264,30 @@ def _apply_age_timbre_shift(y: np.ndarray, pitch_spec: str) -> np.ndarray:
         return y
 
 
-def _load_tts(path: str, voice_spec: str = "") -> np.ndarray:
+def apply_pitch_shift(y: np.ndarray, pitch_hz: int = 0) -> np.ndarray:
+    """Apply user-specified pitch offset in Hz (-20..+20) without altering tempo."""
+    hz = int(round(pitch_hz or 0))
+    if hz == 0 or len(y) < int(0.06 * SR):
+        return y
+    hz = max(-24, min(24, hz))
+    return _apply_age_timbre_shift(y, f"{hz:+d}Hz")
+
+
+def _load_tts(path: str, voice_spec: str = "", extra_pitch_hz: int = 0) -> np.ndarray:
     if not path or not os.path.exists(path) or os.path.getsize(path) < 128:
         return np.zeros(0, np.float32)
     try:
         y = _trim_silence(load_audio(path, SR, 1)[0])
+        base_hz = 0.0
         if voice_spec:
             _, pitch = decode_voice_spec(voice_spec)
-            y = _apply_age_timbre_shift(y, pitch)
+            m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*hz$", (pitch or "").strip().lower())
+            if m:
+                base_hz = float(m.group(1))
+        total_hz = base_hz + float(extra_pitch_hz or 0)
+        if abs(total_hz) >= 1.5:
+            total_hz = max(-24.0, min(24.0, total_hz))
+            y = _apply_age_timbre_shift(y, f"{total_hz:+.0f}Hz")
         return y
     except Exception:
         return np.zeros(0, np.float32)
@@ -383,14 +399,15 @@ def place_audios_on_track(segs: list[dict], audios: list[np.ndarray], speeds: li
     return track, info
 
 
-def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0) -> str:
-    """Generate a short WAV file for the GUI 'Nghe thử giọng' button (Edge TTS) with speed support."""
+def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0,
+                           pitch_hz: int = 0) -> str:
+    """Generate a short WAV file for the GUI 'Nghe thử giọng' button (Edge TTS) with speed & pitch support."""
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
     rate = _rate_str(base_sp)
     with tempfile.TemporaryDirectory() as td:
         mp3_p = os.path.join(td, "preview.mp3")
         res = _synth_many([(text, voice_spec, rate, mp3_p)], concurrency=1, allow_fail=False)
-        y = _load_tts(res[0] if res else "", voice_spec=voice_spec)
+        y = _load_tts(res[0] if res else "", voice_spec=voice_spec, extra_pitch_hz=pitch_hz)
         if len(y) == 0:
             raise RuntimeError("Không tạo được âm thanh mẫu")
         peak = float(np.max(np.abs(y)))
@@ -402,7 +419,7 @@ def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_spee
 
 def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str,
                      max_speedup: float = 1.50, min_gap_ms: int = 150,
-                     speech_speed: float = 1.0,
+                     speech_speed: float = 1.0, pitch_hz: int = 0,
                      log=print, progress=None, cancelled=None):
     """Synthesize and place dubbed speech with Edge TTS, user speed control, breath pauses & elastic alignment.
 
@@ -439,7 +456,7 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
         log=log,
     )
 
-    audios = [_load_tts(p, voice_spec=s["voice"]) for p, s in zip(paths1, segs)]
+    audios = [_load_tts(p, voice_spec=s["voice"], extra_pitch_hz=pitch_hz) for p, s in zip(paths1, segs)]
     nat_durs = [len(y) / SR for y in audios]
     budgets = compute_elastic_budgets(segs, nat_durs, total_duration, min_gap_ms=min_gap_ms)
 
@@ -469,7 +486,7 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
             log=log,
         )
         for k, p2 in zip(job2_keys, paths2):
-            y2 = _load_tts(p2, voice_spec=segs[k]["voice"])
+            y2 = _load_tts(p2, voice_spec=segs[k]["voice"], extra_pitch_hz=pitch_hz)
             if len(y2) > 0:
                 audios[k] = y2
 

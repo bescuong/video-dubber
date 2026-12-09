@@ -1094,7 +1094,17 @@ class DownloaderTab(QWidget):
 
     def _open_row_file(self, r: int, _c: int):
         if 0 <= r < len(self.tasks) and self.tasks[r].output_path:
-            _open_file_or_folder(self.tasks[r].output_path)
+            p = self.tasks[r].output_path
+            if os.path.isfile(p) and Path(p).suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}:
+                from . import video_player
+                dlg = video_player.VideoPlayerDialog(p, parent=self)
+                if not hasattr(self, "_open_players"):
+                    self._open_players = []
+                self._open_players = [x for x in self._open_players if x.isVisible()]
+                self._open_players.append(dlg)
+                dlg.show()
+                return
+            _open_file_or_folder(p)
 
     def _send_selected_to_dub(self):
         for r in self._selected_task_indices():

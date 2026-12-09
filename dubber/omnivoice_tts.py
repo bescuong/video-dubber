@@ -30,6 +30,7 @@ from .media import load_audio, save_wav
 from .tts import (
     SR,
     _trim_silence,
+    apply_pitch_shift,
     place_audios_on_track,
     sanitize_tts_text,
 )
@@ -514,6 +515,7 @@ def synthesize_preview_wav_omnivoice(
     use_gpu: bool = True,
     num_step: int = 16,
     speech_speed: float = 1.0,
+    pitch_hz: int = 0,
     log: Callable[[str], None] = print,
 ) -> str:
     """Synthesize a live preview WAV clip using OmniVoice for the GUI '🔊 Nghe thử giọng' button."""
@@ -585,6 +587,8 @@ def synthesize_preview_wav_omnivoice(
     y = np.concatenate(parts_audio) if parts_audio else np.zeros(0, dtype=np.float32)
     if len(y) == 0:
         raise RuntimeError("OmniVoice không tạo được âm thanh mẫu.")
+    if int(pitch_hz or 0) != 0:
+        y = apply_pitch_shift(y, int(pitch_hz))
     peak = float(np.max(np.abs(y)))
     if peak > 0.01:
         y = y * (0.88 / peak)
@@ -605,6 +609,7 @@ def synthesize_track_omnivoice(
     min_gap_ms: int = 240,
     num_step: int = 16,
     speech_speed: float = 1.0,
+    pitch_hz: int = 0,
     diarization_mode: str = "auto_multi",
     log: Callable[[str], None] = print,
     progress=None,
@@ -883,6 +888,8 @@ def synthesize_track_omnivoice(
                         _synth_single_item(x)
 
         final_audios = [a if a is not None else np.zeros(0, np.float32) for a in audios]
+        if int(pitch_hz or 0) != 0:
+            final_audios = [apply_pitch_shift(a, int(pitch_hz)) if len(a) > 0 else a for a in final_audios]
         track, info = place_audios_on_track(segs, final_audios, speeds, total_duration, min_gap_ms=min_gap_ms)
         if progress:
             progress(1.0)

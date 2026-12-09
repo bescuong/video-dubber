@@ -142,6 +142,11 @@ STAGE_OCR = "Quét phụ đề cũ (OCR)"
 STAGE_RENDER = "Xuất video"
 
 
+class NoSpeechError(RuntimeError):
+    """Raised when a video contains only background music / silence with zero human dialogue."""
+    pass
+
+
 class Callbacks:
     def __init__(self, log=None, progress=None, cancelled=None):
         self.log = log or (lambda m: print(m, flush=True))
@@ -341,8 +346,8 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         stage_times.append(f"Whisper {time.time() - ts:.1f}s")
         cb.check()
         if not segs:
-            raise RuntimeError(
-                "Không nhận dạng được lời thoại nào trong video.\n"
+            raise NoSpeechError(
+                "Không nhận dạng được lời thoại nào trong video (video chỉ có nhạc nền hoặc im lặng).\n"
                 "👉 Nếu video chỉ có chữ phụ đề hiển thị (không có tiếng nói), hãy đổi 'Chế độ xử lý' "
                 "sang '📝 Chỉ dịch phụ đề chữ trên video (OCR)'."
             )
@@ -396,39 +401,66 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
     if src_obj.nllb == tgt.nllb and settings.source_lang == settings.target_lang:
         translations = [s["text"] for s in segs]
         p(1.0)
+    elif getattr(settings, "translation_engine", "gemini") == "google_free":
+        from .translate import translate_google_free
+        translations = translate_google_free(
+            [s["text"] for s in segs],
+            src_lang=src_code,
+            tgt_lang=settings.target_lang,
+            log=cb.log,
+            progress=p,
+            cancelled=cb.cancelled,
+        )
     elif getattr(settings, "translation_engine", "gemini") == "gemini":
         from . import auth, gemini_translate
         acc_key = auth.get_account_gemini_key()
         if not acc_key:
-            raise RuntimeError(
-                "Bạn đang chọn dịch kịch bản bằng Gemini AI nhưng tài khoản chưa lưu khóa API!\n"
-                "👉 Vui lòng bấm nút '🔑 Gemini API' ở góc trên thanh tiêu đề để nhập khóa API "
-                "(hoặc đổi sang 'NLLB Offline' trong Tùy chỉnh nâng cao)."
-            )
-        try:
-            translations = gemini_translate.translate_script_with_gemini(
-                segments=segs,
-                src_lang_name=src_obj.name,
-                tgt_lang_name=tgt.name,
-                raw_api_keys=acc_key,
-                style_code=getattr(settings, "translation_style", "auto_natural"),
-                custom_notes=getattr(settings, "translation_notes", ""),
+            cb.log("ℹ Chưa cấu hình khóa Gemini API ➜ Tự động chuyển sang 🌐 Google Dịch Miễn Phí (không cần API Key)...")
+            from .translate import translate_google_free
+            translations = translate_google_free(
+                [s["text"] for s in segs],
+                src_lang=src_code,
+                tgt_lang=settings.target_lang,
                 log=cb.log,
                 progress=p,
                 cancelled=cb.cancelled,
             )
-        except InterruptedError:
-            raise
-        except Exception as gem_err:
-            if getattr(settings, "gemini_fallback_nllb", True) and "không hợp lệ" not in str(gem_err).lower():
-                cb.log(f"⚠ Gemini AI hết lượt sử dụng ({gem_err}) ➜ Tự động chuyển sang mô hình dự phòng NLLB-200 Offline...")
-                from .translate import translate
-                translations = translate(
-                    [s["text"] for s in segs], src_obj.nllb, tgt.nllb,
-                    settings.nllb_model, settings.use_gpu, cb.log, p
+        else:
+            try:
+                translations = gemini_translate.translate_script_with_gemini(
+                    segments=segs,
+                    src_lang_name=src_obj.name,
+                    tgt_lang_name=tgt.name,
+                    raw_api_keys=acc_key,
+                    style_code=getattr(settings, "translation_style", "auto_natural"),
+                    custom_notes=getattr(settings, "translation_notes", ""),
+                    log=cb.log,
+                    progress=p,
+                    cancelled=cb.cancelled,
                 )
-            else:
+            except InterruptedError:
                 raise
+            except Exception as gem_err:
+                if getattr(settings, "gemini_fallback_nllb", True) and "không hợp lệ" not in str(gem_err).lower():
+                    cb.log(f"⚠ Gemini AI hết lượt ({gem_err}) ➜ Tự động chuyển sang 🌐 Google Dịch Miễn Phí...")
+                    try:
+                        from .translate import translate_google_free
+                        translations = translate_google_free(
+                            [s["text"] for s in segs],
+                            src_lang=src_code,
+                            tgt_lang=settings.target_lang,
+                            log=cb.log,
+                            progress=p,
+                            cancelled=cb.cancelled,
+                        )
+                    except Exception:
+                        from .translate import translate
+                        translations = translate(
+                            [s["text"] for s in segs], src_obj.nllb, tgt.nllb,
+                            settings.nllb_model, settings.use_gpu, cb.log, p
+                        )
+                else:
+                    raise
     elif getattr(settings, "translation_engine", "gemini") == "offline_llm":
         from . import llm_engine
         translations = llm_engine.translate_script_offline(
@@ -774,6 +806,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 min_gap_ms=getattr(settings, "min_gap_ms", 240),
                 num_step=int(getattr(settings, "omnivoice_steps", 16)),
                 speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                pitch_hz=int(getattr(settings, "voice_pitch_hz", 0)),
                 diarization_mode=getattr(settings, "diarization_mode", "auto_multi"),
                 log=cb.log,
                 progress=p,
@@ -787,6 +820,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 max_speedup=settings.max_speedup,
                 min_gap_ms=getattr(settings, "min_gap_ms", 240),
                 speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                pitch_hz=int(getattr(settings, "voice_pitch_hz", 0)),
                 log=cb.log,
                 progress=p,
                 cancelled=cb.cancelled,
@@ -863,6 +897,41 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         encoding="utf-8-sig",
     )
 
+    # 4b. Static Logo & Moving Watermark Detection (Delogo / Telea / AI LaMa Patch)
+    wm_eraser = None
+    wm_enabled = bool(getattr(settings, "remove_watermarks", False)) or bool(getattr(settings, "wm_boxes", None))
+    if wm_enabled:
+        from . import watermark
+        sub_roi = (
+            float(getattr(settings, "sub_region_left", 0.02)),
+            float(getattr(settings, "sub_region_top", 0.72)),
+            float(getattr(settings, "sub_region_right", 0.98)),
+            float(getattr(settings, "sub_region_bottom", 0.98)),
+        )
+        static_wm_boxes = [list(b) for b in (getattr(settings, "wm_boxes", None) or []) if len(b) == 4]
+        if getattr(settings, "wm_auto_static", True) and not static_wm_boxes:
+            static_wm_boxes = watermark.detect_static_corner_logos(video, sub_roi=sub_roi, log=cb.log)
+        dyn_tracks = []
+        if getattr(settings, "wm_auto_moving", False):
+            dyn_tracks = watermark.detect_moving_watermarks(
+                video, info, sub_roi=sub_roi, sample_fps=2.0, log=cb.log, cancelled=cb.cancelled
+            )
+        if static_wm_boxes or dyn_tracks:
+            wm_method = getattr(settings, "wm_method", "telea") or "telea"
+            wm_eraser = watermark.WatermarkEraser(
+                W, H,
+                static_boxes=static_wm_boxes,
+                dynamic_tracks=dyn_tracks,
+                method=wm_method,
+                use_gpu=settings.use_gpu,
+                log=cb.log,
+                cancelled=cb.cancelled,
+            )
+            cb.log(
+                f"🚫 Xóa Logo & Watermark ({wm_eraser.method}): {len(static_wm_boxes)} vùng tĩnh"
+                + (f" + {len(dyn_tracks)} đoạn động" if dyn_tracks else "")
+            )
+
     # 5. Video Encode & Subtitle Burn (ROI Strip Patching + GPU hwaccel decode + GPU NVENC/AMF/QSV encode!)
     ts = time.time()
     p = cb.stage(STAGE_RENDER)
@@ -878,11 +947,23 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     hwaccel = prof.ffmpeg_hwaccel if settings.use_gpu else ""
     vf = [f"subtitles={ass_name}"] if settings.burn_new_subs else []
     use_blur = settings.blur_old_subs and any(s["blocks"] for s in samples)
+    use_wm = bool(wm_eraser is not None and wm_eraser.has_work())
+    # Fast native FFmpeg delogo shortcut when ONLY static boxes + delogo + no subtitle blur
+    if use_wm and not use_blur and wm_eraser.method == "delogo" and not wm_eraser.dynamic_tracks:
+        delogo_filters = []
+        for (x1, y1, x2, y2) in wm_eraser.static_pix:
+            dx = max(1, min(W - 4, x1))
+            dy = max(1, min(H - 4, y1))
+            dw = max(2, min(W - dx - 1, x2 - x1))
+            dh = max(2, min(H - dy - 1, y2 - y1))
+            delogo_filters.append(f"delogo=x={dx}:y={dy}:w={dw}:h={dh}")
+        vf = delogo_filters + vf
+        use_wm = False
     enc_label = f"{encoder} (GPU Hardware MFT)" if encoder == "h264_mf" else encoder
     dur_sec = max(0.1, float(info["duration"]))
     log_f = open(wd / "ffmpeg_render.log", "wb")
     try:
-        if not use_blur:
+        if not use_blur and not use_wm:
             cb.log(f"Mã hóa video đầu ra trực tiếp bằng {enc_label}")
             cmd = ["ffmpeg", "-y", "-progress", "pipe:1", "-nostats"]
             if hwaccel:
@@ -925,13 +1006,13 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                     proc.stdout.close()
             proc.wait()
         else:
-            blur = Blurrer(samples, settings.ocr_fps, W, H, settings.blur_style)
+            blur = Blurrer(samples, settings.ocr_fps, W, H, settings.blur_style) if use_blur else None
             fps_str = info["fps_str"] or f"{info['fps']}"
-            strip_bounds = blur.compute_strip_bounds()
-            use_strip_patch = bool(strip_bounds and (strip_bounds[2] * strip_bounds[3]) <= 0.65 * (W * H))
+            strip_bounds = blur.compute_strip_bounds() if (blur is not None and not use_wm) else None
+            use_strip_patch = bool(not use_wm and strip_bounds and (strip_bounds[2] * strip_bounds[3]) <= 0.65 * (W * H))
             total = max(1, int(info["duration"] * info["fps"]))
             fps = info["fps"]
-            n_workers = max(1, int(prof.blur_workers))
+            n_workers = 1 if (use_wm and wm_eraser.method == "lama_ai") else max(1, int(prof.blur_workers))
             max_inflight = n_workers * 3
 
             if use_strip_patch:
@@ -1044,7 +1125,10 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 )
 
                 def _process_frame_bytes(frm_copy, t_sec: float) -> bytes:
-                    return blur.apply(frm_copy, t_sec).tobytes()
+                    f_out = blur.apply(frm_copy, t_sec) if blur is not None else frm_copy
+                    if use_wm and wm_eraser is not None:
+                        f_out = wm_eraser.apply(f_out, t_sec)
+                    return f_out.tobytes()
 
                 try:
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
@@ -1052,7 +1136,8 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                         written = 0
                         for i, frame in media.read_frames(video, fps_str, W, H, hwaccel=hwaccel):
                             t_sec = i / fps
-                            if not blur.rects_at(t_sec):
+                            need_blur_now = bool(blur is not None and blur.rects_at(t_sec))
+                            if not need_blur_now and not use_wm:
                                 raw_b = frame.tobytes()
                                 pending_q.append(pool.submit(lambda b=raw_b: b))
                             else:

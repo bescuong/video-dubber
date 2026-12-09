@@ -1,5 +1,5 @@
 """Language table, server-verified Microsoft Edge Neural Voice catalog, and default settings."""
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import List, Dict
 
 
@@ -283,7 +283,7 @@ class Settings:
     source_lang: str = "auto"            # "auto" or key of LANGUAGES
     target_lang: str = "vi"
     whisper_model: str = "medium"
-    translation_engine: str = "gemini"   # "gemini" (AI Context Script) | "offline_llm" (Local Qwen GGUF/Ollama) | "nllb" (Offline MT)
+    translation_engine: str = "gemini"   # "gemini" | "google_free" | "offline_llm" | "nllb"
     offline_llm_model: str = "qwen2.5-3b" # "qwen2.5-3b" | "qwen2.5-7b" | "ollama"
     translation_style: str = "auto_natural"  # key of gemini_translate.TRANSLATION_STYLES
     translation_notes: str = ""          # custom pronoun/glossary instructions
@@ -297,6 +297,7 @@ class Settings:
     dub_volume: float = 1.10
     keep_orig_audio_track: bool = False  # Keep original audio as secondary audio stream (Track 2) in MP4
     speech_speed: float = 1.00           # User-adjustable base voice speed (0.70x slower .. 1.50x faster)
+    voice_pitch_hz: int = 0              # User-adjustable voice pitch offset (-20Hz deeper .. +20Hz brighter)
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)
     min_gap_ms: int = 240                # natural 240ms breath pause between consecutive sentences
     diarization_mode: str = "auto_multi" # "auto_multi" | "single_auto" | "force_male" | "force_female"
@@ -320,6 +321,12 @@ class Settings:
     sub_font_size: int = 0               # 0 = auto consistent size
     sub_place_on_old: bool = True        # align unified subtitle Y-band with old subs
     sub_bg_box: bool = False             # semi-transparent dark backdrop behind new subtitle text
+    # Logo & Watermark Removal (Static multi-box + Moving/Bouncing tracker + Delogo/Telea/AI LaMa Patch)
+    remove_watermarks: bool = False
+    wm_boxes: List[List[float]] = field(default_factory=list)  # normalized [x1, y1, x2, y2] static boxes
+    wm_auto_static: bool = True          # auto-detect persistent corner logos if no manual box drawn
+    wm_auto_moving: bool = False         # track moving/bouncing watermarks (TikTok/Douyin/Kuaishou)
+    wm_method: str = "telea"             # "delogo" | "telea" | "lama_ai"
     # Re-up framing & post copy
     reup_enabled: bool = False           # Apply Re-up frame/PiP/logo in the same pass
     reup_aspect: str = "9:16"            # "original" | "9:16" | "1:1" | "4:5" | "16:9"

@@ -1,7 +1,5 @@
 {
-  "version": "3.5.2",
+  "version": "3.6.0",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản vá nóng v3.5.2 — Khắc phục lỗi `name 're' is not defined` khi nghe thử giọng bằng OmniVoice AI với đoạn văn mẫu mới.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.5.2/VideoDubber_HotPatch_v3.5.2.zip",
-  "sha256": "4439834c9950875fe90055705a15f0c8fd53116e6dd6e2e229a10c82d30b3d00"
+  "notes": "Bản nâng cấp lớn v3.6.0 — Quét Kênh 7 Nền Tảng, Hàng Chờ Chỉnh Sửa & Xóa Triệt Để Logo/Watermark:\n- Quét Kênh & Hàng Chờ Chỉnh Sửa 2 Giai Đoạn (Tab 5): Hỗ trợ 7 nền tảng (YouTube, TikTok, Douyin, Facebook Reels, Bilibili WBI + Edge/Chrome CDP vượt chặn 412, Weibo, Hongguo), tự dịch tiêu đề sang Tiếng Việt, chuyển nhanh Grid View (3 cột ảnh bìa) ⇄ List View (Bảng).\n- Luồng Hàng Chờ linh hoạt: Tách rõ '⬇ Tải vào Hàng Chờ' (tải xong dừng để chỉnh sửa, chưa tự động dịch), nút '✏' trên từng video đẩy thẳng sang Tab 1 để vẽ khung/sửa lời dịch, '🎙 Lồng Hàng Chờ' và '⚡ Tải & Lồng ngay'.\n- Xóa Logo Góc & Watermark Chạy Xung Quanh (3 cấp độ): Vẽ nhiều khung xóa Logo màu cam + '🔍 Tự dò Logo tĩnh' + '🔄 Tự bám Watermark nhảy góc/chạy ngang' (TikTok/Douyin/Kuaishou/Bilibili) với 3 thuật toán: Delogo mịn (siêu tốc), Inpaint Telea (sạch), và AI LaMa Patch ONNX (~198MB tải tự động lần đầu, tái tạo nền siêu sạch chạy mượt trên GTX 1060 3GB).\n- Bổ sung Trình phát Video tích hợp ('▶ Xem video'), Hộp thoại Nhật ký Hệ thống ('📜 Logs'), Google Dịch Miễn Phí 100% không cần API Key, chỉnh Tông giọng (Pitch -20..+20Hz) và nút '◧' thu gọn thanh bên trái."
 }
