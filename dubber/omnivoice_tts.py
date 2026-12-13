@@ -232,7 +232,13 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
                 pass
 
     configure_cpu_threads(prof)
-    log(f"Đang tải mô hình giọng đọc OmniVoice AI trên CPU ({prof.cpu_threads} luồng)...")
+    if use_gpu and prof.vendor in ("amd", "intel"):
+        log(
+            f"ℹ OmniVoice AI cần nhân NVIDIA CUDA nên đang chạy trên CPU ({prof.cpu_threads} luồng · tự tối ưu 8 bước). "
+            "Mẹo: chọn '☁️ Giọng Edge Neural' trên máy AMD/Intel để lồng tiếng siêu tốc 0% tải CPU!"
+        )
+    else:
+        log(f"Đang tải mô hình giọng đọc OmniVoice AI trên CPU ({prof.cpu_threads} luồng)...")
     model = _from_pretrained_cache_first("cpu", torch.float32)
     model.eval()
     _MODEL_CACHE["cpu"] = model
@@ -567,6 +573,9 @@ def synthesize_preview_wav_omnivoice(
 
     parts_audio: list[np.ndarray] = []
     pause = np.zeros(int(round(0.22 * SR)), dtype=np.float32)
+    import torch as _torch
+    _on_cuda = bool(use_gpu and _torch.cuda.is_available())
+    eff_step = max(8, min(32, int(num_step))) if _on_cuda else 8
     for ch_txt in chunks:
         audios = model.generate(
             text=ch_txt,
@@ -574,7 +583,7 @@ def synthesize_preview_wav_omnivoice(
             voice_clone_prompt=prompt,
             instruct=instruct if prompt is None else None,
             speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
-            num_step=max(8, min(32, int(num_step))),
+            num_step=eff_step,
             denoise=True,
             postprocess_output=True,
         )
@@ -631,7 +640,9 @@ def synthesize_track_omnivoice(
     segs = [s for _, s in active_pairs]
     min_gap = max(0.14, float(min_gap_ms) / 1000.0)
     lang_code = _lang_for_omnivoice(target_lang)
-    steps = max(8, min(32, int(num_step)))
+    import torch as _torch
+    _on_cuda = bool(use_gpu and _torch.cuda.is_available())
+    steps = max(8, min(32, int(num_step))) if _on_cuda else min(8, max(6, int(num_step)))
     preset = preset or "design_auto"
 
     if progress:

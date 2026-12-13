@@ -88,6 +88,11 @@ datas += copy_metadata('edge_tts')
 datas += copy_metadata('omnivoice')
 datas += copy_metadata('accelerate')
 datas += copy_metadata('safetensors')
+for _opt_meta in ('onnxruntime-directml', 'onnxruntime'):
+    try:
+        datas += copy_metadata(_opt_meta)
+    except Exception:
+        pass
 
 # Hidden imports
 hiddenimports = [
@@ -150,6 +155,8 @@ hiddenimports = [
     'PySide6.QtCore',
     'PySide6.QtGui',
     'PySide6.QtWidgets',
+    'PySide6.QtMultimedia',
+    'PySide6.QtMultimediaWidgets',
 ]
 # Static filesystem submodule collector (fast & immune to Windows DLL search order in subprocesses)
 def _walk_pkg(pkg_name, skip_prefixes=()):

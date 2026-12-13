@@ -40,11 +40,14 @@ def _resample_channels(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndar
 def separate_3stems_array(
     audio_44k: np.ndarray,
     orig_sr: int = 44100,
+    use_gpu: bool = True,
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, np.ndarray]:
     """Separate stereo/mono `audio` `(C, N)` into `{'speech': ..., 'music': ..., 'sfx': ...}` at `orig_sr`."""
+    from . import gpu_accel
+    providers = gpu_accel.get_ort_gpu_providers(use_gpu=use_gpu, log=log)
     import onnxruntime as ort
     import torch
 
@@ -62,15 +65,24 @@ def separate_3stems_array(
     ch_count, total_samples = wav48.shape
 
     sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess_opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() if "os" in globals() else 4) or 4))
-    providers = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
-    if not providers:
-        providers = ["CPUExecutionProvider"]
+    has_dml = any(
+        (pr[0] if isinstance(pr, tuple) else str(pr)) == "DmlExecutionProvider"
+        for pr in providers
+    )
+    if has_dml:
+        sess_opts.enable_mem_pattern = False
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+    try:
+        session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
+    except Exception:
+        session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
 
     if log:
-        log(f"🎵 BandIt v2 đang tách 3 kênh (Lời nói · Nhạc nền · Hiệu ứng SFX) [{providers[0].replace('ExecutionProvider', '')}]...")
-
-    session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
+        active_lbl = gpu_accel.provider_display_name(session.get_providers())
+        log(f"🎵 BandIt v2 đang tách 3 kênh (Lời nói · Nhạc nền · Hiệu ứng SFX) [{active_lbl}]...")
     window = torch.hann_window(WIN_LEN, dtype=torch.float32)
 
     chunk_samples = int(CHUNK_SEC * BANDIT_SR)

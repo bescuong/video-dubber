@@ -114,6 +114,12 @@ def _setup_ssl_certificates():
 _setup_windows_dlls()
 _setup_ssl_certificates()
 
+try:
+    from .gpu_accel import activate_cached_directml_ort
+    activate_cached_directml_ort()
+except Exception:
+    pass
+
 
 def _setup_resilient_hf_hub():
     """Harden `huggingface_hub` (`httpx2` / `httpx`) against stale keep-alive sockets and

@@ -100,7 +100,7 @@ def _separate_long_video_chunked(
                 if chunk_aud.shape[1] == 0:
                     break
                 stems = bandit_sep.separate_3stems_array(
-                    chunk_aud, orig_sr=SR, log=(cb.log if ci == 0 else (lambda _m: None)),
+                    chunk_aud, orig_sr=SR, use_gpu=use_gpu, log=(cb.log if ci == 0 else (lambda _m: None)),
                     progress=lambda f, b=ci / n_chunks, w=1.0 / n_chunks: prog_fn(0.05 + 0.92 * (b + w * f)),
                     cancelled=cb.cancelled,
                 )
@@ -294,7 +294,7 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                         p(0.05)
                         cb.check()
                         stems = bandit_sep.separate_3stems_array(
-                            audio, orig_sr=SR, log=cb.log,
+                            audio, orig_sr=SR, use_gpu=settings.use_gpu, log=cb.log,
                             progress=lambda f: p(0.05 + 0.92 * f), cancelled=cb.cancelled
                         )
                         media.save_wav(vocals_p, stems["speech"], SR)
@@ -714,7 +714,13 @@ def _pick_encoder(use_gpu: bool, W: int = 1920, H: int = 1080) -> str:
     # which activates NVIDIA NVENC / AMD AMF / Intel QSV on ALL Windows driver versions!
     candidates = [
         ("h264_nvenc", ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p"]),
-        ("h264_amf", ["-c:v", "h264_amf", "-pix_fmt", "yuv420p"]),
+        (
+            "h264_amf",
+            [
+                "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
+                "-rc", "cqp", "-qp_i", "22", "-qp_p", "23", "-pix_fmt", "yuv420p",
+            ],
+        ),
         ("h264_qsv", ["-c:v", "h264_qsv", "-pix_fmt", "nv12"]),
         ("h264_mf", ["-c:v", "h264_mf", "-hw_encoding", "true", "-rate_control", "u_vbr", "-b:v", "4000k", "-pix_fmt", "nv12"]),
     ]
@@ -739,7 +745,10 @@ def _enc_args(encoder: str, crf: int, W: int = 1920, H: int = 1080, fps: float =
         nv_preset = "p4" if get_hw_profile().compute_major >= 7 else "p3"
         return ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p"]
     if encoder == "h264_amf":
-        return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "yuv420p"]
+        return [
+            "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
+            "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "yuv420p",
+        ]
     if encoder == "h264_qsv":
         return ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", str(crf + 1), "-pix_fmt", "nv12"]
     if encoder == "h264_mf":
@@ -914,7 +923,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         dyn_tracks = []
         if getattr(settings, "wm_auto_moving", False):
             dyn_tracks = watermark.detect_moving_watermarks(
-                video, info, sub_roi=sub_roi, sample_fps=2.0, log=cb.log, cancelled=cb.cancelled
+                video, info, sub_roi=sub_roi, sample_fps=2.0, use_gpu=settings.use_gpu, log=cb.log, cancelled=cb.cancelled
             )
         if static_wm_boxes or dyn_tracks:
             wm_method = getattr(settings, "wm_method", "telea") or "telea"
@@ -948,9 +957,9 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     vf = [f"subtitles={ass_name}"] if settings.burn_new_subs else []
     use_blur = settings.blur_old_subs and any(s["blocks"] for s in samples)
     use_wm = bool(wm_eraser is not None and wm_eraser.has_work())
-    # Fast native FFmpeg delogo shortcut when ONLY static boxes + delogo + no subtitle blur
-    if use_wm and not use_blur and wm_eraser.method == "delogo" and not wm_eraser.dynamic_tracks:
-        delogo_filters = []
+    # Fast native FFmpeg delogo shortcut for static corner boxes (works BOTH standalone AND combined with ROI Strip Patching!)
+    delogo_filters: list[str] = []
+    if use_wm and wm_eraser.method == "delogo" and not wm_eraser.dynamic_tracks:
         for (x1, y1, x2, y2) in wm_eraser.static_pix:
             dx = max(1, min(W - 4, x1))
             dy = max(1, min(H - 4, y1))
@@ -1018,10 +1027,14 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             if use_strip_patch:
                 bx, by, bw, bh = strip_bounds
                 saved_pct = max(1, int(round(100.0 * (1.0 - (bw * bh) / max(1, W * H)))))
+                delogo_note = f" + {len(delogo_filters)} vùng Delogo" if delogo_filters else ""
                 cb.log(
-                    f"⚡ Xuất video Ghép Dải Vá Cục Bộ ({bw}x{bh} px · giảm {saved_pct}% băng thông RAM · {n_workers} luồng) bằng {enc_label}"
+                    f"⚡ Xuất video Ghép Dải Vá Cục Bộ ({bw}x{bh} px{delogo_note} · giảm {saved_pct}% băng thông RAM · {n_workers} luồng) bằng {enc_label}"
                 )
-                sub_tail = f",subtitles={ass_name}" if settings.burn_new_subs else ""
+                post_filters = list(delogo_filters)
+                if settings.burn_new_subs:
+                    post_filters.append(f"subtitles={ass_name}")
+                sub_tail = ("," + ",".join(post_filters)) if post_filters else ""
                 fc = (
                     f"[0:v]fps={fps_str},scale={W}:{H}[base];"
                     f"[base][1:v]overlay={bx}:{by}:shortest=1{sub_tail}[vout]"

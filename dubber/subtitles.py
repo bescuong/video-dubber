@@ -77,10 +77,21 @@ def detect_script_lang(texts: list[str], fallback: str = "en") -> str:
 # =============================================================================
 # 1. SUBTITLE DETECTION & TEMPORAL STABILIZATION
 # =============================================================================
-def _get_ocr_engine(intra_threads: int | None = None):
+def _get_ocr_engine(intra_threads: int | None = None, use_gpu: bool = False):
+    import logging
+    from . import gpu_accel
+    from .hw_profile import get_hw_profile
+
+    if use_gpu:
+        gpu_accel.ensure_directml_ort()
+    import onnxruntime as ort
     from rapidocr_onnxruntime import RapidOCR
     from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH, read_yaml, update_model_path
-    from .hw_profile import get_hw_profile
+
+    logging.getLogger("OrtInferSession").setLevel(logging.ERROR)
+    avail = ort.get_available_providers() if use_gpu else []
+    use_cuda = "CUDAExecutionProvider" in avail
+    use_dml = (not use_cuda) and ("DmlExecutionProvider" in avail)
 
     nthr = intra_threads or max(2, get_hw_profile().cpu_threads)
     cfg = update_model_path(read_yaml(DEFAULT_CFG_PATH))
@@ -88,20 +99,43 @@ def _get_ocr_engine(intra_threads: int | None = None):
         if sec in cfg:
             cfg[sec]["intra_op_num_threads"] = nthr
             cfg[sec]["inter_op_num_threads"] = 1
+            if sec in ("Det", "Cls", "Rec"):
+                cfg[sec]["use_cuda"] = use_cuda
+                cfg[sec]["use_dml"] = use_dml
     # Crucial: `limit_type: min` blew 960x140 subtitle strips up to 5056x736 (4K)! `max` keeps native crispness at 35x speed!
     cfg["Det"]["limit_type"] = "max"
     cfg["Det"]["limit_side_len"] = 736
 
-    eng = RapidOCR()
+    eng = RapidOCR(
+        det_limit_type="max",
+        det_limit_side_len=736,
+        det_use_cuda=use_cuda,
+        cls_use_cuda=use_cuda,
+        rec_use_cuda=use_cuda,
+        det_use_dml=use_dml,
+        cls_use_dml=use_dml,
+        rec_use_dml=use_dml,
+    )
     from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
     eng.text_det = TextDetector(cfg["Det"])
     return eng
 
 
-def _get_fast_text_detector(intra_threads: int = 2):
-    """Lightweight detection-only ONNX engine (`0.06s` init, `~18ms/frame`, zero OpenMP spinlock thrashing)."""
+def _get_fast_text_detector(intra_threads: int = 2, use_gpu: bool = False):
+    """Lightweight detection-only ONNX engine (supports DirectML/CUDA GPU or multi-core CPU)."""
+    import logging
+    from . import gpu_accel
+
+    if use_gpu:
+        gpu_accel.ensure_directml_ort()
+    import onnxruntime as ort
     from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH, read_yaml, update_model_path
     from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
+
+    logging.getLogger("OrtInferSession").setLevel(logging.ERROR)
+    avail = ort.get_available_providers() if use_gpu else []
+    use_cuda = "CUDAExecutionProvider" in avail
+    use_dml = (not use_cuda) and ("DmlExecutionProvider" in avail)
 
     cfg = update_model_path(read_yaml(DEFAULT_CFG_PATH))
     det_cfg = dict(cfg["Det"])
@@ -109,6 +143,8 @@ def _get_fast_text_detector(intra_threads: int = 2):
     det_cfg["limit_side_len"] = 736
     det_cfg["intra_op_num_threads"] = max(1, int(intra_threads))
     det_cfg["inter_op_num_threads"] = 1
+    det_cfg["use_cuda"] = use_cuda
+    det_cfg["use_dml"] = use_dml
     return TextDetector(det_cfg)
 
 
@@ -174,8 +210,8 @@ def recognize_crop_rapidocr(engine, img: np.ndarray) -> str:
         return ""
 
 
-def _get_detector():
-    engine = _get_ocr_engine()
+def _get_detector(use_gpu: bool = False):
+    engine = _get_ocr_engine(use_gpu=use_gpu)
     return lambda img: _detect_boxes_with_engine(engine, img)
 
 
@@ -351,14 +387,26 @@ def detect_subtitles(video, info, settings, log=print, progress=None, cancelled=
     prof = get_hw_profile()
     want_hw = getattr(settings, "use_gpu", True) if use_hwaccel is None else bool(use_hwaccel)
     hw = prof.ffmpeg_hwaccel if want_hw else ""
-    n_workers = max(1, int(getattr(prof, "ocr_workers", 2)))
+    use_gpu_ocr = False
+    if want_hw:
+        try:
+            from . import gpu_accel
+            ov_p = gpu_accel.get_ort_gpu_providers(use_gpu=True)
+            use_gpu_ocr = len(ov_p) > 1
+        except Exception:
+            use_gpu_ocr = False
+    if use_gpu_ocr:
+        n_workers = 1 if prof.vram_gb < 4.5 else 2
+    else:
+        n_workers = max(1, int(getattr(prof, "ocr_workers", 2)))
     W, H = info["width"], info["height"]
     sfps = float(settings.ocr_fps)
     total = max(1, int(info["duration"] * sfps))
     left, top, right, bottom = get_roi_fractions(settings)
     custom_x = (left > 0.05) or (right < 0.95)
+    ocr_dev_lbl = "GPU DirectML/CUDA" if use_gpu_ocr else f"{n_workers} luồng CPU"
     log(
-        f"Quét phụ đề cũ bằng OCR ({sfps:g} fps · {n_workers} luồng song song, khung: "
+        f"Quét phụ đề cũ bằng OCR ({sfps:g} fps · {ocr_dev_lbl}, khung: "
         f"X {int(left*100)}%→{int(right*100)}%, Y {int(top*100)}%→{int(bottom*100)}%, ~{total} khung)..."
     )
 
@@ -368,7 +416,7 @@ def detect_subtitles(video, info, settings, log=print, progress=None, cancelled=
     def _detect_crop_task(crop_arr: np.ndarray, h_cur: int, x0_cur: int, y0_cur: int) -> list[list[float]]:
         det = getattr(tls, "det", None)
         if det is None:
-            det = _get_fast_text_detector(intra_threads=intra_per_worker)
+            det = _get_fast_text_detector(intra_threads=intra_per_worker, use_gpu=use_gpu_ocr)
             tls.det = det
         found = []
         for bx1, by1, bx2, by2 in _detect_boxes_with_engine(det, crop_arr):
@@ -564,7 +612,7 @@ def extract_ocr_subtitles(
     """
     from .hw_profile import get_hw_profile
 
-    engine = _get_ocr_engine()
+    engine = _get_ocr_engine(use_gpu=bool(getattr(settings, "use_gpu", True)))
     prof = get_hw_profile()
     hw = prof.ffmpeg_hwaccel if getattr(settings, "use_gpu", True) else ""
     W, H = info["width"], info["height"]

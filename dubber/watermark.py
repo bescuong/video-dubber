@@ -101,20 +101,29 @@ def _get_lama_session(use_gpu: bool = False, log: Callable[[str], None] = print,
             return None
         try:
             import onnxruntime as ort
+            from . import gpu_accel
+
             opts = ort.SessionOptions()
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             opts.intra_op_num_threads = max(2, min(6, (os.cpu_count() or 4)))
-            # Keep LaMa on CPU by default on <=4GB GPUs so GPU VRAM stays free for NVENC/Whisper
-            providers = ["CPUExecutionProvider"]
-            if use_gpu:
-                try:
-                    from . import hw_profile
-                    if hw_profile.get_hw_profile().vram_gb >= 6.0 and "CUDAExecutionProvider" in ort.get_available_providers():
-                        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                except Exception:
-                    pass
-            _LAMA_SESSION = ort.InferenceSession(str(p), sess_options=opts, providers=providers)
-            log(f"🧠 Đã nạp mô hình AI LaMa Patch Inpainting ({providers[0]}).")
+            providers = gpu_accel.get_ort_gpu_providers(use_gpu=use_gpu, log=log)
+            has_dml = any(
+                (pr[0] if isinstance(pr, tuple) else str(pr)) == "DmlExecutionProvider"
+                for pr in providers
+            )
+            if has_dml:
+                opts.enable_mem_pattern = False
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            try:
+                _LAMA_SESSION = ort.InferenceSession(str(p), sess_options=opts, providers=providers)
+            except Exception:
+                if providers != ["CPUExecutionProvider"]:
+                    providers = ["CPUExecutionProvider"]
+                    _LAMA_SESSION = ort.InferenceSession(str(p), sess_options=opts, providers=providers)
+                else:
+                    raise
+            active_lbl = gpu_accel.provider_display_name(_LAMA_SESSION.get_providers())
+            log(f"🧠 Đã nạp mô hình AI LaMa Patch Inpainting ({active_lbl}).")
             return _LAMA_SESSION
         except Exception as e:
             log(f"⚠ Không thể nạp ONNX LaMa ({e}) ➜ Chuyển sang Inpaint Telea.")
@@ -274,6 +283,7 @@ def detect_moving_watermarks(
     info: dict,
     sub_roi: Optional[tuple[float, float, float, float]] = None,
     sample_fps: float = 2.0,
+    use_gpu: bool = True,
     log: Callable[[str], None] = print,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
@@ -289,8 +299,27 @@ def detect_moving_watermarks(
         return []
 
     try:
+        import logging
+        from . import gpu_accel
+        if use_gpu:
+            gpu_accel.ensure_directml_ort(log=log)
+        import onnxruntime as ort
         from rapidocr_onnxruntime import RapidOCR
-        ocr = RapidOCR()
+
+        logging.getLogger("OrtInferSession").setLevel(logging.ERROR)
+        avail = ort.get_available_providers() if use_gpu else []
+        use_cuda = "CUDAExecutionProvider" in avail
+        use_dml = (not use_cuda) and ("DmlExecutionProvider" in avail)
+        ocr = RapidOCR(
+            det_limit_type="max",
+            det_limit_side_len=736,
+            det_use_cuda=use_cuda,
+            cls_use_cuda=use_cuda,
+            rec_use_cuda=use_cuda,
+            det_use_dml=use_dml,
+            cls_use_dml=use_dml,
+            rec_use_dml=use_dml,
+        )
     except Exception as e:
         log(f"⚠ RapidOCR chưa sẵn sàng để dò watermark chạy ({e}).")
         return []

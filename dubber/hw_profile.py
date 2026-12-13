@@ -48,6 +48,14 @@ class HardwareProfile:
     ocr_workers: int = 2         # Parallel RapidOCR worker pool size (scales up on Xeon / multi-core CPUs)
     cpu_single_score: float = 1.0  # Real single-core micro-benchmark score (~1.0 = modern Core i5)
 
+    @property
+    def has_cuda(self) -> bool:
+        return bool(self.cuda_available)
+
+    @property
+    def gpu_vendor(self) -> str:
+        return self.vendor
+
 
 _CACHED_PROFILE: HardwareProfile | None = None
 _CACHED_CPU_BENCH: tuple[float, int, int, int] | None = None
@@ -247,12 +255,14 @@ def _probe_nvidia_smi() -> tuple[str, str, float]:
     return "", "", 0.0
 
 
-def _probe_windows_display_adapters() -> list[str]:
-    """Fast (~20ms) Windows Registry lookup of installed GPU adapter descriptions (works on Win10 & Win11 24H2)."""
+def _probe_windows_display_adapters() -> list[tuple[str, float]]:
+    """Fast (~20ms) Windows Registry lookup of installed GPU adapters `(name, vram_gb)` (64-bit qwMemorySize aware)."""
     if sys.platform != "win32":
         return []
-    names: list[str] = []
+    adapters: list[tuple[str, float]] = []
+    seen_names: set[str] = set()
     try:
+        import struct
         import winreg
         cls_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_key) as root:
@@ -269,13 +279,31 @@ def _probe_windows_display_adapters() -> list[str]:
                     with winreg.OpenKey(root, sub_name) as sk:
                         desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
                         desc_s = str(desc).strip()
-                        if desc_s and "basic" not in desc_s.lower() and desc_s not in names:
-                            names.append(desc_s)
+                        if not desc_s or "basic" in desc_s.lower() or desc_s in seen_names:
+                            continue
+                        vram_b = 0
+                        for vn in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                            try:
+                                val, _ = winreg.QueryValueEx(sk, vn)
+                                if isinstance(val, int) and val > 0:
+                                    vram_b = val
+                                    break
+                                if isinstance(val, (bytes, bytearray)):
+                                    if len(val) >= 8:
+                                        vram_b = struct.unpack("<Q", val[:8])[0]
+                                    elif len(val) >= 4:
+                                        vram_b = struct.unpack("<I", val[:4])[0]
+                                    if vram_b > 0:
+                                        break
+                            except OSError:
+                                pass
+                        seen_names.add(desc_s)
+                        adapters.append((desc_s, round(vram_b / (1024.0 ** 3), 2) if vram_b > 0 else 0.0))
                 except OSError:
                     continue
     except Exception:
         pass
-    return names
+    return adapters
 
 
 def apply_torch_cuda_optimizations() -> None:
@@ -390,9 +418,18 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
 
     # CUDA is NOT active -> inspect whether a physical NVIDIA / AMD / Intel GPU exists!
     adapters = _probe_windows_display_adapters()
-    nv_adapter = smi_name or next((a for a in adapters if "nvidia" in a.lower() or "geforce" in a.lower() or "rtx" in a.lower() or "gtx" in a.lower()), "")
-    amd_adapter = next((a for a in adapters if "amd" in a.lower() or "radeon" in a.lower()), "")
-    intel_adapter = next((a for a in adapters if "intel" in a.lower() or "arc" in a.lower() or "iris" in a.lower()), "")
+    nv_pair = next(((a, v) for a, v in adapters if any(k in a.lower() for k in ("nvidia", "geforce", "rtx", "gtx"))), ("", 0.0))
+    # Prefer discrete Radeon RX over integrated Radeon Graphics if both exist on Ryzen desktop/laptop
+    amd_candidates = [(a, v) for a, v in adapters if "amd" in a.lower() or "radeon" in a.lower()]
+    amd_candidates.sort(key=lambda av: ("rx " in av[0].lower(), av[1]), reverse=True)
+    amd_pair = amd_candidates[0] if amd_candidates else ("", 0.0)
+    intel_candidates = [(a, v) for a, v in adapters if any(k in a.lower() for k in ("intel", "arc", "iris"))]
+    intel_candidates.sort(key=lambda av: ("arc" in av[0].lower(), av[1]), reverse=True)
+    intel_pair = intel_candidates[0] if intel_candidates else ("", 0.0)
+
+    nv_adapter = smi_name or nv_pair[0]
+    amd_adapter, amd_vram = amd_pair
+    intel_adapter, intel_vram = intel_pair
 
     if nv_adapter:
         drv_num = 0.0
@@ -438,11 +475,12 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         return prof
 
     if amd_adapter:
+        vram_tag = f"{amd_vram:.1f} GB · " if amd_vram > 0 else ""
         prof = HardwareProfile(
             tier="amd_gpu",
             vendor="amd",
             gpu_name=amd_adapter,
-            vram_gb=0.0,
+            vram_gb=amd_vram,
             cuda_available=False,
             compute_major=0,
             driver_version="",
@@ -456,7 +494,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             ffmpeg_hwaccel="d3d11va",
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
-            badge_text=f"⚡ GPU: {amd_adapter} (Mã hóa phần cứng AMF)",
+            badge_text=f"⚡ GPU: {amd_adapter} ({vram_tag}Direct3D11 + DirectML + AMF)",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
         )
@@ -464,11 +502,12 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         return prof
 
     if intel_adapter:
+        vram_tag = f"{intel_vram:.1f} GB · " if intel_vram > 0 else ""
         prof = HardwareProfile(
             tier="intel_gpu",
             vendor="intel",
             gpu_name=intel_adapter,
-            vram_gb=0.0,
+            vram_gb=intel_vram,
             cuda_available=False,
             compute_major=0,
             driver_version="",
@@ -482,7 +521,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             ffmpeg_hwaccel="d3d11va",
             blur_workers=blur_workers,
             cpu_threads=cpu_threads,
-            badge_text=f"⚡ GPU: {intel_adapter} (Intel QSV)",
+            badge_text=f"⚡ GPU: {intel_adapter} ({vram_tag}Direct3D11 + DirectML + QSV)",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
         )
