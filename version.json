@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp lớn v3.7.0 — Universal GPU Turbo cho cả Card AMD Radeon (RX 500/5000/6000/7000), NVIDIA GTX/RTX & Intel Arc:\n- Tự động kích hoạt GPU DirectX 12 (DirectML) & Direct3D 11 cho máy AMD Radeon (như RX 5600 XT 6GB) ngay cả trên bản cài cũ qua Cập Nhật Nhanh (không cần cài lại Setup.exe).\n- Tách giọng trên GPU cho Card AMD / Intel: Chạy mô hình UVR MDX-Net Kim_Vocal_2 trực tiếp trên GPU DirectML (nhanh gấp 10-20 lần CPU) + bật FP16 Tensor Cores cho HTDemucs trên NVIDIA RTX.\n- Nhận diện giọng nói Whisper bằng GPU Direct3D 11 (HLSL Compute Shader Wave32) cho máy AMD Radeon / Intel (tự dò ngôn ngữ siêu tốc 0.3s, hỗ trợ đầy đủ đường dẫn tiếng Việt).\n- Mở khóa tăng tốc GPU DirectML / CUDA cho AI LaMa xóa Logo/Watermark (kể cả trên GTX 1060 3GB & RX 5600 XT 6GB), BandIt v2 tách 3 kênh (Thoại · Nhạc · SFX) và RapidOCR quét phụ đề/watermark động.\n- Chuẩn hóa đọc dung lượng VRAM 64-bit từ Windows Registry cho Card AMD/Intel, tối ưu bộ mã hóa phần cứng h264_amf (AMD VCN) / h264_nvenc và ghép chung xóa Logo Delogo vào luồng Dải Vá Cục Bộ (giảm 85% băng thông RAM khi vừa xóa sub vừa xóa logo góc).",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.7.0/VideoDubber_HotPatch_v3.7.0.zip",
-  "sha256": ""
+  "sha256": "7c3b8ea1ce60c7b0ab2bda1fa15f391a89fb3e316f4510e7d0480aaa4f33aa1d"
 }
