@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp lớn v3.7.2 — Mở khóa Lồng tiếng OmniVoice AI chạy trực tiếp trên GPU DirectX 12 (DirectML) cho Card AMD Radeon & Intel Arc:\n- Tích hợp bộ biên dịch tự động 28 lớp Transformer Qwen3-0.6B của OmniVoice AI sang đồ thị ONNX FP16 DirectML (dubber/omnivoice_dml.py, ~856 MB VRAM, độ tương đồng 0.999988 so với FP32) ngay từ tệp safetensors sẵn có trên máy mà không cần cài thêm gói phụ thuộc hay tải lại mô hình.\n- Chạy trực tiếp cả nhại giọng gốc (Zero-Shot Voice Clone) lẫn tạo giọng bản xứ 7 độ tuổi của OmniVoice AI trên Card AMD Radeon (như RX 5600 XT 6GB) nhanh gấp 7-12 lần so với chạy trên CPU 4 luồng, đồng thời cắt giảm hơn 2.0 GB RAM hệ thống nhờ kiến trúc vỏ 0-layer.\n- Bật Hộp Số Tự Động (AutoPacingGovernor) gộp lô 2-3 câu song song trên GPU DirectML (>= 5GB VRAM) kèm chia khung 32-token chống giật shader DX12 và tự giải phóng sạch VRAM trước khâu OCR / Xuất video h264_amf.",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.7.2/VideoDubber_HotPatch_v3.7.2.zip",
-  "sha256": ""
+  "sha256": "2c48a6d65bd5648e279b743e3690a6a10df1d914b6cf0296f8c94c06d0cd7741"
 }
