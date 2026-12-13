@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.7.1"
+EMBEDDED_APP_VERSION = "3.7.2"
 
 
 def _boot_hotpatch_if_newer():
@@ -145,7 +145,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.7.1"
+APP_VERSION = "3.7.2"
 
 
 def _app_icon() -> QIcon:
@@ -2019,7 +2019,9 @@ class MainWindow(QMainWindow):
         self.cb_tts_engine.setMinimumContentsLength(10)
         self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
         self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
-        if not omnivoice_tts.is_omnivoice_available() or not hw_profile.get_hw_profile().cuda_available:
+        _hw_p = hw_profile.get_hw_profile()
+        _has_any_gpu = _hw_p.cuda_available or (_hw_p.vendor in ("amd", "intel") and _hw_p.vram_gb >= 2.5)
+        if not omnivoice_tts.is_omnivoice_available() or not _has_any_gpu:
             self.cb_tts_engine.setCurrentIndex(1)
         self.cb_tts_engine.currentIndexChanged.connect(self._sync_tts_engine_ui)
 

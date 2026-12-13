@@ -128,14 +128,28 @@ class AutoPacingGovernor:
         self,
         prof: HardwareProfile | None = None,
         use_gpu: bool = True,
+        dml_mode: bool = False,
         log: Callable[[str], None] | None = None,
     ):
         self.prof = prof or get_hw_profile()
         self.log = log
-        self.cuda_mode = bool(use_gpu and self.prof.cuda_available)
-        free_gb, _ = query_live_vram_gb() if self.cuda_mode else (0.0, 0.0)
+        self.cuda_mode = bool(use_gpu and self.prof.cuda_available and not dml_mode)
+        self.dml_mode = bool(use_gpu and dml_mode)
+        self.gpu_mode = self.cuda_mode or self.dml_mode
+        free_gb, _ = query_live_vram_gb() if self.cuda_mode else (self.prof.vram_gb if self.dml_mode else 0.0, self.prof.vram_gb)
 
-        if not self.cuda_mode or self.prof.compute_major < 7 or free_gb < 3.6:
+        if self.dml_mode:
+            if self.prof.vram_gb >= 7.5:
+                self.current_gear = 1
+                self.max_gear = 3
+            elif self.prof.vram_gb >= 5.0:
+                # Start at gear=1 to record true single-item baseline, then auto-upshift to gear=2 on 6GB+ GPUs!
+                self.current_gear = 1
+                self.max_gear = 2
+            else:
+                self.current_gear = 1
+                self.max_gear = 1
+        elif not self.cuda_mode or self.prof.compute_major < 7 or free_gb < 3.6:
             self.current_gear = 1
             self.max_gear = 1
         elif free_gb < 6.5:
@@ -153,10 +167,10 @@ class AutoPacingGovernor:
         """Select the next homogeneous-length slice starting at `start_idx` within safe VRAM token budget."""
         if start_idx >= len(sorted_items):
             return []
-        if self.current_gear <= 1 or not self.cuda_mode:
+        if self.current_gear <= 1 or not self.gpu_mode:
             return [sorted_items[start_idx]]
 
-        free_gb, _ = query_live_vram_gb()
+        free_gb, _ = query_live_vram_gb() if self.cuda_mode else (self.prof.vram_gb * 0.75, self.prof.vram_gb)
         if 0 < free_gb < 2.2:
             self.current_gear = 1
             return [sorted_items[start_idx]]
@@ -185,11 +199,11 @@ class AutoPacingGovernor:
         return chosen
 
     def record_step(self, batch_len: int, total_audio_sec: float, elapsed_sec: float) -> None:
-        if not self.cuda_mode or self.max_gear <= 1:
+        if not self.gpu_mode or self.max_gear <= 1:
             return
         work = max(0.4, float(total_audio_sec))
         unit_lat = float(elapsed_sec) / work
-        free_gb, _ = query_live_vram_gb()
+        free_gb, _ = query_live_vram_gb() if self.cuda_mode else (self.prof.vram_gb * 0.75, self.prof.vram_gb)
 
         if self.best_unit_latency is None:
             self.best_unit_latency = unit_lat

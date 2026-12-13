@@ -170,8 +170,8 @@ def _resample_to_sr(y: np.ndarray, src_sr: int, dst_sr: int = SR) -> np.ndarray:
     return resample_poly(y, up, down).astype(np.float32)
 
 
-def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
-    """Load k2-fsa/OmniVoice safely with automatic VRAM-tier tuning (3GB..24GB) & TF32 Tensor Cores."""
+def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print, force_dml: bool = False):
+    """Load k2-fsa/OmniVoice safely on NVIDIA CUDA GPU, AMD/Intel DirectX 12 DirectML GPU, or multi-core CPU."""
     _ensure_safe_streams()
     import torch
     from omnivoice import OmniVoice
@@ -181,8 +181,13 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
     if use_gpu and prof.driver_outdated and prof.driver_warning:
         log(prof.driver_warning)
 
-    want_gpu = bool(use_gpu and torch.cuda.is_available())
-    cache_key = "cuda" if want_gpu else "cpu"
+    want_cuda = bool(use_gpu and not force_dml and torch.cuda.is_available())
+    want_dml = bool(
+        use_gpu
+        and sys.platform == "win32"
+        and (force_dml or (not want_cuda and prof.vendor in ("amd", "intel")))
+    )
+    cache_key = "cuda" if want_cuda else ("dml" if want_dml else "cpu")
     cached = _MODEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -204,7 +209,7 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
                 src, device_map=dev_map, dtype=dt, load_asr=False, local_files_only=False
             )
 
-    if want_gpu:
+    if want_cuda:
         try:
             apply_torch_cuda_optimizations()
             gc.collect()
@@ -221,24 +226,29 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
                 model.audio_tokenizer.to("cpu")
                 torch.cuda.empty_cache()
             model.eval()
-            _MODEL_CACHE[cache_key] = model
+            _MODEL_CACHE["cuda"] = model
             return model
         except Exception as e:
-            log(f"⚠ Không thể tải OmniVoice lên GPU ({e}) ➜ Tự động chuyển sang CPU...")
+            log(f"⚠ Không thể tải OmniVoice lên GPU CUDA ({e}) ➜ Tự động chuyển sang phương án dự phòng...")
             gc.collect()
             try:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
 
+    if want_dml:
+        try:
+            from . import omnivoice_dml
+            configure_cpu_threads(prof)
+            model = omnivoice_dml.load_omnivoice_directml(src, prof=prof, log=log)
+            _MODEL_CACHE["dml"] = model
+            return model
+        except Exception as dml_e:
+            log(f"⚠ Không thể nạp OmniVoice trên GPU DirectML ({dml_e}) ➜ Tự động chuyển sang CPU...")
+            gc.collect()
+
     configure_cpu_threads(prof)
-    if use_gpu and prof.vendor in ("amd", "intel"):
-        log(
-            f"ℹ OmniVoice AI cần nhân NVIDIA CUDA nên đang chạy trên CPU ({prof.cpu_threads} luồng · tự tối ưu 8 bước). "
-            "Mẹo: chọn '☁️ Giọng Edge Neural' trên máy AMD/Intel để lồng tiếng siêu tốc 0% tải CPU!"
-        )
-    else:
-        log(f"Đang tải mô hình giọng đọc OmniVoice AI trên CPU ({prof.cpu_threads} luồng)...")
+    log(f"Đang tải mô hình giọng đọc OmniVoice AI trên CPU ({prof.cpu_threads} luồng)...")
     model = _from_pretrained_cache_first("cpu", torch.float32)
     model.eval()
     _MODEL_CACHE["cpu"] = model
@@ -246,9 +256,17 @@ def _load_omnivoice(use_gpu: bool = True, log: Callable[[str], None] = print):
 
 
 def unload_omnivoice():
-    """Free OmniVoice model & release GPU VRAM cleanly before OCR / FFmpeg NVENC."""
+    """Free OmniVoice model & release CUDA / DirectML GPU VRAM cleanly before OCR & FFmpeg encode."""
     if not _MODEL_CACHE:
         return
+    for m in list(_MODEL_CACHE.values()):
+        try:
+            if hasattr(m, "_dml_session"):
+                m._dml_session = None
+            if hasattr(m, "forward"):
+                m.forward = None
+        except Exception:
+            pass
     _MODEL_CACHE.clear()
     gc.collect()
     try:
@@ -460,17 +478,33 @@ def _ov_cache_path(cache_dir: str, sig: str) -> str:
     return os.path.join(cache_dir, f"ov_{h}.wav")
 
 
+def _short_anchor_sentence(full_text: str) -> str:
+    """Extract a crisp 4-6s studio reference sentence (~55-100 chars) for optimal 3-7s OmniVoice voice anchoring."""
+    txt = (full_text or "").strip()
+    if len(txt) <= 105:
+        return txt
+    parts = [p.strip() for p in re.split(r"(?<=[.!?。！？।])\s*", txt) if p.strip()]
+    if parts:
+        first = parts[0]
+        if 28 <= len(first) <= 115:
+            return first
+        if len(parts) >= 2 and len(first) + len(parts[1]) + 1 <= 115:
+            return f"{first} {parts[1]}"
+    return txt[:95].rsplit(" ", 1)[0].strip() + "."
+
+
 def _get_or_build_native_anchor_prompt(
     model,
     target_lang: str,
     instruct: str,
     log: Callable[[str], None] = print,
 ):
-    """Return a crystal-clear, studio-grade Native VoiceClonePrompt spoken IN THE TARGET LANGUAGE.
+    """Return a crystal-clear, studio-grade Native VoiceClonePrompt (4-6s) spoken IN THE TARGET LANGUAGE.
 
     Eliminates foreign-accent carryover & muffled Demucs vocal artifacts, while guaranteeing 100%
     identical character voice across every sentence of the video (and cached permanently on disk!).
     """
+    import torch as _torch
     from omnivoice.models.omnivoice import VoiceClonePrompt
     from .config import SAMPLE_PREVIEW_TEXT
 
@@ -479,7 +513,7 @@ def _get_or_build_native_anchor_prompt(
     anchor_dir = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "VideoDubber" / "omni_anchors"
     anchor_dir.mkdir(parents=True, exist_ok=True)
 
-    sig = hashlib.md5(f"anchor_v2|{target_lang}|{lang_code}|{instruct}".encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.md5(f"anchor_v3|{target_lang}|{lang_code}|{instruct}".encode("utf-8")).hexdigest()[:16]
     pt_path = anchor_dir / f"{lang_code}_{sig}.pt"
 
     if pt_path.is_file() and pt_path.stat().st_size > 256:
@@ -488,14 +522,18 @@ def _get_or_build_native_anchor_prompt(
         except Exception:
             pass
 
-    anchor_txt = SAMPLE_PREVIEW_TEXT.get(target_lang) or SAMPLE_PREVIEW_TEXT.get(lang_code) or SAMPLE_PREVIEW_TEXT["vi"]
+    raw_sample = SAMPLE_PREVIEW_TEXT.get(target_lang) or SAMPLE_PREVIEW_TEXT.get(lang_code) or SAMPLE_PREVIEW_TEXT["vi"]
+    anchor_txt = _short_anchor_sentence(raw_sample)
+    _is_dml = bool(getattr(model, "_is_directml_gpu", False))
+    _is_cuda = bool(_torch.cuda.is_available() and not _is_dml and str(getattr(model, "device", "cpu")).startswith("cuda"))
+    anc_steps = 16 if _is_cuda else (12 if _is_dml else 8)
     try:
         raw_list = model.generate(
             text=anchor_txt,
             language=lang_code,
             instruct=instruct,
             speed=1.0,
-            num_step=24,
+            num_step=anc_steps,
             denoise=True,
             postprocess_output=True,
         )
@@ -574,8 +612,14 @@ def synthesize_preview_wav_omnivoice(
     parts_audio: list[np.ndarray] = []
     pause = np.zeros(int(round(0.22 * SR)), dtype=np.float32)
     import torch as _torch
-    _on_cuda = bool(use_gpu and _torch.cuda.is_available())
-    eff_step = max(8, min(32, int(num_step))) if _on_cuda else 8
+    _on_dml = bool(getattr(model, "_is_directml_gpu", False))
+    _on_cuda = bool(use_gpu and _torch.cuda.is_available() and not _on_dml)
+    if _on_cuda:
+        eff_step = max(8, min(32, int(num_step)))
+    elif _on_dml:
+        eff_step = 12 if int(num_step) == 16 else max(8, min(32, int(num_step)))
+    else:
+        eff_step = 8
     for ch_txt in chunks:
         audios = model.generate(
             text=ch_txt,
@@ -640,15 +684,21 @@ def synthesize_track_omnivoice(
     segs = [s for _, s in active_pairs]
     min_gap = max(0.14, float(min_gap_ms) / 1000.0)
     lang_code = _lang_for_omnivoice(target_lang)
-    import torch as _torch
-    _on_cuda = bool(use_gpu and _torch.cuda.is_available())
-    steps = max(8, min(32, int(num_step))) if _on_cuda else min(8, max(6, int(num_step)))
     preset = preset or "design_auto"
 
     if progress:
         progress(0.02)
 
     model = _load_omnivoice(use_gpu=use_gpu, log=log)
+    import torch as _torch
+    _on_dml = bool(getattr(model, "_is_directml_gpu", False))
+    _on_cuda = bool(use_gpu and _torch.cuda.is_available() and not _on_dml)
+    if _on_cuda:
+        steps = max(8, min(32, int(num_step)))
+    elif _on_dml:
+        steps = 12 if int(num_step) == 16 else max(8, min(32, int(num_step)))
+    else:
+        steps = min(8, max(6, int(num_step)))
     sr_out = int(getattr(model, "sampling_rate", 24000) or 24000)
 
     try:
@@ -742,7 +792,7 @@ def synthesize_track_omnivoice(
         from .hw_profile import AutoPacingGovernor, get_hw_profile
 
         prof = get_hw_profile()
-        governor = AutoPacingGovernor(prof=prof, use_gpu=use_gpu, log=log)
+        governor = AutoPacingGovernor(prof=prof, use_gpu=use_gpu, dml_mode=_on_dml, log=log)
         n_segs = len(segs)
         audios: list[np.ndarray | None] = [None] * n_segs
         speeds: list[float] = [1.0] * n_segs

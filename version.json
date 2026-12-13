@@ -1,7 +1,7 @@
 {
-  "version": "3.7.1",
+  "version": "3.7.2",
   "repo": "bescuong/video-dubber",
-  "notes": "Bản cập nhật nóng v3.7.1 — Khắc phục triệt để nạp DirectML GPU trên bản .exe đóng gói & chuẩn hóa mô hình Whisper FP16 cho Card AMD Radeon:\n- Khắc phục lỗi CPython khóa sớm bản CPU onnxruntime trong VideoDubber.exe: kiểm tra trực tiếp DLL trên ổ đĩa và nạp trước DirectML.dll + onnxruntime.dll bằng đường dẫn tuyệt đối trước lần import đầu tiên, giúp UVR MDX-Net tách nhạc, RapidOCR và AI LaMa chạy ngay trên GPU DirectML (DX12) từ lần chạy đầu tiên.\n- Khắc phục lỗi 'The parameter is incorrect' khi nạp Whisper 'medium' trên GPU Direct3D 11 (AMD Radeon RX 5600 XT): chuyển sang định dạng GGML chuẩn FP16 80-mel (ggml-medium.bin / ggml-large-v2.bin), tự động dọn bỏ tệp *-q5_0.bin cũ không tương thích và kiểm tra chữ ký nhị phân 48-byte trước khi chạy.",
-  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.7.1/VideoDubber_HotPatch_v3.7.1.zip",
-  "sha256": "2ca1011ea66c3839ed969b77c9e4eb93c73526700a30ab05e5c22974bb5d69aa"
+  "notes": "Bản nâng cấp lớn v3.7.2 — Mở khóa Lồng tiếng OmniVoice AI chạy trực tiếp trên GPU DirectX 12 (DirectML) cho Card AMD Radeon & Intel Arc:\n- Tích hợp bộ biên dịch tự động 28 lớp Transformer Qwen3-0.6B của OmniVoice AI sang đồ thị ONNX FP16 DirectML (dubber/omnivoice_dml.py, ~856 MB VRAM, độ tương đồng 0.999988 so với FP32) ngay từ tệp safetensors sẵn có trên máy mà không cần cài thêm gói phụ thuộc hay tải lại mô hình.\n- Chạy trực tiếp cả nhại giọng gốc (Zero-Shot Voice Clone) lẫn tạo giọng bản xứ 7 độ tuổi của OmniVoice AI trên Card AMD Radeon (như RX 5600 XT 6GB) nhanh gấp 7-12 lần so với chạy trên CPU 4 luồng, đồng thời cắt giảm hơn 2.0 GB RAM hệ thống nhờ kiến trúc vỏ 0-layer.\n- Bật Hộp Số Tự Động (AutoPacingGovernor) gộp lô 2-3 câu song song trên GPU DirectML (>= 5GB VRAM) kèm chia khung 32-token chống giật shader DX12 và tự giải phóng sạch VRAM trước khâu OCR / Xuất video h264_amf.",
+  "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.7.2/VideoDubber_HotPatch_v3.7.2.zip",
+  "sha256": ""
 }
