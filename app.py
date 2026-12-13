@@ -30,7 +30,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.7.0"
+EMBEDDED_APP_VERSION = "3.7.1"
 
 
 def _boot_hotpatch_if_newer():
@@ -145,7 +145,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.1"
 
 
 def _app_icon() -> QIcon:
@@ -3832,6 +3832,29 @@ class AppSessionController:
 
 
 def main():
+    if "--self-test-gpu" in sys.argv:
+        import json as _json
+        idx = sys.argv.index("--self-test-gpu")
+        out_p = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else (Path(tempfile.gettempdir()) / "vd_gpu_selftest.json")
+        logs: list[str] = []
+        from dubber import gpu_accel
+        ok_dml = gpu_accel.ensure_directml_ort(log=logs.append)
+        import onnxruntime as _ort
+        provs = gpu_accel.get_ort_gpu_providers(use_gpu=True, log=logs.append)
+        prof = hw_profile.get_hw_profile()
+        report = {
+            "version": APP_VERSION,
+            "frozen": bool(getattr(sys, "frozen", False)),
+            "ort_file": getattr(_ort, "__file__", ""),
+            "available_providers": _ort.get_available_providers(),
+            "selected_providers": provs,
+            "ensure_directml_ok": ok_dml,
+            "hw_badge": prof.badge_text,
+            "logs": logs,
+        }
+        out_p.write_text(_json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
     app.setWindowIcon(_app_icon())

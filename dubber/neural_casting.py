@@ -152,6 +152,8 @@ def _get_onnx_session(filename: str, log: Optional[Callable[[str], None]] = None
         if p is None:
             return None
         try:
+            from . import gpu_accel
+            gpu_accel.activate_cached_directml_ort()
             import onnxruntime as ort
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))

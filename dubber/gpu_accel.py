@@ -43,13 +43,13 @@ MDX_MODELS_DIR = ROAMING_APP_DIR / "models" / "mdx"
 
 CONSTME_CLI_ZIP_URL = "https://github.com/Const-me/Whisper/releases/download/1.12.0/cli.zip"
 
-GGML_MODEL_URLS: dict[str, tuple[str, str]] = {
-    "tiny": ("ggml-tiny.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"),
-    "base": ("ggml-base.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"),
-    "small": ("ggml-small.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"),
-    "medium": ("ggml-medium-q5_0.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin"),
-    "large-v3-turbo": ("ggml-large-v3-turbo-q5_0.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"),
-    "large-v3": ("ggml-large-v3-q5_0.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin"),
+GGML_MODEL_URLS: dict[str, tuple[str, str, int]] = {
+    "tiny": ("ggml-tiny.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin", 60_000_000),
+    "base": ("ggml-base.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin", 130_000_000),
+    "small": ("ggml-small.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin", 450_000_000),
+    "medium": ("ggml-medium.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin", 1_400_000_000),
+    "large-v3-turbo": ("ggml-medium.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin", 1_400_000_000),
+    "large-v3": ("ggml-large-v2.bin", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v2.bin", 2_900_000_000),
 }
 
 KIM_VOCAL_2_URLS = [
@@ -89,6 +89,16 @@ def _install_dml_finder_and_dlls(ort_root: Path) -> bool:
             pass
         if capi_s not in os.environ.get("PATH", ""):
             os.environ["PATH"] = capi_s + os.pathsep + os.environ.get("PATH", "")
+        # Pre-load DirectML & DirectML-enabled onnxruntime.dll by full path so PyInstaller's
+        # SetDllDirectoryW(_MEIPASS) never shadows them with _internal's CPU-only onnxruntime.dll!
+        import ctypes
+        for dll_name in ("onnxruntime_providers_shared.dll", "DirectML.dll", "onnxruntime.dll"):
+            dll_p = capi_dir / dll_name
+            if dll_p.is_file():
+                try:
+                    _DLL_HANDLES.append(ctypes.WinDLL(str(dll_p)))
+                except Exception:
+                    pass
 
     root_s = str(ort_root)
     if root_s not in sys.path:
@@ -97,6 +107,38 @@ def _install_dml_finder_and_dlls(ort_root: Path) -> bool:
     if not any(isinstance(f, _DmlOrtMetaFinder) for f in sys.meta_path):
         sys.meta_path.insert(0, _DmlOrtMetaFinder(ort_root))
     return True
+
+
+def _has_gpu_ort_dll_on_disk() -> bool:
+    """Check on disk WITHOUT importing `onnxruntime` whether DirectML or CUDA ORT DLLs exist.
+
+    Crucial: In CPython on Windows, importing a frozen CPU `onnxruntime_pybind11_state.pyd` locks
+    CPython's internal `_extensions` table for the lifetime of the process. Checking on disk first
+    lets us download & map DirectML BEFORE `onnxruntime` is imported for the very first time!
+    """
+    if (DML_ORT_DIR / "onnxruntime" / "capi" / "DirectML.dll").is_file():
+        return True
+    search_roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_roots.append(Path(meipass))
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        search_roots.extend([exe_dir, exe_dir / "_internal"])
+    except Exception:
+        pass
+    for sp in list(sys.path):
+        if sp:
+            try:
+                search_roots.append(Path(sp))
+            except Exception:
+                pass
+    for root in search_roots:
+        capi = root / "onnxruntime" / "capi"
+        if capi.is_dir():
+            if (capi / "DirectML.dll").is_file() or (capi / "onnxruntime_providers_cuda.dll").is_file():
+                return True
+    return False
 
 
 def activate_cached_directml_ort() -> bool:
@@ -126,10 +168,11 @@ def _download_with_progress(
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VideoDubber/3.7"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as f:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
             total = int(resp.headers.get("Content-Length") or 0)
+            step_pct = 10 if total >= 100 * 1024 * 1024 else 25
             got = 0
-            last_log_pct = -20
+            last_log_pct = -step_pct
             while True:
                 if cancelled and cancelled():
                     raise InterruptedError(f"Đã hủy tải {label}")
@@ -143,7 +186,7 @@ def _download_with_progress(
                     if progress:
                         progress(frac)
                     pct = int(frac * 100)
-                    if log and pct >= last_log_pct + 25:
+                    if log and pct >= last_log_pct + step_pct:
                         last_log_pct = pct
                         log(f"  ⬇ Đang tải {label}: {pct}% ({got / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB)")
         if tmp.stat().st_size < min_bytes:
@@ -164,24 +207,28 @@ def ensure_directml_ort(log: Optional[Callable[[str], None]] = None) -> bool:
 
     with _ORT_LOCK:
         activate_cached_directml_ort()
-        try:
-            import onnxruntime as ort
-            avail = ort.get_available_providers()
-            if "CUDAExecutionProvider" in avail or "DmlExecutionProvider" in avail:
-                return True
-        except Exception:
-            avail = []
+        # Only inspect `onnxruntime` in memory if ALREADY imported OR if GPU ORT DLLs are already on disk!
+        # Never prematurely import a frozen CPU-only `onnxruntime` before downloading DirectML!
+        if "onnxruntime" in sys.modules or _has_gpu_ort_dll_on_disk():
+            try:
+                import onnxruntime as ort
+                avail = ort.get_available_providers()
+                if "CUDAExecutionProvider" in avail or "DmlExecutionProvider" in avail:
+                    return True
+            except Exception:
+                pass
 
         if _DML_BOOT_ATTEMPTED:
             return False
         _DML_BOOT_ATTEMPTED = True
 
+        had_prior_cpu_pyd = "onnxruntime.capi.onnxruntime_pybind11_state" in sys.modules
         try:
             if log:
-                log("⚡ Lần đầu kích hoạt GPU DirectX 12 (DirectML): đang tải gói tăng tốc ONNX GPU (~25 MB)...")
+                log("⚡ Lần đầu kích hoạt GPU DirectX 12 (DirectML): đang tải gói tăng tốc ONNX GPU (~24 MB)...")
             req = urllib.request.Request(
                 "https://pypi.org/pypi/onnxruntime-directml/json",
-                headers={"User-Agent": "Mozilla/5.0 VideoDubber/3.7"},
+                headers={"User-Agent": "Mozilla/5.0 VideoDubber/3.7.1"},
             )
             with urllib.request.urlopen(req, timeout=20) as r:
                 meta = json.loads(r.read().decode("utf-8"))
@@ -211,13 +258,16 @@ def ensure_directml_ort(log: Optional[Callable[[str], None]] = None) -> bool:
             if not _install_dml_finder_and_dlls(DML_ORT_DIR):
                 return False
 
-            # Evict pure-Python onnxruntime wrappers if already imported so Python reloads DirectML binding
-            for mod_name in [k for k in list(sys.modules.keys()) if k == "onnxruntime" or k.startswith("onnxruntime.")]:
-                sys.modules.pop(mod_name, None)
+            if had_prior_cpu_pyd:
+                for mod_name in [k for k in list(sys.modules.keys()) if k == "onnxruntime" or k.startswith("onnxruntime.")]:
+                    sys.modules.pop(mod_name, None)
+
             ort2 = importlib.import_module("onnxruntime")
             ok = "DmlExecutionProvider" in ort2.get_available_providers()
             if ok and log:
                 log("✔ Đã kích hoạt thành công DirectML GPU cho toàn bộ mô hình ONNX (NVIDIA / AMD / Intel)!")
+            elif (not ok) and log:
+                log("✔ Đã cài xong gói DirectML GPU vào máy — sẽ tự kích hoạt hoàn toàn ngay lần khởi động lại ứng dụng!")
             return ok
         except Exception as e:
             if log:
@@ -347,21 +397,47 @@ def pick_d3d11_gpu_adapter(exe_path: Path, preferred_hint: str = "") -> str:
         return ""
 
 
+def _is_valid_fp16_80mel_ggml(p: Path, min_bytes: int) -> bool:
+    """Verify GGML file is complete AND uses FP16 80-mel layout (`ftype == 1`) required by DirectCompute HLSL."""
+    import struct
+    try:
+        if not p.is_file() or p.stat().st_size < min_bytes:
+            return False
+        with open(p, "rb") as f:
+            hdr = f.read(48)
+        if len(hdr) < 48:
+            return False
+        vals = struct.unpack("<12i", hdr)
+        return vals[0] == 0x67676D6C and vals[10] == 80 and vals[11] == 1
+    except Exception:
+        return False
+
+
 def ensure_whisper_ggml_model(
     model_name: str,
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Path:
-    """Download/cache GGML Whisper weights matching user's chosen Whisper model size."""
+    """Download/cache FP16 80-mel GGML Whisper weights compatible with Const-me Direct3D 11 GPU Compute Shaders."""
+    # Auto-clean any incompatible legacy q5_0 quantized files from earlier builds to reclaim disk space
+    if GGML_MODELS_DIR.is_dir():
+        for old_q in GGML_MODELS_DIR.glob("*-q5_0.bin"):
+            try:
+                old_q.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     key = (model_name or "medium").strip().lower()
-    fname, url = GGML_MODEL_URLS.get(key, GGML_MODEL_URLS["medium"])
+    fname, url, min_b = GGML_MODEL_URLS.get(key, GGML_MODEL_URLS["medium"])
     dst = GGML_MODELS_DIR / fname
-    if dst.is_file() and dst.stat().st_size > 30_000_000:
+    if _is_valid_fp16_80mel_ggml(dst, min_b):
         return dst
+    if dst.is_file():
+        dst.unlink(missing_ok=True)
     if log:
-        log(f"⬇ Lần đầu chạy Whisper trên GPU AMD/Direct3D11: đang tải mô hình '{fname}'...")
-    return _download_with_progress(url, dst, fname, min_bytes=30_000_000, log=log, progress=progress, cancelled=cancelled)
+        log(f"⬇ Lần đầu chạy Whisper trên GPU AMD/Direct3D11: đang tải mô hình chuẩn FP16 '{fname}'...")
+    return _download_with_progress(url, dst, fname, min_bytes=min_b, log=log, progress=progress, cancelled=cancelled)
 
 
 def ensure_kim_vocal_2_onnx(

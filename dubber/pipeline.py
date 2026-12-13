@@ -218,6 +218,12 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         mode = "ocr_sub_only"
 
     cb.log(f"Video {info['width']}x{info['height']} @ {info['fps']:.3f} fps, {info['duration']:.1f}s")
+    if getattr(settings, "use_gpu", True):
+        try:
+            from . import gpu_accel
+            gpu_accel.ensure_directml_ort(log=cb.log)
+        except Exception:
+            pass
 
     if mode in ("ocr_sub_only", "ocr_sub_dub"):
         # OCR-First Branch: scan burned-in text directly from movable ROI (works on silent or BGM-only videos!)

@@ -393,7 +393,7 @@ def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, lo
     if use_gpu:
         if prof.driver_outdated and prof.driver_warning:
             log(prof.driver_warning)
-        else:
+        elif prof.cuda_available:
             tried = []
             for ctype in (prof.whisper_compute, "int8"):
                 if ctype in tried:

@@ -84,6 +84,8 @@ def _get_ocr_engine(intra_threads: int | None = None, use_gpu: bool = False):
 
     if use_gpu:
         gpu_accel.ensure_directml_ort()
+    else:
+        gpu_accel.activate_cached_directml_ort()
     import onnxruntime as ort
     from rapidocr_onnxruntime import RapidOCR
     from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH, read_yaml, update_model_path
@@ -128,6 +130,8 @@ def _get_fast_text_detector(intra_threads: int = 2, use_gpu: bool = False):
 
     if use_gpu:
         gpu_accel.ensure_directml_ort()
+    else:
+        gpu_accel.activate_cached_directml_ort()
     import onnxruntime as ort
     from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH, read_yaml, update_model_path
     from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
