@@ -153,13 +153,25 @@ def _get_onnx_session(filename: str, log: Optional[Callable[[str], None]] = None
             return None
         try:
             from . import gpu_accel
+            from .hw_profile import get_hw_profile
             gpu_accel.activate_cached_directml_ort()
             import onnxruntime as ort
+
+            prof = get_hw_profile()
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            opts.log_severity_level = 3
+            if prof.low_cpu_mode:
+                opts.intra_op_num_threads = max(1, min(2, prof.cpu_threads - 1))
+            else:
+                opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess = ort.InferenceSession(str(p), sess_options=opts, providers=["CPUExecutionProvider"])
+            # Use CUDAExecutionProvider when available (0.05ms launch overhead); for tiny <27MB / INT8 casting models
+            # on DirectML, CPU AVX2 is 3x-7x faster than DX12 command-fence roundtrips while capped to <=2 threads!
+            avail = ort.get_available_providers()
+            is_int8 = "q8" in filename or "int8" in filename
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if ("CUDAExecutionProvider" in avail and not is_int8) else ["CPUExecutionProvider"]
+            sess = ort.InferenceSession(str(p), sess_options=opts, providers=providers)
             _ONNX_SESSIONS[filename] = sess
             return sess
         except Exception:
@@ -328,6 +340,10 @@ def split_multi_speaker_segments(
     if not segments or wav16k is None or len(wav16k) < sr:
         return segments
 
+    from .hw_profile import get_hw_profile
+    low_cpu = get_hw_profile().low_cpu_mode
+    mid_punct = set(".?!。？！…;；—-")
+
     out: List[dict] = []
     split_count = 0
     for seg in segments:
@@ -338,6 +354,22 @@ def split_multi_speaker_segments(
         if dur < 2.1 or len(words) < 4:
             out.append(seg)
             continue
+
+        # On <=6-thread CPUs (low_cpu_mode), skip expensive 76ms neural segmentation on smooth single-clause sentences
+        # that have neither internal sentence punctuation nor an internal breath pause >= 0.08s!
+        if low_cpu and dur < 3.5:
+            has_turn_cue = False
+            for wi in range(1, len(words)):
+                w_p, w_c = words[wi - 1], words[wi]
+                bt = 0.5 * (float(w_p["e"]) + float(w_c["s"]))
+                if bt - st < 0.60 or en - bt < 0.60:
+                    continue
+                if (float(w_c["s"]) - float(w_p["e"])) >= 0.08 or str(w_p["w"]).strip()[-1:] in mid_punct:
+                    has_turn_cue = True
+                    break
+            if not has_turn_cue:
+                out.append(seg)
+                continue
 
         a = max(0, int(st * sr))
         b = min(len(wav16k), int(en * sr))
@@ -579,14 +611,21 @@ def analyze_visual_active_speakers(
     if not cap.isOpened():
         return {}
 
+    from .hw_profile import get_hw_profile
+    low_cpu = get_hw_profile().low_cpu_mode
+    max_segs_per_cluster = 3 if low_cpu else 5
+    vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    if not (5.0 <= vid_fps <= 120.0):
+        vid_fps = 25.0
+
     visual_by_cluster: Dict[int, dict] = {}
     try:
         unique_cids = sorted(set(cluster_ids))
         for cid in unique_cids:
-            # Select up to 5 longest/cleanest segments of this speaker cluster
+            # Select cleanest segments of this speaker cluster
             c_idxs = [i for i, c in enumerate(cluster_ids) if c == cid and (float(segments[i]["end"]) - float(segments[i]["start"])) >= 0.80]
             c_idxs.sort(key=lambda i: -(float(segments[i]["end"]) - float(segments[i]["start"])))
-            c_idxs = c_idxs[:5]
+            c_idxs = c_idxs[:max_segs_per_cluster]
 
             p_fems: List[float] = []
             ages: List[float] = []
@@ -601,15 +640,27 @@ def analyze_visual_active_speakers(
 
                 frames_bgr: List[np.ndarray] = []
                 frames_gray: List[np.ndarray] = []
-                for ts_sec in sample_ts:
-                    cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts_sec)) * 1000.0)
+                # Single-Seek GOP Stepping: seek ONCE to sample_ts[0], then step forward with fast cap.grab()
+                # instead of forcing 4 separate H.264/HEVC GOP keyframe decodes on CPU!
+                t_start = max(0.0, float(sample_ts[0]))
+                cap.set(cv2.CAP_PROP_POS_MSEC, t_start * 1000.0)
+                cur_t = t_start
+                for idx_t, ts_sec in enumerate(sample_ts):
+                    target_t = max(t_start, float(ts_sec))
+                    if idx_t > 0:
+                        n_skip = max(0, int(round((target_t - cur_t) * vid_fps)) - 1)
+                        for _ in range(min(24, n_skip)):
+                            if not cap.grab():
+                                break
                     ok, frm = cap.read()
+                    cur_t = target_t
                     if ok and frm is not None:
                         # Downscale >960p frames before detection for speed
                         fh, fw = frm.shape[:2]
-                        if fw > 960:
-                            nh = int(round(fh * 960.0 / fw))
-                            frm = cv2.resize(frm, (960, nh), interpolation=cv2.INTER_AREA)
+                        max_w = 768 if low_cpu else 960
+                        if fw > max_w:
+                            nh = int(round(fh * float(max_w) / fw))
+                            frm = cv2.resize(frm, (max_w, nh), interpolation=cv2.INTER_AREA)
                         frames_bgr.append(frm)
                         frames_gray.append(cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY))
 

@@ -47,6 +47,7 @@ class HardwareProfile:
     badge_text: str              # Short human-readable badge for GUI status bar
     ocr_workers: int = 2         # Parallel RapidOCR worker pool size (scales up on Xeon / multi-core CPUs)
     cpu_single_score: float = 1.0  # Real single-core micro-benchmark score (~1.0 = modern Core i5)
+    low_cpu_mode: bool = False   # True on <=6-thread or low-clock CPUs (activates 4-Core CPU Shield)
 
     @property
     def has_cuda(self) -> bool:
@@ -99,17 +100,29 @@ def _benchmark_cpu_topology() -> tuple[float, int, int, int]:
         score = 1.0
 
     cpu_threads = max(2, min(12, phys_est))
-    # Many-core CPUs (especially lower-clock Xeons / Ryzen 9) gain massive speedup from parallel OCR workers!
+    # Reserve at least 1 logical thread on <=6-thread chips (4C/4T, 6C/6T) so OS UI & GPU feeder never starve!
+    if logical <= 4:
+        cpu_threads = max(2, logical - 1)
+    elif logical <= 6:
+        cpu_threads = min(cpu_threads, logical - 1)
+
+    # Many-core CPUs (especially lower-clock Xeons / Ryzen 9) gain massive speedup from parallel OCR workers,
+    # whereas 4-core CPUs must avoid worker oversubscription!
     if logical >= 16:
         ocr_workers = 4 if score < 0.85 else 3
     elif logical >= 8:
         ocr_workers = 3 if score < 0.85 else 2
-    elif logical >= 4:
+    elif logical >= 6:
         ocr_workers = 2
     else:
         ocr_workers = 1
 
-    blur_workers = max(2, min(10, phys_est if logical >= 8 else max(2, logical - 1)))
+    if logical <= 4:
+        blur_workers = 2
+    elif logical <= 6:
+        blur_workers = min(3, max(2, logical - 2))
+    else:
+        blur_workers = max(2, min(10, phys_est if logical >= 8 else max(2, logical - 1)))
     _CACHED_CPU_BENCH = (score, cpu_threads, ocr_workers, blur_workers)
     return _CACHED_CPU_BENCH
 
@@ -361,6 +374,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
 
     logical_cpus = os.cpu_count() or 4
     cpu_score, cpu_threads, ocr_workers, blur_workers = _benchmark_cpu_topology()
+    is_low_cpu = bool(logical_cpus <= 6 or (logical_cpus <= 8 and cpu_score < 0.72))
 
     smi_name, smi_drv, smi_vram = _probe_nvidia_smi()
 
@@ -426,6 +440,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             badge_text=f"⚡ GPU: {gname} ({vram:.1f} GB · {tier_lbl})",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
+            low_cpu_mode=is_low_cpu,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -476,7 +491,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             omni_batch_size=1,
             omni_tokenizer_cpu=True,
             whisper_compute="int8",
-            whisper_beam=3,
+            whisper_beam=1 if is_low_cpu else 3,
             nllb_batch_size=6,
             ffmpeg_hwaccel="d3d11va",
             blur_workers=blur_workers,
@@ -484,6 +499,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             badge_text=f"⚠ {nv_adapter} (Chưa bật được CUDA — Cần cập nhật Driver!)",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
+            low_cpu_mode=is_low_cpu,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -511,6 +527,7 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             badge_text=f"⚡ GPU: {amd_adapter} ({vram_tag}Direct3D11 + DirectML + AMF)",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
+            low_cpu_mode=is_low_cpu,
         )
         _CACHED_PROFILE = prof
         return prof
@@ -538,10 +555,12 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
             badge_text=f"⚡ GPU: {intel_adapter} ({vram_tag}Direct3D11 + DirectML + QSV)",
             ocr_workers=ocr_workers,
             cpu_single_score=cpu_score,
+            low_cpu_mode=is_low_cpu,
         )
         _CACHED_PROFILE = prof
         return prof
 
+    cpu_shield_tag = " · Bảo vệ Chip" if is_low_cpu else ""
     prof = HardwareProfile(
         tier="cpu",
         vendor="cpu",
@@ -555,14 +574,15 @@ def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
         omni_batch_size=1,
         omni_tokenizer_cpu=True,
         whisper_compute="int8",
-        whisper_beam=3,
+        whisper_beam=1 if is_low_cpu else 3,
         nllb_batch_size=4,
         ffmpeg_hwaccel="",
         blur_workers=blur_workers,
         cpu_threads=cpu_threads,
-        badge_text=f"💻 Chế độ CPU ({logical_cpus} luồng)",
+        badge_text=f"💻 Chế độ CPU ({cpu_threads}/{logical_cpus} luồng{cpu_shield_tag})",
         ocr_workers=ocr_workers,
         cpu_single_score=cpu_score,
+        low_cpu_mode=is_low_cpu,
     )
     _CACHED_PROFILE = prof
     return prof

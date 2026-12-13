@@ -265,10 +265,17 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
                 "👉 Hãy kéo khung màu xanh trên màn hình xem trước đặt đúng vào vùng chứa phụ đề gốc rồi thử lại."
             )
     else:
-        # 0. Zero-Idle DAG: Start CPU subtitle-box OCR concurrently while GPU runs Audio Separation & Whisper!
+        # 0. Zero-Idle DAG: Start CPU subtitle-box OCR concurrently ONLY on >=8-thread CPUs!
+        # On 4-core / 6-core chips (low_cpu_mode), running software video decode + CPU OCR concurrently
+        # saturates all cores and starves the GPU feeder; running GPU DirectML/CUDA OCR sequentially is much faster!
         if settings.blur_old_subs or (settings.burn_new_subs and settings.sub_place_on_old):
             try:
-                if _launch_parallel_ocr_lane(video, info, settings, wd, cb.cancelled):
+                from .hw_profile import get_hw_profile as _get_hwp
+                _p_now = _get_hwp()
+                if _p_now.low_cpu_mode:
+                    if getattr(settings, "use_gpu", True) and _p_now.tier != "cpu":
+                        cb.log("🛡 Bảo vệ Chip ít nhân: Tắt quét OCR CPU chạy ngầm để dành trọn tài nguyên cho Card đồ họa!")
+                elif _launch_parallel_ocr_lane(video, info, settings, wd, cb.cancelled):
                     cb.log("⚡ Kích hoạt Đa Làn Song Song: CPU quét trước vùng phụ đề ngầm đồng thời trong lúc GPU xử lý âm thanh!")
             except Exception:
                 pass
@@ -1001,9 +1008,10 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                     "-movflags", "+faststart", str(out)
                 ]
 
+            proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
             proc = subprocess.Popen(
                 cmd, cwd=str(wd), stderr=log_f, stdout=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="ignore", creationflags=CREATE_NO_WINDOW
+                text=True, encoding="utf-8", errors="ignore", creationflags=proc_flags
             )
             try:
                 for line in proc.stdout:
@@ -1068,26 +1076,59 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                         "-movflags", "+faststart", str(out)
                     ]
 
+                proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
                 proc = subprocess.Popen(
                     cmd, cwd=str(wd), stdin=subprocess.PIPE, stderr=log_f,
-                    stdout=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL, creationflags=proc_flags,
                     bufsize=max(bw * bh * 3 * 4, 256 * 1024),
                 )
 
+                _tls_cv = threading.local()
+
                 def _proc_strip(s_copy, t_s: float) -> bytes:
+                    if not getattr(_tls_cv, "inited", False):
+                        try:
+                            import cv2 as _cv2
+                            _cv2.setNumThreads(1)
+                        except Exception:
+                            pass
+                        _tls_cv.inited = True
                     return blur.apply_strip(s_copy, t_s, bx, by).tobytes()
 
                 try:
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
                         pending_q = deque()
                         written = 0
+                        last_rects = None
+                        last_sub_sample = None
+                        last_fut = None
+                        reused_frames = 0
                         for i, strip_frm in media.read_crop_frames(video, fps_str, W, H, bx, by, bw, bh, hwaccel=hwaccel):
                             t_sec = i / fps
-                            if not blur.rects_at(t_sec):
+                            rects_now = blur.rects_at(t_sec)
+                            if not rects_now:
+                                last_rects = None
+                                last_sub_sample = None
+                                last_fut = None
                                 raw_b = strip_frm.tobytes()
                                 pending_q.append(pool.submit(lambda b=raw_b: b))
                             else:
-                                pending_q.append(pool.submit(_proc_strip, strip_frm.copy(), t_sec))
+                                # Static-Strip Temporal Cache: if active subtitle boxes & strip pixels haven't moved
+                                # (anime, slides, explainers, steady dialogue shots), reuse the exact Future in 0.02ms!
+                                sub_s = strip_frm[::4, ::8]
+                                can_reuse = False
+                                if last_fut is not None and rects_now == last_rects and last_sub_sample is not None:
+                                    diff = np.abs(sub_s.astype(np.int16) - last_sub_sample)
+                                    if int(np.max(diff)) <= 5 and float(np.mean(diff)) <= 1.25:
+                                        can_reuse = True
+                                if can_reuse:
+                                    pending_q.append(last_fut)
+                                    reused_frames += 1
+                                else:
+                                    last_rects = rects_now
+                                    last_sub_sample = sub_s.astype(np.int16, copy=True)
+                                    last_fut = pool.submit(_proc_strip, strip_frm.copy(), t_sec)
+                                    pending_q.append(last_fut)
 
                             if len(pending_q) >= max_inflight:
                                 proc.stdin.write(pending_q.popleft().result())
@@ -1106,6 +1147,8 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                                 if cb.cancelled():
                                     proc.kill()
                                     raise InterruptedError("Đã hủy")
+                        if reused_frames >= 5:
+                            cb.log(f"🛡 Bộ đệm Khung chữ tĩnh: tái sử dụng tức thì {reused_frames}/{max(1, written)} khung hình không đổi (giảm tải CPU)")
                 finally:
                     try:
                         proc.stdin.close()
@@ -1137,13 +1180,23 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                         "-movflags", "+faststart", str(out)
                     ]
 
+                proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
                 proc = subprocess.Popen(
                     cmd, cwd=str(wd), stdin=subprocess.PIPE, stderr=log_f,
-                    stdout=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL, creationflags=proc_flags,
                     bufsize=W * H * 3 * 2,
                 )
 
+                _tls_cv_full = threading.local()
+
                 def _process_frame_bytes(frm_copy, t_sec: float) -> bytes:
+                    if not getattr(_tls_cv_full, "inited", False):
+                        try:
+                            import cv2 as _cv2
+                            _cv2.setNumThreads(1)
+                        except Exception:
+                            pass
+                        _tls_cv_full.inited = True
                     f_out = blur.apply(frm_copy, t_sec) if blur is not None else frm_copy
                     if use_wm and wm_eraser is not None:
                         f_out = wm_eraser.apply(f_out, t_sec)

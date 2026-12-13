@@ -1,14 +1,31 @@
 """FFmpeg helpers with optional GPU hardware-accelerated frame decoding (`cuda` / `d3d11va`)."""
 import json
+import os
 import subprocess
+import sys
 import numpy as np
 
 CREATE_NO_WINDOW = 0x08000000 if hasattr(subprocess, "STARTUPINFO") else 0
+BELOW_NORMAL_PRIORITY = 0x00004000 if sys.platform == "win32" else 0
+
+
+def _worker_creationflags() -> int:
+    """Lower background FFmpeg priority on <=6-thread CPUs so Windows UI & GPU feeder stay 100% responsive."""
+    if (os.cpu_count() or 4) <= 6:
+        return CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY
+    return CREATE_NO_WINDOW
+
+
+def _sw_decode_thread_args(hw: str) -> list[str]:
+    """Prevent software FFmpeg decode from spawning 12-16 threads on 4-core CPUs."""
+    if not hw and (os.cpu_count() or 4) <= 6:
+        return ["-threads", str(max(2, (os.cpu_count() or 4) - 1))]
+    return []
 
 
 def run(cmd, cwd=None):
     p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       creationflags=CREATE_NO_WINDOW)
+                       creationflags=_worker_creationflags())
     if p.returncode != 0:
         raise RuntimeError("Lệnh thất bại: " + " ".join(map(str, cmd)) + "\n"
                            + p.stderr.decode("utf-8", "ignore")[-3000:])
@@ -93,10 +110,12 @@ def read_frames(path, fps, width, height, scale_width=None, sample_fps=None, hwa
         cmd = ["ffmpeg", "-v", "error"]
         if hw:
             cmd += ["-hwaccel", hw]
+        else:
+            cmd += _sw_decode_thread_args(hw)
         cmd += ["-i", str(path), "-an", "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         return subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW, bufsize=size * 4,
+            creationflags=_worker_creationflags(), bufsize=size * 4,
         )
 
     proc = _spawn(hwaccel)
@@ -150,10 +169,12 @@ def read_crop_frames(
         cmd = ["ffmpeg", "-v", "error"]
         if hw:
             cmd += ["-hwaccel", hw]
+        else:
+            cmd += _sw_decode_thread_args(hw)
         cmd += ["-i", str(path), "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         return subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW, bufsize=max(size * 8, 256 * 1024),
+            creationflags=_worker_creationflags(), bufsize=max(size * 8, 256 * 1024),
         )
 
     proc = _spawn(hwaccel)
