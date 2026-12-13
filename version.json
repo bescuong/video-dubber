@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản nâng cấp v3.7.3 — Lá Chắn Bảo Vệ Chip Yếu 4 Nhân 4 Luồng (Low-CPU 4-Core Shield):\n- Tự động nhận diện máy chip ít nhân (<= 6 luồng như Core i3/i5 4C/4T, Ryzen 3): luôn chừa 1 nhân vật lý cho giao diện Windows & luồng bơm dữ liệu GPU, hạ độ ưu tiên tiến trình con FFmpeg (BELOW_NORMAL_PRIORITY) và khóa số luồng giải mã mềm để máy không bao giờ treo đơ 100% CPU.\n- Tắt quét OCR CPU chạy ngầm gây tranh chấp 4 nhân trong giai đoạn tách nhạc/Whisper trên máy ít nhân, dồn sang quét OCR trực tiếp bằng GPU DirectML/CUDA nhanh hơn gấp 3 lần.\n- Tăng tốc xóa phụ đề cũ gấp 3-5 lần trên chip 4 nhân: bổ sung Bộ nhớ đệm Khung chữ tĩnh (Static-Strip Future Reuse 0.02ms khi cảnh/chữ đứng yên), pha biên SIMD số nguyên 16-bit có đệm và khóa OpenCV setNumThreads(1) chống chồng chéo 12 luồng trên 4 nhân.\n- Tối ưu Phân vai Đa giác quan trên chip yếu: gom 4 lần tua GOP video về 1 lần seek + cap.grab() (giảm 75% tải giải mã video CPU), lọc thông minh các câu đơn trước khi gọi Pyannote-Seg và tự hạ beam=1 khi Whisper chạy thuần CPU.",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.7.3/VideoDubber_HotPatch_v3.7.3.zip",
-  "sha256": ""
+  "sha256": "6a57eb9fbe1ecede94da4a177746df23d57b5c06cf03a90daebbfcfe1a1ef86c"
 }
