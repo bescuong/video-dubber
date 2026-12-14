@@ -31,7 +31,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.8.0"
+EMBEDDED_APP_VERSION = "3.9.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -86,6 +86,7 @@ from dubber import (
     downloader,
     encoder_queue,
     ext_tools,
+    gemini_hub,
     gemini_translate,
     hw_profile,
     llm_engine,
@@ -147,7 +148,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.8.0"
+APP_VERSION = "3.9.0"
 
 
 def _app_icon() -> QIcon:
@@ -234,6 +235,15 @@ class VoicePreviewWorker(QThread):
                     speech_speed=self.speech_speed,
                     pitch_hz=self.pitch_hz,
                 )
+            elif self.engine == "gemini_live":
+                gemini_hub.synthesize_gemini_voice_sample(
+                    text=self.text,
+                    raw_api_keys=auth.get_account_gemini_key(),
+                    voice_preset=self.voice_or_preset,
+                    speech_speed=self.speech_speed,
+                    pitch_hz=self.pitch_hz,
+                    out_wav_path=out_wav,
+                )
             else:
                 from dubber.tts import synthesize_preview_wav
                 synthesize_preview_wav(
@@ -293,9 +303,10 @@ class GeminiKeyDialog(QDialog):
         lay.addWidget(acc_lbl)
 
         cascade_info = QLabel(
-            "Thứ tự ưu tiên Model tự động từ Cao ➜ Thấp (tự nhảy sang model kế tiếp nếu hết lượt):\n"
-            "1. Gemini 4 Hydrogen  ➔  2. Gemini 3.8 Flash  ➔  3. Gemini 3.6 Flash  ➔  4. Gemini 3 Flash\n"
-            "➔  5. Gemini 3.5 Flash Lite  ➔  6. Gemini 3.1 Flash Lite  ➔  7. Gemini 2.5 Flash  ➔  8. Gemini 2.5 Flash Lite"
+            "Hệ thống Khai thác Đa Tầng Gemini Omni-Harness (>42.000 lượt cố định/ngày + Live Không giới hạn!):\n"
+            "• Kịch bản chính: Gemini 4 Hydrogen ➜ 3.8 / 3.6 / 3 Flash (80 RPD) ➜ 3.5 / 3.1 Flash Lite (1.000 RPD) ➜ Gemma 4 31B/26B (28.800 RPD)\n"
+            "• Phân vai & Thể loại: Gemini Decision 1 (10.000 RPD · 0 output token) · Ghép cảnh Recap: Gemini Embedding 2/1 (2.000 RPD)\n"
+            "• Giọng đọc & Nhận dạng Cloud: Gemini 4/3.8 Live TTS (Không giới hạn lượt!) + Gemini Transcribe 1 (300+ lượt)"
         )
         cascade_info.setWordWrap(True)
         cascade_info.setStyleSheet(
@@ -2106,11 +2117,12 @@ class MainWindow(QMainWindow):
         self.cb_tts_engine.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cb_tts_engine.setMinimumContentsLength(10)
         self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
+        self.cb_tts_engine.addItem("✨ Giọng Gemini 4 Live AI (0% CPU/GPU · Không giới hạn)", "gemini_live")
         self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
         _hw_p = hw_profile.get_hw_profile()
         _has_any_gpu = _hw_p.cuda_available or (_hw_p.vendor in ("amd", "intel") and _hw_p.vram_gb >= 2.5)
         if not omnivoice_tts.is_omnivoice_available() or not _has_any_gpu:
-            self.cb_tts_engine.setCurrentIndex(1)
+            self.cb_tts_engine.setCurrentIndex(2)
         self.cb_tts_engine.currentIndexChanged.connect(self._sync_tts_engine_ui)
 
         self.cb_diarize_mode = QComboBox()
@@ -2171,7 +2183,21 @@ class MainWindow(QMainWindow):
         self.cb_voice_mode.addItem("Custom", "custom")
         self.cb_voice_mode.setVisible(False)
 
+        self.w_gemini_box = QWidget()
+        gem_v_h = QHBoxLayout(self.w_gemini_box)
+        gem_v_h.setContentsMargins(0, 0, 0, 0)
+        gem_v_h.setSpacing(6)
+        self.cb_gemini_voice = QComboBox()
+        self.cb_gemini_voice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_gemini_voice.setMinimumContentsLength(14)
+        self.cb_gemini_voice.setMinimumWidth(240)
+        for gv_id, gv_lbl in gemini_hub.GEMINI_VOICE_PRESETS:
+            self.cb_gemini_voice.addItem(gv_lbl, gv_id)
+        self.cb_gemini_voice.currentIndexChanged.connect(self._sync_tts_engine_ui)
+        gem_v_h.addWidget(self.cb_gemini_voice, 1)
+
         r_voice_main.addWidget(self.w_omni_box, 1)
+        r_voice_main.addWidget(self.w_gemini_box, 1)
         r_voice_main.addWidget(self.w_edge_box, 1)
         tts_sec_v.addLayout(r_voice_main)
 
@@ -2484,8 +2510,13 @@ class MainWindow(QMainWindow):
         mdl_row = QHBoxLayout()
         self.cb_whisper = QComboBox()
         for m in WHISPER_MODELS:
-            self.cb_whisper.addItem(m, m)
-        self.cb_whisper.setCurrentText("medium")
+            if m == "gemini-transcribe":
+                self.cb_whisper.addItem("☁️ Gemini Transcribe AI (0% CPU/GPU · 300+ lượt)", m)
+            else:
+                self.cb_whisper.addItem(m, m)
+        idx_med = self.cb_whisper.findData("medium")
+        if idx_med >= 0:
+            self.cb_whisper.setCurrentIndex(idx_med)
 
         self.cb_omni_steps = QComboBox()
         self.cb_omni_steps.addItem("16 bước (Nhanh & rõ - Khuyên dùng)", 16)
@@ -2747,11 +2778,18 @@ class MainWindow(QMainWindow):
     def _sync_tts_engine_ui(self):
         eng = self.cb_tts_engine.currentData() or "omnivoice"
         is_omni = eng == "omnivoice"
+        is_gem_live = eng == "gemini_live"
         self.w_omni_box.setVisible(is_omni)
-        self.w_edge_box.setVisible(not is_omni)
+        if hasattr(self, "w_gemini_box"):
+            self.w_gemini_box.setVisible(is_gem_live)
+        self.w_edge_box.setVisible(not is_omni and not is_gem_live)
         preset = self.cb_omni_preset.currentData() or "design_auto"
         self.w_omni_ref_row.setVisible(is_omni and preset == "clone_file")
-        self.cb_diarize_mode.setEnabled((not is_omni) or (preset in ("design_auto", "clone_auto")))
+        if is_gem_live:
+            gv = self.cb_gemini_voice.currentData() or "auto_roles"
+            self.cb_diarize_mode.setEnabled(gv == "auto_roles")
+        else:
+            self.cb_diarize_mode.setEnabled((not is_omni) or (preset in ("design_auto", "clone_auto")))
 
     def _sync_audio_mix_ui(self):
         amode = self.cb_audio_mix.currentData() or "clean_bgm"
@@ -2809,6 +2847,21 @@ class MainWindow(QMainWindow):
                 ref_audio_path=ref_path,
                 use_gpu=self.chk_gpu.isChecked(),
                 omni_steps=int(self.cb_omni_steps.currentData() or 16),
+                speech_speed=sp_val,
+                pitch_hz=pitch_val,
+            )
+        elif eng == "gemini_live":
+            if not gemini_translate.parse_api_keys(auth.get_account_gemini_key()):
+                if not self._open_gemini_key_dialog():
+                    return
+            gv_preset = self.cb_gemini_voice.currentData() or "Puck"
+            self.btn_preview_omni.setEnabled(False)
+            self.btn_preview_omni.setText("⏳ Đang tạo...")
+            self._preview_worker = VoicePreviewWorker(
+                engine="gemini_live",
+                voice_or_preset=gv_preset,
+                text=sample_txt,
+                target_lang=lang_code,
                 speech_speed=sp_val,
                 pitch_hz=pitch_val,
             )
@@ -2922,14 +2975,19 @@ class MainWindow(QMainWindow):
         return res
 
     def _ensure_gemini_key_if_needed(self, settings: Settings, will_translate: bool) -> bool:
-        if not will_translate or settings.translation_engine != "gemini":
+        need_gem = (
+            (will_translate and settings.translation_engine == "gemini")
+            or settings.tts_engine == "gemini_live"
+            or settings.whisper_model == "gemini-transcribe"
+        )
+        if not need_gem:
             return True
         if gemini_translate.parse_api_keys(auth.get_account_gemini_key()):
             return True
         QMessageBox.information(
             self,
             "Cần nhập khóa Gemini API",
-            "Bạn đang chọn dịch kịch bản chuẩn văn phong bằng Gemini AI.\n"
+            "Bạn đang chọn tính năng sử dụng Gemini AI (Dịch kịch bản / Giọng Gemini 4 Live / Gemini Transcribe).\n"
             "Vui lòng nhập khóa Gemini API của bạn (khóa sẽ được tự động lưu theo tài khoản).",
         )
         self._open_gemini_key_dialog()
@@ -3432,6 +3490,7 @@ class MainWindow(QMainWindow):
             min_gap_ms=int(self.sp_gap_ms.value()),
             keep_orig_audio_track=self.chk_keep_track2.isChecked(),
             tts_engine=self.cb_tts_engine.currentData() or "omnivoice",
+            gemini_voice_preset=(self.cb_gemini_voice.currentData() or "auto_roles") if hasattr(self, "cb_gemini_voice") else "auto_roles",
             omnivoice_preset=self.cb_omni_preset.currentData() or "design_auto",
             omnivoice_ref_audio=self.ed_omni_ref.text().strip(),
             omnivoice_steps=int(self.cb_omni_steps.currentData() or 16),
@@ -3596,7 +3655,11 @@ class MainWindow(QMainWindow):
         tts_lbl = (
             "Chỉ Phụ Đề OCR"
             if pmode == "ocr_sub_only"
-            else ("OmniVoice AI" if settings_snap.tts_engine == "omnivoice" else "Edge Neural")
+            else (
+                "Gemini 4 Live"
+                if settings_snap.tts_engine == "gemini_live"
+                else ("OmniVoice AI" if settings_snap.tts_engine == "omnivoice" else "Edge Neural")
+            )
         )
         preset_str = (
             f"{settings_snap.source_lang}→{settings_snap.target_lang} · {tts_lbl} · "

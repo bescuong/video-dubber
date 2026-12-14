@@ -442,12 +442,27 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
             )
         else:
             try:
+                eff_style = getattr(settings, "translation_style", "auto_natural")
+                try:
+                    from . import gemini_hub
+                    eff_style = gemini_hub.analyze_script_decisions(
+                        segs,
+                        raw_api_keys=acc_key,
+                        current_style=eff_style,
+                        allow_role_refinement=(
+                            getattr(settings, "diarization_mode", "auto_multi") == "auto_multi"
+                            and mode == "dub_audio"
+                        ),
+                        log=cb.log,
+                    )
+                except Exception:
+                    pass
                 translations = gemini_translate.translate_script_with_gemini(
                     segments=segs,
                     src_lang_name=src_obj.name,
                     tgt_lang_name=tgt.name,
                     raw_api_keys=acc_key,
-                    style_code=getattr(settings, "translation_style", "auto_natural"),
+                    style_code=eff_style,
                     custom_notes=getattr(settings, "translation_notes", ""),
                     log=cb.log,
                     progress=p,
@@ -1019,7 +1034,17 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         for s in segments:
             s["voice"] = resolve_voice_for_segment(s, settings)
 
-        want_omni = getattr(settings, "tts_engine", "omnivoice") == "omnivoice"
+        tts_eng = getattr(settings, "tts_engine", "omnivoice") or "omnivoice"
+        want_gemini_live = tts_eng == "gemini_live"
+        want_omni = tts_eng == "omnivoice"
+        gem_keys_tts = ""
+        if want_gemini_live:
+            from . import auth
+            gem_keys_tts = auth.get_account_gemini_key()
+            if not gem_keys_tts:
+                cb.log("ℹ Chưa cấu hình khóa Gemini API cho Giọng Gemini 4 Live ➜ Tự động chuyển sang Edge Neural TTS...")
+                want_gemini_live = False
+
         if want_omni and not omnivoice_tts.is_omnivoice_available():
             cb.log(
                 "⚠ Phiên bản cài đặt hiện tại chưa tích hợp gói thư viện OmniVoice AI — "
@@ -1027,7 +1052,22 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             )
             want_omni = False
 
-        if want_omni:
+        if want_gemini_live:
+            from . import gemini_hub
+            dub, tinfo = gemini_hub.synthesize_track_gemini_live(
+                segments,
+                info["duration"],
+                raw_api_keys=gem_keys_tts,
+                voice_preset=getattr(settings, "gemini_voice_preset", "auto_roles"),
+                max_speedup=settings.max_speedup,
+                min_gap_ms=getattr(settings, "min_gap_ms", 240),
+                speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                pitch_hz=int(getattr(settings, "voice_pitch_hz", 0)),
+                log=cb.log,
+                progress=p,
+                cancelled=cb.cancelled,
+            )
+        elif want_omni:
             vocals_p = wd / "vocals.wav"
             if vocals_p.exists():
                 ref_src = vocals_p

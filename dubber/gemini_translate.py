@@ -29,51 +29,60 @@ def _build_ssl_context() -> ssl.SSLContext:
 # =============================================================================
 # 1. EXACT PRIORITY CASCADE (HIGH -> LOW) MATCHING USER'S QUOTA DASHBOARD
 # =============================================================================
-# Strictly ordered from highest-capability model to lowest-tier model among
-# Text-out models that have active usage quota (> 0 RPM/RPD).
+# Strictly ordered across ALL active Text-out & Gemma-4 models with >0 Free-Tier quota
+# (~29,920+ RPD combined, plus Unlimited RPD Live WebSocket emergency fallback!).
 GEMINI_MODEL_TIERS: List[Tuple[str, List[str]]] = [
-    ("Gemini 4 Hydrogen", [
+    ("Gemini 4 Hydrogen (20 RPD)", [
         "gemini-4-hydrogen",
         "gemini-4-hydrogen-preview",
         "gemini-4.0-hydrogen",
-        "gemini-4.0-hydrogen-preview",
     ]),
-    ("Gemini 3.8 Flash", [
+    ("Gemini 3.8 Flash (20 RPD)", [
         "gemini-3.8-flash",
         "gemini-3.8-flash-preview",
     ]),
-    ("Gemini 3.6 Flash", [
+    ("Gemini 3.6 Flash (20 RPD)", [
         "gemini-3.6-flash",
         "gemini-3.6-flash-preview",
     ]),
-    ("Gemini 3 Flash", [
-        "gemini-3-flash",
+    ("Gemini 3 Flash (20 RPD)", [
         "gemini-3-flash-preview",
+        "gemini-3-flash",
         "gemini-3.0-flash",
-        "gemini-3.0-flash-preview",
     ]),
-    ("Gemini 3.5 Flash Lite", [
+    ("Gemini 3.5 Flash Lite (500 RPD)", [
         "gemini-3.5-flash-lite",
         "gemini-3.5-flash-lite-preview",
     ]),
-    ("Gemini 3.1 Flash Lite", [
+    ("Gemini 3.1 Flash Lite (500 RPD)", [
         "gemini-3.1-flash-lite",
         "gemini-3.1-flash-lite-preview",
     ]),
-    ("Gemini 2.5 Flash", [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-preview",
+    ("Gemma 4 31B (14.400 RPD)", [
+        "gemma-4-31b-it",
+        "gemma-4-31b",
     ]),
-    ("Gemini 2.5 Flash Lite", [
+    ("Gemma 4 26B (14.400 RPD)", [
+        "gemma-4-26b-a4b-it",
+        "gemma-4-26b-it",
+        "gemma-4-26b",
+    ]),
+    ("Gemini 2.5 Flash Lite (20 RPD)", [
         "gemini-2.5-flash-lite",
         "gemini-2.5-flash-lite-preview",
     ]),
+    ("Gemini Robotics ER 2 (20 RPD · Vision)", [
+        "gemini-robotics-er-2-preview",
+        "gemini-robotics-er-2",
+    ]),
 ]
 
-# Keywords identifying non-text-script or 0-quota models to exclude during auto-discovery
+# Keywords identifying 0-quota (0/0 RPD) or non-text-generation endpoints to exclude
 _EXCLUDED_MODEL_KEYWORDS = (
     "tts", "image", "banana", "transcribe", "embedding", "imagen",
-    "veo", "lyria", "aqa", "argon", "carbon", "3.1-pro", "robotics", "computer-use",
+    "veo", "lyria", "aqa", "argon", "carbon", "neon", "3.1-pro", "2.5-pro",
+    "pro-latest", "gemini-2-flash", "gemini-2.0-flash", "computer-use",
+    "deep-research", "antigravity", "omni-", "genie", "decision",
 )
 
 
@@ -160,17 +169,66 @@ def _matches_tier_slug(model_id: str, slugs: List[str]) -> bool:
     return False
 
 
-def resolve_ordered_models(api_key: str, force_refresh: bool = False) -> List[Tuple[str, str]]:
+def _reorder_models_for_profile(
+    base_models: List[Tuple[str, str]],
+    task_profile: str = "flagship",
+) -> List[Tuple[str, str]]:
+    """Route different app workloads across specialized quota pools so scarce 20-RPD Flagship models
+    are preserved 100% for main movie dialogue & recap storytelling!
+
+    - `flagship`   : High -> Low (`Gemini 4 Hydrogen` -> `3.8` -> `3.6` -> `3` -> `Flash Lite 1K` -> `Gemma 4 28.8K`).
+    - `high_quota` : `Flash Lite (1,000 RPD)` & `Gemma 4 31B/26B (28,800 RPD)` FIRST (for channel titles, SEO, key ping!).
+    - `vision_ocr` : `Flash Lite (1,000 RPD)` & `Robotics ER 2 (Vision)` FIRST, excluding text-only `gemma-` if needed.
+    """
+    if task_profile == "high_quota":
+        def _hq_rank(item: Tuple[str, str]) -> int:
+            mid = item[0].lower()
+            if "3.5-flash-lite" in mid:
+                return 0
+            if "3.1-flash-lite" in mid:
+                return 1
+            if "gemma-4-31b" in mid:
+                return 2
+            if "gemma-4-26b" in mid:
+                return 3
+            if "2.5-flash-lite" in mid:
+                return 4
+            return 10
+        return sorted(base_models, key=_hq_rank)
+
+    if task_profile == "vision_ocr":
+        vis_only = [m for m in base_models if not m[0].lower().startswith("gemma-")]
+        def _vis_rank(item: Tuple[str, str]) -> int:
+            mid = item[0].lower()
+            if "3.5-flash-lite" in mid:
+                return 0
+            if "3.1-flash-lite" in mid:
+                return 1
+            if "robotics" in mid:
+                return 2
+            if "2.5-flash-lite" in mid:
+                return 3
+            return 8
+        return sorted(vis_only or base_models, key=_vis_rank)
+
+    return list(base_models)
+
+
+def resolve_ordered_models(
+    api_key: str,
+    force_refresh: bool = False,
+    task_profile: str = "flagship",
+) -> List[Tuple[str, str]]:
     """Query Google AI Studio `/v1beta/models` to resolve exact live model IDs
-    while strictly preserving the 8-tier High-to-Low priority order.
+    while strictly preserving High-to-Low or Task-Aware priority order.
 
     Returns list of `(model_id, display_label)`.
     """
     if not force_refresh and api_key in _RESOLVED_MODELS_CACHE:
-        return list(_RESOLVED_MODELS_CACHE[api_key])
+        return _reorder_models_for_profile(_RESOLVED_MODELS_CACHE[api_key], task_profile)
 
     live_catalog: List[dict] = []
-    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
     req = urllib.request.Request(
         url,
         headers={
@@ -205,9 +263,10 @@ def resolve_ordered_models(api_key: str, force_refresh: bool = False) -> List[Tu
         matched_id = None
 
         if live_catalog:
-            # 1. Exact displayName match (e.g. "Gemini 4 Hydrogen", "Gemini 3.8 Flash")
+            # 1. Exact displayName match (ignoring our "(xxx RPD)" suffix)
+            clean_tier_name = tier_label.split("(")[0].strip().lower()
             for m in live_catalog:
-                if m["display"].strip().lower() == tier_label.lower():
+                if m["display"].strip().lower() == clean_tier_name:
                     matched_id = m["id"]
                     break
 
@@ -236,41 +295,47 @@ def resolve_ordered_models(api_key: str, force_refresh: bool = False) -> List[Tu
             ordered.append((candidate_slugs[0], tier_label))
 
     _RESOLVED_MODELS_CACHE[api_key] = ordered
-    return list(ordered)
+    return _reorder_models_for_profile(ordered, task_profile)
 
 
 def test_gemini_api_key(raw_keys: str) -> Tuple[bool, str, List[str]]:
-    """Validate API key(s) against Google AI Studio and return resolved priority model list."""
+    """Validate API key(s) against Google AI Studio WITHOUT burning scarce 20-RPD Flagship slots!"""
     keys = parse_api_keys(raw_keys)
     if not keys:
         return False, "Vui lòng nhập ít nhất 1 khóa Gemini API hợp lệ (bắt đầu bằng AIza...).", []
 
     try:
-        models = resolve_ordered_models(keys[0], force_refresh=True)
-        # Perform a tiny 5-token live ping on the highest available model (cascading if needed)
+        flagship_models = resolve_ordered_models(keys[0], force_refresh=True, task_profile="flagship")
+        ping_candidates = resolve_ordered_models(keys[0], force_refresh=False, task_profile="high_quota")
         ping_ok = False
-        active_first = ""
+        active_ping = ""
         last_err = ""
-        for mid, label in models:
+        for mid, label in ping_candidates:
             ok, _, err = _call_gemini_generate(
                 api_key=keys[0],
                 model_id=mid,
                 system_prompt="Reply OK.",
                 user_prompt="Hi",
                 json_mode=False,
-                timeout=12,
+                timeout=14,
             )
             if ok:
                 ping_ok = True
-                active_first = f"{label} ({mid})"
+                active_ping = f"{label} [{mid}]"
                 break
             last_err = f"{label}: {err}"
 
-        model_names = [f"{idx + 1}. {lbl}  [{mid}]" for idx, (mid, lbl) in enumerate(models)]
+        model_names = [f"{idx + 1}. {lbl}  [{mid}]" for idx, (mid, lbl) in enumerate(flagship_models)]
+        model_names.extend([
+            "★ Chuyên biệt Phân vai & Thể loại: Gemini Decision 1 (10.000 RPD · 200 RPM · 0 output token)",
+            "★ Chuyên biệt Lồng tiếng & Phao dịch: Gemini 4 Live / 3.8 Live WebSocket (Không giới hạn lượt!)",
+            "★ Chuyên biệt Nhận dạng giọng nói: Gemini Transcribe 1 (300 RPD) + Transcribe Live (Unlimited)",
+            "★ Chuyên biệt Ghép cảnh Recap & Lọc Clip: Gemini Embedding 2 & 1 (2.000 RPD · 100 RPM)",
+        ])
         if ping_ok:
             msg = (
-                f"✅ Kết nối thành công ({len(keys)} Key)!\n"
-                f"Model ưu tiên cao nhất đang hoạt động: {active_first}"
+                f"✅ Kết nối thành công ({len(keys)} Key · Tổng hạn mức >42.000 lượt/ngày + Live Không giới hạn)!\n"
+                f"Đã xác thực qua kênh hạn mức lớn (bảo toàn 100% lượt Gemini 4 Hydrogen): {active_ping}"
             )
             return True, msg, model_names
         return False, f"Key hợp lệ nhưng tất cả model đang hết hạn mức hoặc bận ({last_err}).", model_names
@@ -478,15 +543,12 @@ def translate_script_with_gemini(
     raw_api_keys: str,
     style_code: str = "auto_natural",
     custom_notes: str = "",
-    chunk_size: int = 75,
+    chunk_size: int = 135,
     log=print,
     progress=None,
     cancelled=None,
 ) -> List[str]:
-    """Translate entire video script using Gemini API following High-to-Low model cascade.
-
-    Raises RuntimeError if no API keys provided or if all Gemini keys & models fail.
-    """
+    """Translate entire video script using Gemini/Gemma 10-Model Cascade + Gemini 4 Live Unlimited Fallback."""
     keys = parse_api_keys(raw_api_keys)
     if not keys:
         raise RuntimeError(
@@ -498,9 +560,9 @@ def translate_script_with_gemini(
     if total == 0:
         return []
 
-    # Build candidate pool: [(key_idx, api_key, model_id, model_label), ...]
-    # Ordered by Model Tier FIRST (High -> Low), rotating across user keys if multiple keys given!
-    key_models: List[List[Tuple[str, str]]] = [resolve_ordered_models(k) for k in keys]
+    key_models: List[List[Tuple[str, str]]] = [
+        resolve_ordered_models(k, task_profile="flagship") for k in keys
+    ]
     candidates: List[Tuple[int, str, str, str]] = []
     max_tiers = max(len(m) for m in key_models)
     for t_idx in range(max_tiers):
@@ -510,16 +572,30 @@ def translate_script_with_gemini(
                 candidates.append((k_idx, k_str, mid, mlbl))
 
     style_title = TRANSLATION_STYLES.get(style_code, TRANSLATION_STYLES["auto_natural"])[0]
-    log(f"Đang dịch kịch bản ngữ cảnh bằng Gemini AI — Phong cách: {style_title}")
+    log(f"Đang dịch kịch bản ngữ cảnh bằng Gemini/Gemma Omni-Cascade — Phong cách: {style_title}")
 
     depleted: set[Tuple[int, str]] = set()
     final_translations: List[str] = [""] * total
     rolling_memo = ""
 
-    def _translate_batch_items(batch_items: List[dict]) -> Tuple[str, Dict[int, str]]:
+    def _translate_single_subbatch(
+        sub_items: List[dict], k_str: str, mid: str, cur_memo: str
+    ) -> Tuple[bool, str, Dict[int, str], str]:
         sys_p, usr_p = _build_dubbing_prompts(
-            batch_items, src_lang_name, tgt_lang_name, style_code, custom_notes, rolling_memo
+            sub_items, src_lang_name, tgt_lang_name, style_code, custom_notes, cur_memo
         )
+        ok, raw_out, err = _call_gemini_generate(k_str, mid, sys_p, usr_p, json_mode=True, timeout=85)
+        if not ok:
+            return False, cur_memo, {}, err
+        try:
+            memo_new, out_map = _extract_json_payload(raw_out)
+            if len(out_map) < max(1, int(len(sub_items) * 0.85)):
+                return False, cur_memo, {}, f"Thiếu câu dịch ({len(out_map)}/{len(sub_items)})"
+            return True, (memo_new or cur_memo), out_map, ""
+        except Exception as pe:
+            return False, cur_memo, {}, f"Lỗi cấu trúc JSON ({pe})"
+
+    def _translate_batch_items(batch_items: List[dict]) -> Tuple[str, Dict[int, str]]:
         last_err = "Không có model khả dụng"
 
         for k_idx, k_str, mid, mlbl in candidates:
@@ -529,28 +605,63 @@ def translate_script_with_gemini(
                 continue
 
             key_tag = f" (Key #{k_idx + 1})" if len(keys) > 1 else ""
-            ok, raw_out, err = _call_gemini_generate(k_str, mid, sys_p, usr_p, json_mode=True, timeout=80)
-            if not ok:
-                last_err = f"{mlbl}: {err}"
-                # Mark quota-exhausted (429), missing (404), or forbidden (403) models so next chunks skip immediately
-                if any(code in err for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "403", "400")):
+            sub_sz = 26 if mid.lower().startswith("gemma-") else len(batch_items)
+            combined_map: Dict[int, str] = {}
+            cur_memo = rolling_memo
+            all_sub_ok = True
+            err_sub = ""
+
+            for sb_i in range(0, len(batch_items), sub_sz):
+                if cancelled and cancelled():
+                    raise InterruptedError("Đã hủy")
+                sub_slice = batch_items[sb_i : sb_i + sub_sz]
+                ok_sb, cur_memo, sub_map, err_sb = _translate_single_subbatch(sub_slice, k_str, mid, cur_memo)
+                if not ok_sb:
+                    all_sub_ok = False
+                    err_sub = err_sb
+                    break
+                combined_map.update(sub_map)
+
+            if not all_sub_ok:
+                last_err = f"{mlbl}: {err_sub}"
+                if any(code in err_sub for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "403", "400")):
                     depleted.add((k_idx, mid))
-                log(f"  ⚠ {mlbl}{key_tag} gặp lỗi/hết lượt ({err[:85]}) ➜ Tự động chuyển xuống model kế tiếp...")
+                log(f"  ⚠ {mlbl}{key_tag} bận/hết lượt ({err_sub[:85]}) ➜ Tự động chuyển xuống model kế tiếp...")
                 continue
 
-            try:
-                memo, out_map = _extract_json_payload(raw_out)
-                # Require at least 85% of items present to accept (any rare stragglers repaired below)
-                if len(out_map) < max(1, int(len(batch_items) * 0.85)):
-                    raise ValueError(f"Thiếu câu dịch ({len(out_map)}/{len(batch_items)})")
-                log(f"  ✔ Dịch thành công {len(batch_items)} câu bằng model: {mlbl}{key_tag} [{mid}]")
-                return memo, out_map
-            except Exception as parse_e:
-                last_err = f"{mlbl}: Lỗi cấu trúc JSON ({parse_e})"
-                log(f"  ⚠ {mlbl}{key_tag} trả về thiếu dữ liệu ({parse_e}) ➜ Tự động đổi sang model kế tiếp...")
-                continue
+            log(f"  ✔ Dịch thành công {len(batch_items)} câu bằng model: {mlbl}{key_tag} [{mid}]")
+            return cur_memo, combined_map
 
-        raise RuntimeError(f"Tất cả các model Gemini đều hết lượt hoặc gặp lỗi. Chi tiết cuối: {last_err}")
+        # Emergency Unlimited-RPD Live WebSocket Fallback (`Gemini 4 Live` / `Gemini 3.8 Live`)!
+        try:
+            from . import gemini_hub
+            live_map: Dict[int, str] = {}
+            cur_memo = rolling_memo
+            used_live_lbl = ""
+            for sb_i in range(0, len(batch_items), 18):
+                if cancelled and cancelled():
+                    raise InterruptedError("Đã hủy")
+                sub_slice = batch_items[sb_i : sb_i + 18]
+                sys_p, usr_p = _build_dubbing_prompts(
+                    sub_slice, src_lang_name, tgt_lang_name, style_code, custom_notes, cur_memo
+                )
+                ok_l, raw_l, live_lbl = gemini_hub.translate_batch_via_live_ws(keys[0], sys_p, usr_p)
+                if not ok_l:
+                    break
+                used_live_lbl = live_lbl
+                memo_l, sub_m = _extract_json_payload(raw_l)
+                if memo_l:
+                    cur_memo = memo_l
+                live_map.update(sub_m)
+            if len(live_map) >= max(1, int(len(batch_items) * 0.80)):
+                log(f"  ✔ Dịch thành công {len(batch_items)} câu qua kênh Không giới hạn: {used_live_lbl}")
+                return cur_memo, live_map
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+
+        raise RuntimeError(f"Tất cả các model Gemini/Gemma đều hết lượt hoặc gặp lỗi. Chi tiết cuối: {last_err}")
 
     for start_i in range(0, total, chunk_size):
         if cancelled and cancelled():
@@ -668,7 +779,9 @@ def ocr_contact_sheets_with_gemini(
     if not keys or not sheets:
         return {}, ""
 
-    key_models: List[List[Tuple[str, str]]] = [resolve_ordered_models(k) for k in keys]
+    key_models: List[List[Tuple[str, str]]] = [
+        resolve_ordered_models(k, task_profile="vision_ocr") for k in keys
+    ]
     candidates: List[Tuple[int, str, str, str]] = []
     max_tiers = max(len(m) for m in key_models)
     for t_idx in range(max_tiers):
@@ -766,3 +879,47 @@ def ocr_contact_sheets_with_gemini(
         # Most frequent detected language across sheets
         best_lang = max(set(detected_langs), key=detected_langs.count)
     return all_texts, best_lang
+
+
+def translate_titles_batch_gemini(
+    titles: List[str],
+    tgt_lang_name: str,
+    raw_api_keys: str,
+) -> Optional[List[str]]:
+    """Batch-translate 1..100 scanned channel video titles in ONE call using High-Quota models
+    (`Gemini 3.5/3.1 Flash Lite` 1,000 RPD + `Gemma 4 31B/26B` 28,800 RPD) so ZERO scarce 20-RPD
+    Flagship requests are ever spent on channel scanning!"""
+    keys = parse_api_keys(raw_api_keys)
+    if not keys or not titles:
+        return None
+
+    sys_p = (
+        f"Bạn là Biên tập viên bản địa hóa tiêu đề video sang {tgt_lang_name}. "
+        "Hãy dịch tự nhiên, hấp dẫn, súc tích danh sách tiêu đề video sau. "
+        'Trả về DUY NHẤT JSON hợp lệ: {"items": [{"id": 0, "dst": "Tiêu đề đã dịch"}, ...]}'
+    )
+    out = list(titles)
+    for st in range(0, len(titles), 45):
+        sub = [{"id": i, "src": titles[i]} for i in range(st, min(len(titles), st + 45))]
+        usr_p = json.dumps(sub, ensure_ascii=False)
+        done_chunk = False
+        for k in keys:
+            for mid, _mlbl in resolve_ordered_models(k, task_profile="high_quota"):
+                ok, raw_out, _err = _call_gemini_generate(k, mid, sys_p, usr_p, json_mode=True, timeout=30)
+                if not ok:
+                    continue
+                try:
+                    _, m_out = _extract_json_payload(raw_out)
+                    if len(m_out) >= max(1, int(len(sub) * 0.75)):
+                        for idx_k, val_v in m_out.items():
+                            if 0 <= idx_k < len(out) and val_v:
+                                out[idx_k] = val_v
+                        done_chunk = True
+                        break
+                except Exception:
+                    continue
+            if done_chunk:
+                break
+        if not done_chunk:
+            return None
+    return out

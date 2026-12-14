@@ -353,13 +353,38 @@ def _transcribe_d3d11_gpu(
 
 def transcribe(wav16k_path, model_name="medium", language=None, use_gpu=True, log=print,
                progress=None, duration=None, force_d3d11: bool = False):
+    if language and "-" in language:
+        language = language.split("-")[0]
+
+    # Cloud Zero-CPU / Zero-VRAM path via `Gemini Transcribe 1` (300 RPD / 30 RPM) + Flash Lite fallback!
+    if model_name == "gemini-transcribe":
+        try:
+            from . import auth, gemini_hub
+            acc_key = auth.get_account_gemini_key()
+            if acc_key:
+                cloud_segs, det_lang = gemini_hub.transcribe_with_gemini_cloud(
+                    wav16k_path,
+                    language=language,
+                    raw_api_keys=acc_key,
+                    log=log,
+                    progress=progress,
+                    total_duration=duration,
+                )
+                if cloud_segs:
+                    return _clean_and_merge_fragments(cloud_segs, max_merged_dur=5.0), det_lang
+            else:
+                log("ℹ Chưa nhập khóa Gemini API cho Gemini Transcribe ➜ Tự động chuyển sang Whisper 'medium' trên máy...")
+        except InterruptedError:
+            raise
+        except Exception as gt_err:
+            log(f"ℹ Gemini Transcribe AI gặp sự cố ({gt_err}) ➜ Tự động chuyển sang Whisper 'medium' trên máy...")
+        model_name = "medium"
+
     _add_cuda_dlls()
     from faster_whisper import WhisperModel
     from .hw_profile import get_hw_profile, query_live_vram_gb
 
     prof = get_hw_profile()
-    if language and "-" in language:
-        language = language.split("-")[0]
 
     # Native Direct3D 11 GPU path for AMD Radeon (e.g. RX 5600 XT) & Intel Arc GPUs on Windows!
     if use_gpu and sys.platform == "win32" and (force_d3d11 or (not prof.cuda_available and prof.vendor in ("amd", "intel"))):

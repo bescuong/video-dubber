@@ -106,10 +106,11 @@ def generate_llm_response(
     ai_mode: str = "gemini",            # "gemini" | "offline_llm"
     offline_model_key: str = "qwen2.5-3b",  # "qwen2.5-3b" | "qwen2.5-7b" | "ollama"
     json_mode: bool = True,
+    task_profile: str = "flagship",     # "flagship" | "high_quota" | "vision_ocr"
     log: Optional[Callable[[str], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
-    """Unified LLM call routing transparently to Gemini API Cascade or Offline Local AI."""
+    """Unified LLM call routing transparently to Gemini/Gemma API Cascade or Offline Local AI."""
     if ai_mode == "gemini":
         raw_keys = auth.get_account_gemini_key()
         keys = gemini_translate.parse_api_keys(raw_keys)
@@ -120,7 +121,7 @@ def generate_llm_response(
             )
         last_err = ""
         for k in keys:
-            models = gemini_translate.resolve_ordered_models(k)
+            models = gemini_translate.resolve_ordered_models(k, task_profile=task_profile)
             for mid, mlbl in models:
                 if cancelled and cancelled():
                     raise InterruptedError("Đã hủy")
@@ -288,7 +289,8 @@ def generate_post_metadata(
     )
     usr_p = f"Tiêu đề gốc: {base_title}\n\nNội dung lời thoại:\n{script_text[:6000]}"
     raw = generate_llm_response(
-        sys_p, usr_p, ai_mode=ai_mode, offline_model_key=offline_model_key, json_mode=True, log=log
+        sys_p, usr_p, ai_mode=ai_mode, offline_model_key=offline_model_key,
+        json_mode=True, task_profile="high_quota", log=log
     )
     obj = _extract_json_obj(raw)
     return {
@@ -357,6 +359,12 @@ def score_viral_shorts(
             "reason": str(c.get("reason") or "").strip(),
         })
     clips.sort(key=lambda x: x["score"], reverse=True)
+    if ai_mode == "gemini" and len(clips) > 2:
+        try:
+            from . import gemini_hub
+            clips = gemini_hub.deduplicate_clips_semantically(clips, auth.get_account_gemini_key(), max_clips)
+        except Exception:
+            pass
     return clips[:max_clips]
 
 

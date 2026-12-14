@@ -464,6 +464,14 @@ def create_movie_recap(
     )
     if not chapters:
         raise RuntimeError("AI không sinh được phân đoạn tóm tắt phim.")
+    if ai_mode == "gemini":
+        try:
+            from . import auth, gemini_hub
+            chapters = gemini_hub.anchor_recap_chapters_with_embeddings(
+                chapters, segs, dur, auth.get_account_gemini_key(), log=log
+            )
+        except Exception:
+            pass
     if progress:
         progress(0.50)
 
@@ -485,23 +493,34 @@ def create_movie_recap(
                 log(f"🎬 Đang thu giọng kể & dựng cảnh tốc độ thật 1.0x cho phân đoạn {idx + 1}/{len(chapters)}...")
             nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
             v_choice = voice_preset_or_id or "male_deep"
-            use_edge_here = v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()
-
-            if not use_edge_here:
-                omnivoice_tts.synthesize_preview_wav_omnivoice(
-                    preset=v_choice,
-                    target_lang=narrate_lang,
+            if v_choice.startswith("gemini_live:"):
+                from . import auth, gemini_hub
+                gv_name = v_choice.split("gemini_live:", 1)[1] or "Charon"
+                gemini_hub.synthesize_gemini_voice_sample(
                     text=ch["narration"],
-                    out_wav=str(nar_wav),
-                    use_gpu=use_gpu,
-                    num_step=16,
+                    raw_api_keys=auth.get_account_gemini_key(),
+                    voice_preset=gv_name,
                     speech_speed=base_sp,
-                    log=log or (lambda _m: None),
+                    out_wav_path=str(nar_wav),
                 )
             else:
-                raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
-                v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
-                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
+                use_edge_here = v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()
+
+                if not use_edge_here:
+                    omnivoice_tts.synthesize_preview_wav_omnivoice(
+                        preset=v_choice,
+                        target_lang=narrate_lang,
+                        text=ch["narration"],
+                        out_wav=str(nar_wav),
+                        use_gpu=use_gpu,
+                        num_step=16,
+                        speech_speed=base_sp,
+                        log=log or (lambda _m: None),
+                    )
+                else:
+                    raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
+                    v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
+                    tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
 
             nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
             beat_dur = max(1.6, round(len(nar_audio) / float(SR) + 0.28, 3))

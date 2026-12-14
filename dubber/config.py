@@ -270,7 +270,7 @@ def decode_voice_spec(spec: str) -> tuple[str, str]:
     return (spec or "").strip(), "+0Hz"
 
 
-WHISPER_MODELS = ["small", "medium", "large-v3-turbo", "large-v3", "base", "tiny"]
+WHISPER_MODELS = ["gemini-transcribe", "small", "medium", "large-v3-turbo", "large-v3", "base", "tiny"]
 NLLB_MODELS = {
     "NLLB 600M (Nhanh, nhẹ VRAM)": "facebook/nllb-200-distilled-600M",
     "NLLB 1.3B (Dịch mượt & chuẩn hơn)": "facebook/nllb-200-distilled-1.3B",
@@ -301,7 +301,8 @@ class Settings:
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)
     min_gap_ms: int = 240                # natural 240ms breath pause between consecutive sentences
     diarization_mode: str = "auto_multi" # "auto_multi" | "single_auto" | "force_male" | "force_female"
-    tts_engine: str = "omnivoice"        # "omnivoice" | "edge"
+    tts_engine: str = "omnivoice"        # "omnivoice" | "edge" | "gemini_live"
+    gemini_voice_preset: str = "auto_roles"  # key in gemini_hub.GEMINI_VOICE_PRESETS
     omnivoice_preset: str = "design_auto" # default native clear voice design, or "myvoice:<id>" from Voice Recorder!
     omnivoice_ref_audio: str = ""        # custom .wav/.mp3 path when omnivoice_preset == "clone_file"
     omnivoice_steps: int = 16            # OmniVoice diffusion steps: 16 (fast crisp) | 24 (high) | 32 (ultra)

@@ -1754,6 +1754,9 @@ class ContentStudioTab(QWidget):
 
     def _populate_recap_voices(self):
         self.cb_rc_voice.clear()
+        self.cb_rc_voice.addItem("✨ Gemini 4 Live — Nam Trầm Review Phim (Charon · 0% CPU/GPU · Không giới hạn)", "gemini_live:Charon")
+        self.cb_rc_voice.addItem("✨ Gemini 4 Live — Nữ Trẻ Kể Chuyện (Kore · 0% CPU/GPU · Không giới hạn)", "gemini_live:Kore")
+        self.cb_rc_voice.addItem("✨ Gemini 4 Live — Nam Sáng Thuyết Minh (Puck · 0% CPU/GPU · Không giới hạn)", "gemini_live:Puck")
         self.cb_rc_voice.addItem("👨 Giọng Nam Trầm Review Phim (OmniVoice AI)", "male_deep")
         self.cb_rc_voice.addItem("👩 Giọng Nữ Truyền Cảm (OmniVoice AI)", "female_young")
         self.cb_rc_voice.addItem("☁️ Nam Minh — Thuyết minh siêu nhanh (Edge TTS - Nhẹ VRAM)", "edge:vi-VN-NamMinhNeural|-5Hz")

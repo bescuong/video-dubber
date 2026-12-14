@@ -98,6 +98,7 @@ for _opt_meta in ('onnxruntime-directml', 'onnxruntime'):
 hiddenimports = [
     'dubber',
     'dubber.encoder_queue',
+    'dubber.gemini_hub',
     'dubber.gpu_accel',
     'dubber.omnivoice_dml',
     'torch._dynamo',

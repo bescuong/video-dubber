@@ -839,19 +839,38 @@ def scan_channel_videos(
         items.sort(key=lambda x: int(x.view_count or 0), reverse=True)
     items = items[:limit]
 
-    # Auto-translate titles to target language (Vietnamese by default) in parallel for instant scanning!
+    # Auto-translate titles to target language (Vietnamese by default)
+    # Uses High-Quota Gemini/Gemma batch translation (29,800+ RPD, 1 single request!) when configured,
+    # falling back seamlessly to parallel free translator.
     if translate_titles and items:
         log(f"🏷️ Đang tự động dịch {len(items)} tiêu đề video sang Tiếng Việt...")
         if progress:
             progress(0.72)
 
-        def _tr_one(it: ChannelVideoItem):
-            if cancelled and cancelled():
-                return
-            it.title_vi = translate_title_vi(it.title_orig, tgt_lang=target_lang)
+        batch_done = False
+        try:
+            from . import auth, config, gemini_translate
+            acc_key = auth.get_account_gemini_key()
+            if acc_key:
+                lang_nm = config.LANGUAGES.get(target_lang, config.LANGUAGES["vi"]).name
+                tr_list = gemini_translate.translate_titles_batch_gemini(
+                    [it.title_orig for it in items], lang_nm, acc_key
+                )
+                if tr_list and len(tr_list) == len(items):
+                    for it, t_vi in zip(items, tr_list):
+                        it.title_vi = t_vi.strip() or it.title_orig
+                    batch_done = True
+        except Exception:
+            batch_done = False
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            list(ex.map(_tr_one, items))
+        if not batch_done:
+            def _tr_one(it: ChannelVideoItem):
+                if cancelled and cancelled():
+                    return
+                it.title_vi = translate_title_vi(it.title_orig, tgt_lang=target_lang)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                list(ex.map(_tr_one, items))
 
     if progress:
         progress(1.0)
