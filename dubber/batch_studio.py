@@ -13,6 +13,7 @@ Upgrades Batch processing with:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import datetime
 import os
 import queue
@@ -47,7 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import channel_scanner, pipeline, ui_theme, video_player
+from . import channel_scanner, encoder_queue, pipeline, ui_theme, video_player
 from .channel_scanner import (
     PLATFORM_LABELS,
     ChannelVideoItem,
@@ -838,9 +839,11 @@ class BatchStudioTab(QWidget):
         )
         self.btn_batch_dl_only.clicked.connect(lambda: self._start_processing(mode="all", run_stage="download_only"))
 
-        self.btn_batch_cancel = QPushButton("⏹ Dừng")
+        self.btn_batch_cancel = QPushButton("⏸ Hàng Chờ")
         self.btn_batch_cancel.setMinimumHeight(38)
-        self.btn_batch_cancel.setEnabled(False)
+        self.btn_batch_cancel.setEnabled(True)
+        self.btn_batch_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_batch_cancel.setToolTip("Tạm dừng tiến trình đang chạy trong Hàng Chờ Trung Tâm")
         self.btn_batch_cancel.clicked.connect(self._cancel_processing)
         r_cta1.addWidget(self.btn_batch_dl_only, 1)
         r_cta1.addWidget(self.btn_batch_cancel)
@@ -852,14 +855,14 @@ class BatchStudioTab(QWidget):
         self.btn_batch_dub_only.setMinimumHeight(34)
         self.btn_batch_dub_only.setCursor(Qt.PointingHandCursor)
         self.btn_batch_dub_only.setToolTip(
-            "Chạy lồng tiếng hàng loạt cho tất cả video đã tải sẵn trong Hàng Chờ (dùng đúng giọng, tốc độ, pitch & khung xóa logo ở Tab 1)"
+            "Đẩy toàn bộ video đã tải sẵn sang Hàng Chờ Trung Tâm để lồng tiếng (dùng đúng giọng, tốc độ, pitch & khung xóa logo ở Tab 1)"
         )
         self.btn_batch_dub_only.clicked.connect(lambda: self._start_processing(mode="all", run_stage="dub_only"))
 
-        self.btn_batch_start = QPushButton("⚡ Tải && Lồng ngay")
+        self.btn_batch_start = QPushButton("🎞 Đẩy Tải && Lồng")
         self.btn_batch_start.setMinimumHeight(34)
         self.btn_batch_start.setCursor(Qt.PointingHandCursor)
-        self.btn_batch_start.setToolTip("Tự động tải song song và lồng tiếng ngay lập tức không dừng ở hàng chờ")
+        self.btn_batch_start.setToolTip("Đẩy chuỗi tác vụ Tải + Dịch & Lồng Tiếng từng video sang Hàng Chờ Trung Tâm (Media Encoder)")
         self.btn_batch_start.clicked.connect(lambda: self._start_processing(mode="all", run_stage="both"))
         r_cta2.addWidget(self.btn_batch_dub_only, 1)
         r_cta2.addWidget(self.btn_batch_start, 1)
@@ -1452,6 +1455,11 @@ class BatchStudioTab(QWidget):
                 targets = list(self.items)
 
         settings = self._get_settings()
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            self._enqueue_targets_to_central_queue(targets, settings, run_stage)
+            return
+
         self.btn_batch_dl_only.setEnabled(False)
         self.btn_batch_dub_only.setEnabled(False)
         self.btn_batch_start.setEnabled(False)
@@ -1479,10 +1487,198 @@ class BatchStudioTab(QWidget):
         self._run_worker.done_sig.connect(self._on_run_done)
         self._run_worker.start()
 
+    def _enqueue_targets_to_central_queue(self, targets: list[ChannelVideoItem], settings: Settings, run_stage: str):
+        settings_snap = copy.deepcopy(settings)
+        out_dir = self.ed_batch_out.text().strip()
+        save_mode = str(self.cb_save_mode.currentData() or "job_folder")
+        cookie_src = str(self.cb_cookie_src.currentData() or "auto")
+        cookie_file = self._custom_cookie_file
+
+        base_dir = out_dir or str(Path.home() / "Downloads" / "VideoDubber_Batch")
+        if save_mode == "job_folder":
+            stamp = datetime.datetime.now().strftime("Job_%Y%m%d_%H%M%S")
+            run_dir = os.path.join(base_dir, stamp)
+        else:
+            run_dir = base_dir
+        dl_dir = os.path.join(run_dir, "downloads")
+        dub_dir = os.path.join(run_dir, "dubbed")
+        os.makedirs(dl_dir, exist_ok=True)
+        os.makedirs(dub_dir, exist_ok=True)
+
+        total = len(targets)
+        tracker = {"done": 0, "ok": 0, "no_speech": 0, "err": 0}
+        stage_bands = {
+            pipeline.STAGE_SEPARATE: (0.04, 0.18),
+            pipeline.STAGE_ASR: (0.18, 0.35),
+            pipeline.STAGE_DIARIZE: (0.35, 0.43),
+            pipeline.STAGE_TRANSLATE: (0.43, 0.52),
+            pipeline.STAGE_TTS: (0.52, 0.74),
+            pipeline.STAGE_MIX: (0.74, 0.80),
+            pipeline.STAGE_OCR: (0.80, 0.88),
+            pipeline.STAGE_RENDER: (0.88, 0.99),
+        }
+
+        if run_stage == "download_only":
+            cat_lbl = "📺 Tải Kênh Hàng Loạt"
+        elif run_stage == "dub_only":
+            cat_lbl = "🎙 Lồng Kênh Hàng Loạt"
+        else:
+            cat_lbl = "📺 Tải & Lồng Hàng Loạt"
+
+        tts_lbl = "OmniVoice AI" if settings_snap.tts_engine == "omnivoice" else "Edge Neural"
+
+        for idx, it in enumerate(targets, 1):
+            title_lbl = (it.title_vi or it.title_orig or f"Video #{idx}").strip()
+            if run_stage == "download_only":
+                preset_txt = f"Chỉ tải về ({it.platform}) ➔ {Path(dl_dir).parent.name}"
+            else:
+                preset_txt = f"{settings_snap.source_lang}→{settings_snap.target_lang} · {tts_lbl}"
+
+            def _make_item_callbacks(item_ref: ChannelVideoItem, item_idx: int):
+                def _runner(log_cb, prog_cb, cancel_cb):
+                    p_local = item_ref.local_path
+                    need_dl = run_stage in ("download_only", "both") and not (
+                        item_ref.source_type == "local"
+                        or (p_local and os.path.isfile(p_local) and os.path.getsize(p_local) > 4096)
+                    )
+                    if need_dl:
+                        log_cb(f"[{item_idx}/{total}] ⬇ Đang tải ({item_ref.platform}): {title_lbl[:55]}")
+                        p_local = channel_scanner.download_video_for_batch(
+                            item_ref,
+                            dl_dir,
+                            cookie_source=cookie_src,
+                            cookie_file=cookie_file,
+                            log=log_cb,
+                            progress_cb=lambda pct: prog_cb(
+                                "⬇ Tải video",
+                                (float(pct) / 100.0) * (1.0 if run_stage == "download_only" else 0.16),
+                            ),
+                            cancelled=cancel_cb,
+                        )
+                        item_ref.local_path = p_local
+
+                    if run_stage == "download_only":
+                        return {
+                            "status": "dl_only",
+                            "local_path": p_local,
+                            "dubbed_path": "",
+                            "output": p_local,
+                        }
+
+                    if not p_local or not os.path.isfile(p_local):
+                        raise FileNotFoundError("Không tìm thấy tệp video đã tải để lồng tiếng.")
+
+                    dl_offset = 0.16 if run_stage == "both" else 0.0
+                    dub_span = 1.0 - dl_offset
+
+                    def _stage_prog(st_name: str, frac: float):
+                        lo, hi = stage_bands.get(st_name, (0.50, 0.96))
+                        sub_f = lo + (hi - lo) * max(0.0, min(1.0, float(frac)))
+                        prog_cb(st_name, dl_offset + dub_span * sub_f)
+
+                    cb = pipeline.Callbacks(log=log_cb, progress=_stage_prog, cancelled=cancel_cb)
+                    try:
+                        segs, _src_l = pipeline.analyze(p_local, settings_snap, cb)
+                        if cancel_cb():
+                            raise InterruptedError("Đã hủy")
+                        if save_mode == "beside_source" and item_ref.source_type == "local":
+                            out_p = str(Path(p_local).with_name(f"{Path(p_local).stem}_{settings_snap.target_lang}_dub.mp4"))
+                        else:
+                            out_p = os.path.join(dub_dir, f"{Path(p_local).stem}_{settings_snap.target_lang}_dub.mp4")
+                        final_out = str(pipeline.render(p_local, settings_snap, segs, cb=cb, output=out_p))
+                        return {
+                            "status": "ok",
+                            "local_path": p_local,
+                            "dubbed_path": final_out,
+                            "output": final_out,
+                        }
+                    except pipeline.NoSpeechError as ns_e:
+                        log_cb(f"🎵 Không có thoại (chỉ nhạc nền): {Path(p_local).name}")
+                        return {
+                            "status": "no_speech",
+                            "local_path": p_local,
+                            "dubbed_path": "",
+                            "output": p_local,
+                            "msg": str(ns_e),
+                        }
+
+                def _on_prog(pct: float, stage_lbl: str):
+                    if "Tải video" in stage_lbl:
+                        dl_p = pct if run_stage == "download_only" else min(99.0, pct / 0.16)
+                        self._on_item_dl(item_ref.item_id, "downloading", int(round(dl_p)), "", "")
+                    else:
+                        if item_ref.dl_state != "done" and item_ref.local_path:
+                            self._on_item_dl(item_ref.item_id, "done", 100, item_ref.local_path, "")
+                        self._on_item_dub(item_ref.item_id, "dubbing", int(max(4, min(98, round(pct)))), "", "")
+
+                def _on_done(res: dict):
+                    if not isinstance(res, dict):
+                        return
+                    lp = str(res.get("local_path") or item_ref.local_path or "")
+                    if lp:
+                        self._on_item_dl(item_ref.item_id, "done", 100, lp, "")
+                    st = res.get("status")
+                    if st == "dl_only":
+                        self._on_item_dub(item_ref.item_id, "ready", 0, "", "")
+                        tracker["ok"] += 1
+                    elif st == "no_speech":
+                        self._on_item_dub(item_ref.item_id, "no_speech", 100, "", str(res.get("msg") or ""))
+                        tracker["no_speech"] += 1
+                    else:
+                        dp = str(res.get("dubbed_path") or "")
+                        self._on_item_dub(item_ref.item_id, "done", 100, dp, "")
+                        tracker["ok"] += 1
+                    tracker["done"] += 1
+                    self._on_overall(
+                        tracker["done"] / float(max(1, total)),
+                        f"Hàng Chờ hoàn tất [{tracker['done']}/{total}]: {title_lbl[:42]}",
+                    )
+
+                def _on_err(err_msg: str):
+                    is_cancel = err_msg == "CANCELLED"
+                    if run_stage == "download_only" or not (item_ref.local_path and os.path.isfile(item_ref.local_path)):
+                        self._on_item_dl(item_ref.item_id, "pending" if is_cancel else "error", 0, "", "" if is_cancel else err_msg)
+                    if run_stage != "download_only":
+                        self._on_item_dub(item_ref.item_id, "waiting" if is_cancel else "error", 0, "", "" if is_cancel else err_msg)
+                    if not is_cancel:
+                        tracker["err"] += 1
+                    tracker["done"] += 1
+                    self._on_overall(
+                        tracker["done"] / float(max(1, total)),
+                        f"{'Đã hủy' if is_cancel else 'Lỗi'} [{tracker['done']}/{total}]: {title_lbl[:40]}",
+                    )
+
+                return _runner, _on_prog, _on_done, _on_err
+
+            r_fn, p_fn, d_fn, e_fn = _make_item_callbacks(it, idx)
+            encoder_queue.enqueue_task(
+                category=cat_lbl,
+                title=title_lbl,
+                source_label=it.local_path or it.url,
+                preset_summary=preset_txt,
+                runner_fn=r_fn,
+                output_target=run_dir,
+                is_gpu_heavy=(run_stage != "download_only"),
+                on_complete_ui=d_fn,
+                on_error_ui=e_fn,
+                on_progress_ui=p_fn,
+            )
+
+        self.progress_batch.setValue(0)
+        self.lbl_batch_pct.setText("0%")
+        self.lbl_batch_status.setText(
+            f"🎞 Đã đẩy {total} video sang Hàng Chờ Trung Tâm — Mở tab '🎞 Hàng Chờ' để Bắt đầu / Tạm dừng / Sắp xếp!"
+        )
+
     def _cancel_processing(self):
         if self._run_worker and self._run_worker.isRunning():
             self._run_worker.cancel()
             self.lbl_batch_status.setText("⏹ Đang dừng an toàn các luồng tải & lồng tiếng...")
+            return
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            qm.pause_queue()
+            self.lbl_batch_status.setText("⏸ Đã tạm dừng Hàng Chờ Trung Tâm (0% CPU/GPU).")
 
     def _on_item_dl(self, item_id: str, state: str, pct: int, local_path: str, err: str):
         for it in self.items:

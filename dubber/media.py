@@ -101,8 +101,6 @@ def read_frames(path, fps, width, height, scale_width=None, sample_fps=None, hwa
         w = int(scale_width) // 2 * 2
         h = int(round(height * w / width)) // 2 * 2
         vf.append(f"scale={w}:{h}")
-    else:
-        vf.append(f"scale={w}:{h}")
 
     size = w * h * 3
 
@@ -162,7 +160,7 @@ def read_crop_frames(
     hwaccel: str = "",
 ):
     """Stream ONLY the `(crop_w x crop_h)` subtitle strip from FFmpeg (`~95%` less pipe bandwidth than full frame!)."""
-    vf = f"fps={fps},scale={width}:{height},crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
+    vf = f"fps={fps},crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
     size = crop_w * crop_h * 3
 
     def _spawn(hw: str):

@@ -7,7 +7,9 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
+import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -714,62 +716,280 @@ def _mix(dub, wd, info, settings, video, cb):
 
 
 _CACHED_GPU_ENCODER: str | None = None
+_CACHED_GPU_ENCODER_LABEL: str = ""
+_AMF_PATH_CHECKED: bool = False
+
+
+class _ReadyBytes:
+    """Zero-lock immediate container matching Future.result() for unmodified passthrough frames."""
+    __slots__ = ("data",)
+
+    def __init__(self, data: bytes):
+        self.data = data
+
+    def result(self) -> bytes:
+        return self.data
+
+
+def _ensure_amd_amf_dll_path() -> None:
+    """Locate `amfrt64.dll` inside Windows DriverStore if missing from System32 (fixes Windows Update AMD drivers!)."""
+    global _AMF_PATH_CHECKED
+    if _AMF_PATH_CHECKED or sys.platform != "win32":
+        return
+    _AMF_PATH_CHECKED = True
+    try:
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        if (sys32 / "amfrt64.dll").is_file():
+            return
+        repo = sys32 / "DriverStore" / "FileRepository"
+        if not repo.is_dir():
+            return
+        best_dll: Path | None = None
+        best_mtime = -1.0
+        for d in repo.iterdir():
+            low = d.name.lower()
+            if not (low.startswith(("u0", "c0", "amd", "ati")) and d.is_dir()):
+                continue
+            cand = d / "amfrt64.dll"
+            if not cand.is_file():
+                for sub in d.iterdir():
+                    if sub.is_dir() and (sub / "amfrt64.dll").is_file():
+                        cand = sub / "amfrt64.dll"
+                        break
+            if cand.is_file():
+                st = cand.stat()
+                if st.st_size >= 150_000 and st.st_mtime > best_mtime:
+                    best_mtime = st.st_mtime
+                    best_dll = cand
+        if best_dll is not None:
+            folder = str(best_dll.parent)
+            if folder not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+            try:
+                os.add_dll_directory(folder)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _probe_mf_hardware_mft(extra_args: list[str]) -> tuple[bool, str]:
+    """Verify `h264_mf` binds to a genuine GPU Hardware MFT (AMD / NVIDIA / Intel) and NOT software CPU MFT."""
+    try:
+        p = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-v", "verbose",
+                "-f", "lavfi", "-i", "color=s=640x360:d=0.2:r=25",
+                "-c:v", "h264_mf", "-hw_encoding", "true", *extra_args,
+                "-pix_fmt", "nv12", "-f", "null", "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=8,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if p.returncode != 0:
+            return False, ""
+        err = p.stderr.decode("utf-8", errors="ignore")
+        mft_name = ""
+        for ln in err.splitlines():
+            if "MFT name:" in ln or "MFT_FRIENDLY_NAME_Attribute=" in ln:
+                q = re.findall(r"'([^']+)'", ln)
+                if q:
+                    mft_name = q[0].strip()
+        low_err = err.lower()
+        is_hw = (
+            "ff_mf_sa_d3d11_aware=1" in low_err
+            or "ven_1002" in low_err
+            or "ven_10de" in low_err
+            or "ven_8086" in low_err
+            or any(k in mft_name.lower() for k in ("amd", "radeon", "nvidia", "intel", "quicksync", "hardware"))
+        )
+        # Reject Microsoft's built-in CPU software encoder ('H264 Encoder MFT')
+        if mft_name.lower() == "h264 encoder mft" and "ff_mf_sa_d3d11_aware=1" not in low_err:
+            return False, ""
+        if not is_hw:
+            return False, ""
+        return True, (mft_name or "GPU Hardware MFT")
+    except Exception:
+        return False, ""
 
 
 def _pick_encoder(use_gpu: bool, W: int = 1920, H: int = 1080) -> str:
-    global _CACHED_GPU_ENCODER
+    global _CACHED_GPU_ENCODER, _CACHED_GPU_ENCODER_LABEL
     if not use_gpu or W > 4096 or H > 4096:
         return "libx264"
     if _CACHED_GPU_ENCODER is not None:
         return _CACHED_GPU_ENCODER
 
-    # Probe native GPU encoders first, then Windows MediaFoundation Hardware MFT (`h264_mf`),
-    # which activates NVIDIA NVENC / AMD AMF / Intel QSV on ALL Windows driver versions!
-    candidates = [
-        ("h264_nvenc", ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p"]),
+    _ensure_amd_amf_dll_path()
+
+    # 1. Probe native vendor ASIC encoders first (NVENC / AMD AMF VCN / Intel QSV)
+    native_candidates = [
+        ("h264_nvenc", "h264_nvenc (GPU NVIDIA NVENC)", ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p"]),
         (
             "h264_amf",
+            "h264_amf (GPU AMD AMF VCN · High Quality)",
             [
                 "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
-                "-rc", "cqp", "-qp_i", "22", "-qp_p", "23", "-pix_fmt", "yuv420p",
+                "-rc", "cqp", "-qp_i", "20", "-qp_p", "21", "-vbaq", "true", "-pix_fmt", "nv12",
             ],
         ),
-        ("h264_qsv", ["-c:v", "h264_qsv", "-pix_fmt", "nv12"]),
-        ("h264_mf", ["-c:v", "h264_mf", "-hw_encoding", "true", "-rate_control", "u_vbr", "-b:v", "4000k", "-pix_fmt", "nv12"]),
+        (
+            "h264_amf_compat",
+            "h264_amf (GPU AMD AMF VCN)",
+            ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "20", "-qp_p", "21", "-pix_fmt", "nv12"],
+        ),
+        ("h264_amf_basic", "h264_amf (GPU AMD AMF)", ["-c:v", "h264_amf", "-pix_fmt", "nv12"]),
+        ("h264_qsv", "h264_qsv (GPU Intel QuickSync)", ["-c:v", "h264_qsv", "-pix_fmt", "nv12"]),
     ]
-    for enc_name, enc_test_args in candidates:
+    for enc_name, enc_lbl, enc_test_args in native_candidates:
         try:
             media.run([
                 "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.2:r=25",
-                *enc_test_args, "-f", "mp4", os.devnull, "-y"
+                *enc_test_args, "-f", "null", "-",
             ])
             _CACHED_GPU_ENCODER = enc_name
+            _CACHED_GPU_ENCODER_LABEL = enc_lbl
             return enc_name
         except Exception:
             continue
 
+    # 2. Probe Windows D3D11 MediaFoundation Hardware GPU MFTs (works on ALL AMD RX 500/5000/6000/7000,
+    #    NVIDIA GTX/RTX & Intel GPUs even when FFmpeg 9.x SDK headers are newer than the installed driver!).
+    #    IMPORTANT: Avoid NVIDIA-only `-rate_control u_vbr` which AMD's `AMDh264Enc` MFT rejects!
+    mf_tiers = [
+        ("h264_mf_hq", "High Profile", ["-profile:v", "100", "-rate_control", "pc_vbr", "-b:v", "5000k"]),
+        ("h264_mf_q", "High Profile Quality", ["-profile:v", "100", "-rate_control", "quality", "-quality", "84"]),
+        ("h264_mf_pcvbr", "Hardware VBR", ["-rate_control", "pc_vbr", "-b:v", "5000k"]),
+        ("h264_mf", "Hardware Default", ["-b:v", "5000k"]),
+    ]
+    for enc_name, tier_tag, mf_extra in mf_tiers:
+        ok_hw, mft_friendly = _probe_mf_hardware_mft(mf_extra)
+        if ok_hw:
+            _CACHED_GPU_ENCODER = enc_name
+            _CACHED_GPU_ENCODER_LABEL = f"h264_mf (GPU {mft_friendly} · {tier_tag})"
+            return enc_name
+
     _CACHED_GPU_ENCODER = "libx264"
+    _CACHED_GPU_ENCODER_LABEL = "libx264 (CPU)"
     return "libx264"
+
+
+def _encoder_display_label(encoder: str) -> str:
+    if encoder == "libx264":
+        return "libx264 (CPU)"
+    if _CACHED_GPU_ENCODER == encoder and _CACHED_GPU_ENCODER_LABEL:
+        return _CACHED_GPU_ENCODER_LABEL
+    return encoder
 
 
 def _enc_args(encoder: str, crf: int, W: int = 1920, H: int = 1080, fps: float = 30.0) -> list[str]:
     if encoder == "h264_nvenc":
         from .hw_profile import get_hw_profile
         nv_preset = "p4" if get_hw_profile().compute_major >= 7 else "p3"
-        return ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        return [
+            "-c:v", "h264_nvenc", "-preset", nv_preset, "-profile:v", "high",
+            "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p",
+        ]
     if encoder == "h264_amf":
         return [
             "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
-            "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "yuv420p",
+            "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-vbaq", "true", "-pix_fmt", "nv12",
         ]
+    if encoder == "h264_amf_compat":
+        return ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "nv12"]
+    if encoder == "h264_amf_basic":
+        bpp_a = 0.165 * (2.0 ** ((20.0 - float(crf)) / 6.0))
+        kbps_a = int(np.clip(W * H * min(float(fps or 30.0), 60.0) * bpp_a / 1000.0, 3200, 35000))
+        return ["-c:v", "h264_amf", "-b:v", f"{kbps_a}k", "-pix_fmt", "nv12"]
     if encoder == "h264_qsv":
         return ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", str(crf + 1), "-pix_fmt", "nv12"]
-    if encoder == "h264_mf":
-        # Windows Hardware MFT (NVIDIA H.264 Encoder MFT / AMD / Intel QSV): scale VBR bitrate cleanly by resolution
-        bpp = 0.12 * (2.0 ** ((20.0 - float(crf)) / 6.0))
-        kbps = int(np.clip(W * H * min(float(fps or 30.0), 60.0) * bpp / 1000.0, 2500, 28000))
-        return ["-c:v", "h264_mf", "-hw_encoding", "true", "-rate_control", "u_vbr", "-b:v", f"{kbps}k", "-pix_fmt", "nv12"]
+    if encoder.startswith("h264_mf"):
+        # High-clarity VBR bitrate curve for AMD VCN / NVIDIA / Intel D3D11 Hardware MFTs
+        bpp = 0.165 * (2.0 ** ((20.0 - float(crf)) / 6.0))
+        kbps = int(np.clip(W * H * min(float(fps or 30.0), 60.0) * bpp / 1000.0, 3200, 35000))
+        if encoder == "h264_mf_hq":
+            return ["-c:v", "h264_mf", "-hw_encoding", "true", "-profile:v", "100", "-rate_control", "pc_vbr", "-b:v", f"{kbps}k", "-pix_fmt", "nv12"]
+        if encoder == "h264_mf_q":
+            q_val = int(np.clip(round(100 - (float(crf) - 14.0) * 2.2), 62, 96))
+            return ["-c:v", "h264_mf", "-hw_encoding", "true", "-profile:v", "100", "-rate_control", "quality", "-quality", str(q_val), "-pix_fmt", "nv12"]
+        if encoder == "h264_mf_pcvbr":
+            return ["-c:v", "h264_mf", "-hw_encoding", "true", "-rate_control", "pc_vbr", "-b:v", f"{kbps}k", "-pix_fmt", "nv12"]
+        return ["-c:v", "h264_mf", "-hw_encoding", "true", "-b:v", f"{kbps}k", "-pix_fmt", "nv12"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+
+
+def _build_fast_sub_delogo_filters(samples: list[dict], ocr_fps: float, W: int, H: int) -> list[str]:
+    """Compile OCR subtitle blocks into <=18 spatially-quantized native FFmpeg C SIMD `delogo` timeline filters
+    for zero-Python-pipe single-pass GPU encoding (`blur_style == 'delogo_fast'`)."""
+    if not samples:
+        return []
+    px = max(14, int(0.022 * W))
+    py = max(10, int(0.016 * H))
+    step_t = 1.0 / max(1.0, float(ocr_fps))
+    pad_t = max(0.18, 0.85 * step_t)
+    qx, qy = max(16, W // 24), max(10, H // 36)
+
+    buckets: dict[tuple[int, int, int, int], list[list[float]]] = {}
+    for smp in samples:
+        blks = smp.get("blocks") or []
+        if not blks:
+            continue
+        t = float(smp["t"])
+        t0, t1 = max(0.0, round(t - pad_t, 2)), round(t + pad_t, 2)
+        # Union blocks on the same frame into 1 clean horizontal subtitle bar
+        x1 = max(2, min(int(b["rect"][0]) for b in blks) - px)
+        y1 = max(2, min(int(b["rect"][1]) for b in blks) - py)
+        x2 = min(W - 3, max(int(b["rect"][2]) for b in blks) + px)
+        y2 = min(H - 3, max(int(b["rect"][3]) for b in blks) + py)
+        # Snap outward to coarse grid so near-identical boxes share a single filter node
+        gx1 = max(2, (x1 // qx) * qx)
+        gy1 = max(2, (y1 // qy) * qy)
+        gx2 = min(W - 3, ((x2 + qx - 1) // qx) * qx)
+        gy2 = min(H - 3, ((y2 + qy - 1) // qy) * qy)
+        if gx2 - gx1 < 8 or gy2 - gy1 < 6:
+            continue
+        key = (gx1, gy1, gx2 - gx1, gy2 - gy1)
+        ivs = buckets.setdefault(key, [])
+        if ivs and t0 <= ivs[-1][1] + 0.12:
+            ivs[-1][1] = max(ivs[-1][1], t1)
+        else:
+            ivs.append([t0, t1])
+
+    # If >18 spatial buckets exist, merge all into up to 2 vertical band unions (1-line & 2-line)
+    if len(buckets) > 18:
+        merged_all: list[list[float]] = []
+        ax1 = min(k[0] for k in buckets)
+        ay1 = min(k[1] for k in buckets)
+        ax2 = max(k[0] + k[2] for k in buckets)
+        ay2 = max(k[1] + k[3] for k in buckets)
+        all_ivs = sorted([iv for ivs in buckets.values() for iv in ivs], key=lambda z: z[0])
+        for t0, t1 in all_ivs:
+            if merged_all and t0 <= merged_all[-1][1] + 0.12:
+                merged_all[-1][1] = max(merged_all[-1][1], t1)
+            else:
+                merged_all.append([t0, t1])
+        buckets = {(ax1, ay1, ax2 - ax1, ay2 - ay1): merged_all}
+
+    filters: list[str] = []
+    for (dx, dy, dw, dh), ivs in buckets.items():
+        if len(ivs) > 80:
+            gap_tol = 3.5 if len(ivs) > 240 else 0.85
+            compact: list[list[float]] = []
+            for t0, t1 in ivs:
+                if compact and t0 <= compact[-1][1] + gap_tol:
+                    compact[-1][1] = max(compact[-1][1], t1)
+                else:
+                    compact.append([t0, t1])
+            ivs = compact
+        # FFmpeg libavutil/eval.c limits binary '+' expression AST depth (~100 -> ENOMEM);
+        # splitting into <=40 intervals per delogo node guarantees zero parser overflow on full movies.
+        for ci in range(0, len(ivs), 40):
+            chunk_ivs = ivs[ci : ci + 40]
+            expr = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in chunk_ivs)
+            filters.append(f"delogo=x={dx}:y={dy}:w={dw}:h={dh}:enable='{expr}'")
+    return filters
 
 
 def render(video, settings: Settings, segments, cb: Callbacks = None, output=None):
@@ -972,7 +1192,11 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     use_wm = bool(wm_eraser is not None and wm_eraser.has_work())
     # Fast native FFmpeg delogo shortcut for static corner boxes (works BOTH standalone AND combined with ROI Strip Patching!)
     delogo_filters: list[str] = []
-    if use_wm and wm_eraser.method == "delogo" and not wm_eraser.dynamic_tracks:
+    if (
+        use_wm
+        and not wm_eraser.dynamic_tracks
+        and (wm_eraser.method == "delogo" or (getattr(settings, "blur_style", "") == "delogo_fast" and wm_eraser.method != "lama"))
+    ):
         for (x1, y1, x2, y2) in wm_eraser.static_pix:
             dx = max(1, min(W - 4, x1))
             dy = max(1, min(H - 4, y1))
@@ -981,20 +1205,32 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             delogo_filters.append(f"delogo=x={dx}:y={dy}:w={dw}:h={dh}")
         vf = delogo_filters + vf
         use_wm = False
-    enc_label = f"{encoder} (GPU Hardware MFT)" if encoder == "h264_mf" else encoder
+    # Zero-pipe single-pass GPU shortcut when user chose 'delogo_fast' subtitle erasure!
+    if use_blur and not use_wm and getattr(settings, "blur_style", "") == "delogo_fast":
+        fast_sub_delogos = _build_fast_sub_delogo_filters(samples, settings.ocr_fps, W, H)
+        if fast_sub_delogos:
+            vf = fast_sub_delogos + vf
+            use_blur = False
+    enc_label = _encoder_display_label(encoder)
     dur_sec = max(0.1, float(info["duration"]))
     log_f = open(wd / "ffmpeg_render.log", "wb")
     try:
         if not use_blur and not use_wm:
-            cb.log(f"Mã hóa video đầu ra trực tiếp bằng {enc_label}")
+            cb.log(f"⚡ Mã hóa video trực tiếp 1 luồng GPU bằng {enc_label}")
             cmd = ["ffmpeg", "-y", "-progress", "pipe:1", "-nostats"]
             if hwaccel:
-                cmd += ["-hwaccel", "auto"]
+                cmd += ["-hwaccel", hwaccel]
             cmd += ["-i", video]
             if audio_p is not None:
                 cmd += ["-i", str(audio_p)]
             if vf:
-                cmd += ["-vf", ",".join(vf)]
+                vf_joined = ",".join(vf)
+                if len(vf_joined) > 1800:
+                    vf_script_p = wd / "_vf_direct.txt"
+                    vf_script_p.write_text(vf_joined, encoding="utf-8")
+                    cmd += ["-/vf", "_vf_direct.txt"]
+                else:
+                    cmd += ["-vf", vf_joined]
             if audio_p is not None:
                 cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
                     "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
@@ -1050,12 +1286,12 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                     post_filters.append(f"subtitles={ass_name}")
                 sub_tail = ("," + ",".join(post_filters)) if post_filters else ""
                 fc = (
-                    f"[0:v]fps={fps_str},scale={W}:{H}[base];"
-                    f"[base][1:v]overlay={bx}:{by}:shortest=1{sub_tail}[vout]"
+                    f"[0:v]fps={fps_str}[base];"
+                    f"[base][1:v]overlay={bx}:{by}:shortest=1:format=auto{sub_tail}[vout]"
                 )
                 cmd = ["ffmpeg", "-y"]
                 if hwaccel:
-                    cmd += ["-hwaccel", "auto"]
+                    cmd += ["-hwaccel", hwaccel]
                 cmd += [
                     "-i", video,
                     "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{bw}x{bh}", "-r", fps_str, "-i", "-",
@@ -1110,8 +1346,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                                 last_rects = None
                                 last_sub_sample = None
                                 last_fut = None
-                                raw_b = strip_frm.tobytes()
-                                pending_q.append(pool.submit(lambda b=raw_b: b))
+                                pending_q.append(_ReadyBytes(strip_frm.tobytes()))
                             else:
                                 # Static-Strip Temporal Cache: if active subtitle boxes & strip pixels haven't moved
                                 # (anime, slides, explainers, steady dialogue shots), reuse the exact Future in 0.02ms!
@@ -1210,8 +1445,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                             t_sec = i / fps
                             need_blur_now = bool(blur is not None and blur.rects_at(t_sec))
                             if not need_blur_now and not use_wm:
-                                raw_b = frame.tobytes()
-                                pending_q.append(pool.submit(lambda b=raw_b: b))
+                                pending_q.append(_ReadyBytes(frame.tobytes()))
                             else:
                                 pending_q.append(pool.submit(_process_frame_bytes, frame.copy(), t_sec))
 

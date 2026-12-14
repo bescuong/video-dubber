@@ -49,6 +49,7 @@ def _setup_windows_dlls():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     venv_sp = os.path.join(repo_root, ".venv", "Lib", "site-packages")
     dirs.extend([
+        os.path.join(repo_root, "bin"),
         os.path.join(repo_root, ".venv", "Scripts"),
         os.path.join(venv_sp, "torch", "lib"),
         os.path.join(venv_sp, "ctranslate2"),

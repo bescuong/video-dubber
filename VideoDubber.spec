@@ -97,6 +97,9 @@ for _opt_meta in ('onnxruntime-directml', 'onnxruntime'):
 # Hidden imports
 hiddenimports = [
     'dubber',
+    'dubber.encoder_queue',
+    'dubber.gpu_accel',
+    'dubber.omnivoice_dml',
     'torch._dynamo',
     'torch._dynamo.polyfills',
     'torch._dynamo.polyfills.copy',

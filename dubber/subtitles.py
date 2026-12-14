@@ -1016,6 +1016,13 @@ class Blurrer:
             small = cv2.GaussianBlur(small, (0, 0), sigma)
             cov = cv2.GaussianBlur(cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR), (0, 0), max(4.0, h / 6.0))
             roi[:] = self._feather_blend(roi, cov, border=max(6, h // 7))
+        elif self.style == "delogo_fast":
+            # Preview simulation of FFmpeg delogo boundary interpolation
+            top = roi[0:1, :, :].astype(np.float32)
+            bot = roi[-1:, :, :].astype(np.float32)
+            ty = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+            interp = (top * (1.0 - ty) + bot * ty).astype(np.uint8)
+            roi[:] = self._feather_blend(roi, interp, border=max(4, h // 8))
         else:
             roi[:] = self._inpaint_and_blur_roi(roi)
 

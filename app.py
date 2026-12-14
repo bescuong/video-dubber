@@ -11,6 +11,7 @@ Version 2.0 Highlights:
 """
 from __future__ import annotations
 
+import copy
 import os
 import subprocess
 import sys
@@ -30,7 +31,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.7.3"
+EMBEDDED_APP_VERSION = "3.8.0"
 
 
 def _boot_hotpatch_if_newer():
@@ -83,6 +84,7 @@ from dubber import (
     batch_studio,
     content_tools,
     downloader,
+    encoder_queue,
     ext_tools,
     gemini_translate,
     hw_profile,
@@ -145,7 +147,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.7.3"
+APP_VERSION = "3.8.0"
 
 
 def _app_icon() -> QIcon:
@@ -1355,12 +1357,18 @@ class MainWindow(QMainWindow):
         )
         self.batch_studio = self.tab_batch
         self.ed_batch_out = self.batch_studio.ed_batch_out
+        self.tab_queue = encoder_queue.EncoderQueueTab(append_global_log_fn=self._log, parent=self)
+        encoder_queue.register_queue_manager(self.tab_queue)
+        self._queue_ws_idx = 5
 
         self._build_single_tab(self.tab_single)
 
         self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
+        self.tab_queue.send_to_dubber.connect(self._receive_video_from_other_tab)
+        self.tab_queue.queue_stats_changed.connect(self._on_queue_stats_changed)
+        self.tab_queue.job_enqueued_toast.connect(self._on_job_enqueued_toast)
         self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
 
         self._nav_specs = [
@@ -1369,6 +1377,7 @@ class MainWindow(QMainWindow):
             ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI", self.tab_content),
             ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng", self.tab_social),
             ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh & Lồng Tiếng Hàng Loạt", self.tab_batch),
+            ("🎞", "🎞   Hàng Chờ (0)", "Hàng Chờ Xử Lý Trung Tâm — Tạm dừng / Tiếp tục / Quản lý tác vụ (Media Encoder)", self.tab_queue),
         ]
         self._nav_buttons: list[QPushButton] = []
         for idx, (_icon, nav_title, nav_tip, page_w) in enumerate(self._nav_specs):
@@ -1484,6 +1493,48 @@ class MainWindow(QMainWindow):
             d_lay.addWidget(btn_dl_drv)
             main_layout.addWidget(drv_bar)
 
+        # Non-blocking Adobe Media Encoder Queue Toast Strip (appears when tasks are pushed to Queue)
+        self._queue_banner = QFrame()
+        self._queue_banner.setVisible(False)
+        self._queue_banner.setStyleSheet(
+            "QFrame { background-color: #0f172a; border-bottom: 1.5px solid #0d9488; }"
+        )
+        qb_lay = QHBoxLayout(self._queue_banner)
+        qb_lay.setContentsMargins(16, 7, 16, 7)
+        qb_lay.setSpacing(10)
+        self._lbl_queue_banner = QLabel("🎞 Đã đẩy tác vụ vào Hàng Chờ Trung Tâm.")
+        self._lbl_queue_banner.setWordWrap(True)
+        self._lbl_queue_banner.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 12px; border: none; background: transparent;")
+        self.btn_banner_run = QPushButton("▶ Bắt đầu Hàng Chờ ngay")
+        self.btn_banner_run.setCursor(Qt.PointingHandCursor)
+        self.btn_banner_run.setStyleSheet(
+            "QPushButton { background: #059669; color: #ffffff; font-weight: 700; font-size: 12px; "
+            "padding: 5px 14px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background: #047857; }"
+        )
+        self.btn_banner_run.clicked.connect(self._start_queue_from_banner)
+        self.btn_banner_open = QPushButton("🎞 Mở tab Hàng Chờ")
+        self.btn_banner_open.setCursor(Qt.PointingHandCursor)
+        self.btn_banner_open.setStyleSheet(
+            "QPushButton { background: #0d9488; color: #ffffff; font-weight: 700; font-size: 12px; "
+            "padding: 5px 14px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background: #0f766e; }"
+        )
+        self.btn_banner_open.clicked.connect(lambda: self._switch_workspace(self._queue_ws_idx))
+        btn_banner_close = QPushButton("✕")
+        btn_banner_close.setFixedSize(26, 26)
+        btn_banner_close.setCursor(Qt.PointingHandCursor)
+        btn_banner_close.setStyleSheet(
+            "QPushButton { background: transparent; color: #94a3b8; font-weight: bold; border: none; }"
+            "QPushButton:hover { color: #ffffff; }"
+        )
+        btn_banner_close.clicked.connect(lambda: self._queue_banner.setVisible(False))
+        qb_lay.addWidget(self._lbl_queue_banner, 1)
+        qb_lay.addWidget(self.btn_banner_run)
+        qb_lay.addWidget(self.btn_banner_open)
+        qb_lay.addWidget(btn_banner_close)
+        main_layout.addWidget(self._queue_banner)
+
         main_layout.addWidget(self.workspace_stack, 1)
         outer.addWidget(right_panel, 1)
 
@@ -1498,6 +1549,8 @@ class MainWindow(QMainWindow):
     def _switch_workspace(self, idx: int):
         self._active_ws_idx = idx
         self.workspace_stack.setCurrentIndex(idx)
+        if idx == getattr(self, "_queue_ws_idx", 5) and hasattr(self, "_queue_banner"):
+            self._queue_banner.setVisible(False)
         collapsed = getattr(self, "_sidebar_collapsed", False)
         align_css = "text-align: center; padding: 0px;" if collapsed else "text-align: left; padding-left: 14px;"
         for i, b in enumerate(self._nav_buttons):
@@ -1534,6 +1587,38 @@ class MainWindow(QMainWindow):
         for btn, (icon, full_title, _tip, _pg) in zip(self._nav_buttons, self._nav_specs):
             btn.setText(icon if c else full_title)
         self._switch_workspace(getattr(self, "_active_ws_idx", 0))
+
+    def _start_queue_from_banner(self):
+        self.tab_queue.start_or_resume_queue()
+        self._queue_banner.setVisible(False)
+
+    def _on_queue_stats_changed(self, active_plus_wait: int, running_n: int, q_state: str):
+        q_idx = getattr(self, "_queue_ws_idx", 5)
+        if q_idx >= len(self._nav_buttons):
+            return
+        icon = "⏸" if q_state == "paused" else ("▶" if running_n > 0 else "🎞")
+        full_lbl = f"{icon}   Hàng Chờ ({active_plus_wait})"
+        short_lbl = f"{icon}{active_plus_wait}" if active_plus_wait > 0 else icon
+        old_spec = self._nav_specs[q_idx]
+        self._nav_specs[q_idx] = (short_lbl, full_lbl, old_spec[2], old_spec[3])
+        c = getattr(self, "_sidebar_collapsed", False)
+        self._nav_buttons[q_idx].setText(short_lbl if c else full_lbl)
+        if hasattr(self, "btn_cancel"):
+            self.btn_cancel.setText(f"{icon} Hàng Chờ ({active_plus_wait})")
+
+    def _on_job_enqueued_toast(self, job_title: str, waiting_n: int, is_running_now: bool):
+        if is_running_now:
+            self._lbl_queue_banner.setText(
+                f"▶ Đã thêm '{job_title[:68]}' vào Hàng Chờ đang chạy (Tổng chờ & chạy: {waiting_n} mục)."
+            )
+            self.btn_banner_run.setVisible(False)
+        else:
+            self._lbl_queue_banner.setText(
+                f"🎞 Đã đẩy '{job_title[:65]}' vào Hàng Chờ ({waiting_n} mục chờ) — Bấm Bắt đầu hoặc mở tab Hàng Chờ để quản lý!"
+            )
+            self.btn_banner_run.setVisible(True)
+        if getattr(self, "_active_ws_idx", 0) != getattr(self, "_queue_ws_idx", 5):
+            self._queue_banner.setVisible(True)
 
     def _open_system_logs_dialog(self):
         if self._logs_dialog is None or not self._logs_dialog.isVisible():
@@ -1922,14 +2007,17 @@ class MainWindow(QMainWindow):
         self.btn_open_out.setEnabled(False)
         self.btn_open_out.clicked.connect(self._open_output_folder)
 
-        self.btn_cancel = QPushButton("⏹ Dừng")
+        self.btn_cancel = QPushButton("🎞 Hàng Chờ (0)")
         self.btn_cancel.setMinimumHeight(40)
-        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setToolTip("Mở tab Hàng Chờ Xử Lý Trung Tâm để Bắt đầu, Tạm dừng (0% CPU/GPU), Tiếp tục hoặc Sắp xếp thứ tự tác vụ")
         self.btn_cancel.clicked.connect(self._cancel_worker)
 
-        self.btn_both = QPushButton("⚡ BẮT ĐẦU DỊCH && LỒNG TIẾNG (A → Z)")
+        self.btn_both = QPushButton("🎞 ĐẨY VÀO HÀNG CHỜ DỊCH && LỒNG TIẾNG (A → Z)")
         self.btn_both.setMinimumHeight(42)
         self.btn_both.setCursor(Qt.PointingHandCursor)
+        self.btn_both.setToolTip("Đưa video cùng toàn bộ cấu hình hiện tại vào Hàng Chờ Trung Tâm (giống Adobe Media Encoder)")
         self.btn_both.clicked.connect(lambda: self._start_worker("both"))
 
         act_row.addWidget(self.btn_play_out)
@@ -2236,6 +2324,7 @@ class MainWindow(QMainWindow):
         cover_row = QHBoxLayout()
         self.cb_blur_style = QComboBox()
         self.cb_blur_style.addItem("✨ Xóa nét chữ thông minh + Làm mờ mịn (Đề xuất)", "inpaint_blur")
+        self.cb_blur_style.addItem("⚡ Xóa mịn siêu tốc 1 luồng GPU/FFmpeg (Delogo — Nhanh gấp 3x)", "delogo_fast")
         self.cb_blur_style.addItem("🎬 Dải nền tối điện ảnh (Che kín tuyệt đối 100%)", "box")
         self.cb_blur_style.addItem("💧 Làm mờ đa tầng (Heavy Blur)", "blur")
         self.cb_blur_style.addItem("🟦 Làm nhòe ô vuông (Pixelate)", "pixelate")
@@ -2408,7 +2497,7 @@ class MainWindow(QMainWindow):
         for label, model_id in NLLB_MODELS.items():
             self.cb_nllb.addItem(label, model_id)
 
-        self.chk_gpu = QCheckBox("Tăng tốc GPU CUDA")
+        self.chk_gpu = QCheckBox("Tăng tốc GPU (NVIDIA / AMD / Intel)")
         self.chk_gpu.setChecked(True)
 
         mdl_row.addWidget(QLabel("Whisper:"))
@@ -2580,8 +2669,8 @@ class MainWindow(QMainWindow):
             f"border: 1px solid {t['console_border']}; border-radius: 8px; padding: 10px; }}"
         )
         self.btn_analyze.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12.5, pad="0 16px"))
-        self.btn_cancel.setStyleSheet(ui_theme.btn_danger_css(mode, font_px=12.5, pad="0 16px"))
-        self.btn_both.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13.5, pad="0 26px"))
+        self.btn_cancel.setStyleSheet(ui_theme.btn_tonal_css(mode, font_px=12.5, pad="0 14px"))
+        self.btn_both.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13.5, pad="0 22px"))
         self.lbl_ocr_mode_tip.setStyleSheet(
             f"background: {t['accent_tint']}; color: {t['accent_tint_text']}; border: 1px solid {t['accent_tint_border']}; "
             f"border-radius: 7px; padding: 5px 8px; font-size: 11.5px;"
@@ -2597,6 +2686,8 @@ class MainWindow(QMainWindow):
         self.tab_downloader.apply_theme(mode)
         self.tab_content.apply_theme(mode)
         self.tab_social.apply_theme(mode)
+        if hasattr(self, "tab_queue"):
+            self.tab_queue.apply_theme(mode)
 
     # ------------------------------------------------------------------ Voice Catalog & Live Preview
     def _on_target_lang_changed(self):
@@ -3406,14 +3497,18 @@ class MainWindow(QMainWindow):
         if not raw:
             return
         if raw.startswith(("http://", "https://")):
-            self._log(f"🌐 Đang tải trực tiếp video từ liên kết: {raw}...")
-            self._url_dl_w = studio_tabs.GenericTaskWorker(
-                lambda log, progress, cancelled: content_tools.resolve_input_media(raw, log=log, cancelled=cancelled)
+            self._log(f"🎞 Đã đẩy tác vụ tải liên kết vào Hàng Chờ: {raw}")
+            encoder_queue.enqueue_task(
+                category="🌐 Nạp Link Video",
+                title=f"Tải link vào bàn dựng: {raw[:56]}",
+                source_label=raw,
+                preset_summary="Tải MP4 & nạp vào Tab Dịch & Lồng Tiếng",
+                runner_fn=lambda log, progress, cancelled, u=raw: content_tools.resolve_input_media(
+                    u, log=log, cancelled=cancelled
+                ),
+                is_gpu_heavy=False,
+                on_complete_ui=lambda res: self._load_video(res[0]) if res and res[0] else None,
             )
-            self._url_dl_w.log_sig.connect(self._log)
-            self._url_dl_w.done_sig.connect(lambda res: self._load_video(res[0]))
-            self._url_dl_w.err_sig.connect(lambda e: QMessageBox.warning(self, "Tải liên kết", e))
-            self._url_dl_w.start()
         elif os.path.isfile(raw):
             self._load_video(raw)
 
@@ -3456,7 +3551,7 @@ class MainWindow(QMainWindow):
         self.btn_analyze.setEnabled(not running)
         self.btn_render.setEnabled(not running)
         self.btn_both.setEnabled(not running)
-        self.btn_cancel.setEnabled(running)
+        self.btn_cancel.setEnabled(True)
 
     def _start_worker(self, mode: str):
         if not self.video_path:
@@ -3469,7 +3564,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "Chưa có bản dịch",
-                    "Bảng lời thoại đang trống. Hãy bấm 'Bước 1: Phân tích & Dịch' hoặc 'CHẠY TỰ ĐỘNG TRỌN GÓI' trước.",
+                    "Bảng lời thoại đang trống. Hãy bấm 'Bước 1: Phân tích & Dịch' hoặc 'ĐẨY VÀO HÀNG CHỜ DỊCH & LỒNG TIẾNG' trước.",
                 )
                 return
 
@@ -3478,30 +3573,126 @@ class MainWindow(QMainWindow):
             return
         if mode in ("render", "both") and not self._validate_tts_settings(settings):
             return
-        out_path = self.ed_output.text().strip() or None
-        self._set_running_ui(True)
-        self._was_cancelled = False
-        pmode = settings.process_mode
+
+        vid_snap = str(self.video_path)
+        settings_snap = copy.deepcopy(settings)
+        segs_snap = copy.deepcopy(segs)
+        out_snap = self.ed_output.text().strip() or None
+
+        pmode = settings_snap.process_mode
         if pmode == "ocr_sub_only":
             prog_mode = {"analyze": "analyze_ocr", "render": "render_ocr", "both": "both_ocr"}.get(mode, "both_ocr")
         elif pmode == "ocr_sub_dub":
             prog_mode = {"analyze": "analyze_ocr", "render": "render", "both": "both_ocr_dub"}.get(mode, "both_ocr_dub")
         else:
             prog_mode = mode
-        self.prog_card.start(prog_mode)
 
-        self.worker = PipelineWorker(mode, self.video_path, settings, segs, out_path)
-        self.worker.log_sig.connect(self._log)
-        self.worker.progress_sig.connect(self.prog_card.update_stage)
-        self.worker.analyzed_sig.connect(self._on_analyzed)
-        self.worker.finished_sig.connect(self._on_finished)
-        self.worker.error_sig.connect(self._on_error)
-        self.worker.start()
+        mode_names = {
+            "analyze": "🔍 Bước 1: Phân tích & Dịch",
+            "render": "🎬 Bước 2: Xuất Video",
+            "both": "🎬 Dịch & Lồng Tiếng (A→Z)",
+        }
+        cat_label = mode_names.get(mode, "🎬 Dịch & Lồng Tiếng")
+        tts_lbl = (
+            "Chỉ Phụ Đề OCR"
+            if pmode == "ocr_sub_only"
+            else ("OmniVoice AI" if settings_snap.tts_engine == "omnivoice" else "Edge Neural")
+        )
+        preset_str = (
+            f"{settings_snap.source_lang}→{settings_snap.target_lang} · {tts_lbl} · "
+            f"{'GPU' if settings_snap.use_gpu else 'CPU'}"
+        )
+
+        def _run_dub_job(log_cb, prog_cb, cancel_cb):
+            if auth.get_current_user() is not None:
+                ok, auth_err = auth.verify_session_online()
+                if not ok:
+                    raise RuntimeError(f"AUTH_REVOKED::{auth_err}")
+
+            def _wrapped_prog(st_name: str, frac: float):
+                prog_cb(st_name, frac)
+
+            cb = pipeline.Callbacks(log=log_cb, progress=_wrapped_prog, cancelled=cancel_cb)
+            cur_segs = segs_snap
+            src_lang = settings_snap.source_lang
+            out_final = ""
+            if mode in ("analyze", "both"):
+                cur_segs, src_lang = pipeline.analyze(vid_snap, settings_snap, cb)
+            if mode in ("render", "both"):
+                out_final = str(pipeline.render(vid_snap, settings_snap, cur_segs, cb, output=out_snap) or "")
+            return {
+                "mode": mode,
+                "video": vid_snap,
+                "segments": cur_segs,
+                "src_lang": src_lang,
+                "out_path": out_final,
+            }
+
+        started_card = [False]
+
+        def _on_prog_ui(pct: float, stage_lbl: str):
+            if self.video_path == vid_snap:
+                if not started_card[0]:
+                    self.prog_card.start(prog_mode)
+                    started_card[0] = True
+                # Extract canonical stage prefix before " ("
+                raw_st = stage_lbl.split(" (")[0].strip()
+                frac = 0.0
+                if "(" in stage_lbl and "%)" in stage_lbl:
+                    try:
+                        frac = float(stage_lbl.split("(")[-1].split("%")[0]) / 100.0
+                    except Exception:
+                        frac = pct / 100.0
+                if raw_st:
+                    self.prog_card.update_stage(raw_st, frac)
+
+        def _on_done_ui(res: dict):
+            if not isinstance(res, dict):
+                return
+            segs_out = res.get("segments") or []
+            out_p = str(res.get("out_path") or "")
+            if segs_out and self.video_path == vid_snap and mode in ("analyze", "both"):
+                self._populate_table(segs_out)
+                self._switch_right_view(0)
+            if self.video_path == vid_snap and started_card[0]:
+                self.prog_card.finish(cancelled=False)
+            if out_p:
+                self.last_output = out_p
+                self.btn_open_out.setEnabled(True)
+                self.btn_play_out.setEnabled(True)
+                self._status_bar.showMessage(f"🎉 Đã xuất video thành công: {out_p}", 12000)
+
+        def _on_err_ui(err_str: str):
+            if err_str.startswith("AUTH_REVOKED::"):
+                reason = err_str.split("AUTH_REVOKED::", 1)[1]
+                self._force_kick_to_login(reason)
+                return
+            if self.video_path == vid_snap and started_card[0]:
+                if err_str == "CANCELLED":
+                    self.prog_card.finish(cancelled=True)
+                else:
+                    self.prog_card.fail()
+
+        encoder_queue.enqueue_task(
+            category=cat_label,
+            title=Path(vid_snap).name,
+            source_label=vid_snap,
+            preset_summary=preset_str,
+            runner_fn=_run_dub_job,
+            output_target=out_snap or "",
+            stage_plan=prog_mode,
+            is_gpu_heavy=True,
+            on_complete_ui=_on_done_ui,
+            on_error_ui=_on_err_ui,
+            on_progress_ui=_on_prog_ui,
+        )
 
     def _cancel_worker(self):
-        if self.worker is not None:
+        if self.worker is not None and self.worker.isRunning():
             self._was_cancelled = True
             self.worker.cancel()
+            return
+        self._switch_workspace(getattr(self, "_queue_ws_idx", 5))
 
     def _log(self, msg: str):
         self.txt_log.appendPlainText(msg)
@@ -3755,11 +3946,12 @@ class MainWindow(QMainWindow):
                 and self.batch_studio._run_worker is not None
                 and self.batch_studio._run_worker.isRunning()
             )
-            if (self.worker and self.worker.isRunning()) or (self.batch_worker and self.batch_worker.isRunning()) or bs_run:
+            q_run = hasattr(self, "tab_queue") and self.tab_queue.has_active_work()
+            if (self.worker and self.worker.isRunning()) or (self.batch_worker and self.batch_worker.isRunning()) or bs_run or q_run:
                 ret = QMessageBox.question(
                     self,
-                    "Đang xử lý video",
-                    "Tiến trình đang chạy. Bạn có chắc chắn muốn hủy và đóng ứng dụng không?",
+                    "Đang xử lý tác vụ",
+                    "Hàng Chờ đang có tiến trình đang chạy hoặc tạm dừng. Bạn có chắc chắn muốn hủy và đóng ứng dụng không?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -3775,6 +3967,9 @@ class MainWindow(QMainWindow):
                 if bs_run:
                     self.batch_studio._run_worker.cancel()
                     self.batch_studio._run_worker.wait(1500)
+
+        if hasattr(self, "tab_queue"):
+            self.tab_queue.shutdown_all()
 
         self._auth_timer.stop()
         if hasattr(self, "_ext_bridge") and self._ext_bridge is not None:

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import copy
 import os
 import subprocess
 import sys
@@ -53,6 +54,7 @@ from . import (
     bandit_sep,
     config,
     content_tools,
+    encoder_queue,
     ui_theme,
     downloader,
     llm_engine,
@@ -529,6 +531,7 @@ class DownloaderTab(QWidget):
         self.cfg = downloader.DownloaderSettings.load()
         self.tasks: List[downloader.DownloadTaskSpec] = downloader.load_persistent_queue()
         self._active_threads: dict[str, _DownloadItemThread] = {}
+        self._queued_job_ids: dict[str, str] = {}
         self._last_analyzed: Optional[dict] = None
         self._exact_stream_spec: str = ""
         self._last_clip_text: str = ""
@@ -617,9 +620,10 @@ class DownloaderTab(QWidget):
         self.btn_dl_analyze.setCursor(Qt.PointingHandCursor)
         self.btn_dl_analyze.clicked.connect(self._analyze_clicked)
 
-        self.btn_dl_go = QPushButton("⬇ Tải Ngay")
+        self.btn_dl_go = QPushButton("⬇ Đẩy vào Hàng Chờ")
         self.btn_dl_go.setMinimumHeight(40)
         self.btn_dl_go.setCursor(Qt.PointingHandCursor)
+        self.btn_dl_go.setToolTip("Đưa liên kết cần tải vào Hàng Chờ Xử Lý Trung Tâm (Media Encoder) để quản lý, tạm dừng hoặc chạy tuần tự")
         self.btn_dl_go.clicked.connect(self._add_to_queue_clicked)
 
         url_row.addWidget(self.ed_url, 1)
@@ -961,7 +965,65 @@ class DownloaderTab(QWidget):
         self._refresh_queue_table()
         self._pump_queue()
 
+    def _enqueue_download_spec(self, t: downloader.DownloadTaskSpec):
+        qm = encoder_queue.get_queue_manager()
+        if qm is None:
+            return
+        cfg_snap = copy.deepcopy(self.cfg)
+        q_lbl = "Max" if not t.quality_height else f"{t.quality_height}p"
+        after_map = {"dub": " ➔ Tự Dịch & Lồng", "reup": " ➔ Tự Re-up 9:16"}
+        preset_txt = f"{t.media_mode} · {q_lbl}{after_map.get(t.auto_action_after, '')}"
+
+        def _runner(log_cb, prog_cb, cancel_cb):
+            return downloader.execute_download_task(
+                t,
+                cfg=cfg_snap,
+                on_log=log_cb,
+                on_progress=lambda pct, spd: (
+                    setattr(t, "speed_text", spd),
+                    prog_cb(f"Đang tải {spd}".strip(), float(pct) / 100.0),
+                ),
+                stop_flag=lambda: ("cancel" if cancel_cb() else ""),
+            )
+
+        def _on_prog(pct: float, _stage: str):
+            if t.status != "downloading":
+                t.status = "downloading"
+                self._refresh_queue_table()
+            self._on_task_prog(t.task_id, pct, t.speed_text)
+
+        def _on_done(saved_path: str):
+            self._queued_job_ids.pop(t.task_id, None)
+            self._on_task_done(t.task_id, str(saved_path or ""))
+
+        def _on_err(err_msg: str):
+            self._queued_job_ids.pop(t.task_id, None)
+            self._on_task_err(t.task_id, err_msg)
+
+        qjob = encoder_queue.enqueue_task(
+            category="⬇ Tải Video / Nhạc",
+            title=t.title or t.url,
+            source_label=t.url,
+            preset_summary=preset_txt,
+            runner_fn=_runner,
+            output_target=t.save_dir or cfg_snap.save_dir,
+            is_gpu_heavy=False,
+            on_complete_ui=_on_done,
+            on_error_ui=_on_err,
+            on_progress_ui=_on_prog,
+        )
+        if qjob is not None:
+            self._queued_job_ids[t.task_id] = qjob.job_id
+
     def _pump_queue(self):
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            for t in self.tasks:
+                if t.status == "queued" and t.task_id not in self._queued_job_ids:
+                    self._enqueue_download_spec(t)
+            self._refresh_queue_table()
+            return
+
         max_c = max(1, self.cfg.max_concurrent)
         if len(self._active_threads) >= max_c:
             return
@@ -1006,11 +1068,23 @@ class DownloaderTab(QWidget):
             if done_task.auto_action_after == "dub":
                 self.send_to_dubber.emit(saved_path, True)
             elif done_task.auto_action_after == "reup":
-                threading_reup = GenericTaskWorker(
-                    lambda log, progress, cancelled, p=saved_path: reup.render_standalone_reup(p, aspect_code="9:16", log=log)
-                )
-                threading_reup.start()
-                self._bg_reup = threading_reup
+                if encoder_queue.get_queue_manager() is not None:
+                    encoder_queue.enqueue_task(
+                        category="📱 Re-up 9:16",
+                        title=f"Re-up 9:16: {Path(saved_path).name}",
+                        source_label=saved_path,
+                        preset_summary="Đóng khung dọc 9:16 viền mờ",
+                        runner_fn=lambda log, progress, cancelled, p=saved_path: reup.render_standalone_reup(
+                            p, aspect_code="9:16", log=log
+                        ),
+                        is_gpu_heavy=True,
+                    )
+                else:
+                    threading_reup = GenericTaskWorker(
+                        lambda log, progress, cancelled, p=saved_path: reup.render_standalone_reup(p, aspect_code="9:16", log=log)
+                    )
+                    threading_reup.start()
+                    self._bg_reup = threading_reup
 
         self._pump_queue()
         if not self._active_threads and not any(x.status == "queued" for x in self.tasks):
@@ -1062,12 +1136,16 @@ class DownloaderTab(QWidget):
         return [cur] if cur >= 0 else []
 
     def _stop_selected(self, mode: str):
+        qm = encoder_queue.get_queue_manager()
         for r in self._selected_task_indices():
             t = self.tasks[r]
+            jid = self._queued_job_ids.pop(t.task_id, None)
+            if jid and qm is not None:
+                qm._remove_or_cancel_job(jid)
             th = self._active_threads.get(t.task_id)
             if th:
                 th.request_stop(mode)
-            elif t.status == "queued":
+            elif t.status in ("queued", "downloading"):
                 t.status = "cancelled"
         self._refresh_queue_table()
 
@@ -1086,6 +1164,9 @@ class DownloaderTab(QWidget):
         downloader.save_persistent_queue(self.tasks)
         self._refresh_queue_table()
         self._pump_queue()
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            qm.start_or_resume_queue()
 
     def _clear_finished(self):
         self.tasks = [t for t in self.tasks if t.status in ("queued", "downloading")]
@@ -1119,6 +1200,20 @@ class DownloaderTab(QWidget):
         files = [self.tasks[r].output_path for r in idxs if self.tasks[r].output_path and os.path.isfile(self.tasks[r].output_path)]
         if not files:
             QMessageBox.information(self, "Chưa có tệp", "Hãy chọn ít nhất 1 video đã tải xong để làm Re-up.")
+            return
+
+        if encoder_queue.get_queue_manager() is not None:
+            for f in files:
+                encoder_queue.enqueue_task(
+                    category="📱 Re-up 9:16",
+                    title=f"Re-up 9:16: {Path(f).name}",
+                    source_label=f,
+                    preset_summary="Đóng khung dọc 9:16 nền mờ",
+                    runner_fn=lambda log, progress, cancelled, fp=f: reup.render_standalone_reup(
+                        fp, aspect_code="9:16", layout_code="blur_pad", log=log
+                    ),
+                    is_gpu_heavy=True,
+                )
             return
 
         def _job(log, progress, cancelled):
@@ -1155,7 +1250,21 @@ class DownloaderTab(QWidget):
             QMessageBox.information(self, "Nhập liên kết", "Hãy dán liên kết video vào ô địa chỉ trước.")
             return
         self._sync_cfg()
-        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_best_thumbnail(urls[0], Path(self.cfg.save_dir), log=log))
+        save_d = str(self.cfg.save_dir)
+        u0 = urls[0]
+        if encoder_queue.get_queue_manager() is not None:
+            encoder_queue.enqueue_task(
+                category="🖼 Lưu Ảnh Bìa",
+                title=f"Ảnh bìa gốc: {u0[:56]}",
+                source_label=u0,
+                preset_summary="Tải Thumbnail độ phân giải cao nhất",
+                runner_fn=lambda log, progress, cancelled: downloader.download_best_thumbnail(u0, Path(save_d), log=log),
+                output_target=save_d,
+                is_gpu_heavy=False,
+                on_complete_ui=lambda p: _open_file_or_folder(p) if p else None,
+            )
+            return
+        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_best_thumbnail(u0, Path(save_d), log=log))
         w.done_sig.connect(lambda p: (_open_file_or_folder(p), QMessageBox.information(self, "Đã lưu ảnh bìa", f"Đã lưu ảnh bìa độ phân giải cao nhất:\n{p}")))
         w.err_sig.connect(lambda e: QMessageBox.warning(self, "Lưu ảnh bìa", e))
         self._thumb_w = w
@@ -1170,7 +1279,21 @@ class DownloaderTab(QWidget):
         if not ok:
             return
         self._sync_cfg()
-        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_live_chat(urls[0], Path(self.cfg.save_dir), filter_regex=flt, log=log))
+        save_d = str(self.cfg.save_dir)
+        u0 = urls[0]
+        if encoder_queue.get_queue_manager() is not None:
+            encoder_queue.enqueue_task(
+                category="💬 Lưu Live Chat",
+                title=f"Live Chat CSV/JSON: {u0[:52]}",
+                source_label=u0,
+                preset_summary=f"Lọc: {flt or 'Tất cả tin nhắn'}",
+                runner_fn=lambda log, progress, cancelled: downloader.download_live_chat(u0, Path(save_d), filter_regex=flt, log=log),
+                output_target=save_d,
+                is_gpu_heavy=False,
+                on_complete_ui=lambda res: _open_file_or_folder(res[0]) if res else None,
+            )
+            return
+        w = GenericTaskWorker(lambda log, progress, cancelled: downloader.download_live_chat(u0, Path(save_d), filter_regex=flt, log=log))
         w.done_sig.connect(lambda res: QMessageBox.information(self, "Đã lưu Live Chat", f"✅ Đã lưu {res[2]} tin nhắn ra Excel CSV & JSON:\n{res[0]}"))
         w.err_sig.connect(lambda e: QMessageBox.warning(self, "Live Chat", e))
         self._chat_w = w
@@ -1358,10 +1481,48 @@ class ContentStudioTab(QWidget):
         return page
 
     def _cancel_active(self):
-        if self._worker:
+        if self._worker and self._worker.isRunning():
             self._worker.cancel()
+            return
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            qm.pause_queue()
 
-    def _run_bg(self, fn: Callable, on_done: Callable):
+    def _run_bg(
+        self,
+        fn: Callable,
+        on_done: Callable,
+        *,
+        title: str = "Tác vụ Công cụ AI",
+        category: str = "✨ Kho Công Cụ AI",
+        source: str = "",
+        preset: str = "Studio AI",
+        is_gpu_heavy: bool = True,
+    ):
+        qm = encoder_queue.get_queue_manager()
+        if qm is not None:
+            self.prog.setValue(0)
+            self.lbl_status.setText(f"🎞 Đã đẩy '{title}' vào Hàng Chờ — Mở tab Hàng Chờ để Bắt đầu / Tạm dừng.")
+            encoder_queue.enqueue_task(
+                category=category,
+                title=title,
+                source_label=source or title,
+                preset_summary=preset,
+                runner_fn=fn,
+                is_gpu_heavy=is_gpu_heavy,
+                on_progress_ui=lambda pct, st: (
+                    self.prog.setValue(int(min(100, round(pct)))),
+                    self.lbl_status.setText(f"▶ {title}: {st}"),
+                ),
+                on_complete_ui=lambda res: (
+                    self.prog.setValue(100),
+                    self.lbl_status.setText(f"✅ Hoàn tất: {title}"),
+                    on_done(res),
+                ),
+                on_error_ui=lambda err: self.lbl_status.setText(f"⚠ {title}: {err}"),
+            )
+            return
+
         if self._worker and self._worker.isRunning():
             QMessageBox.information(self, "Đang xử lý", "Một công cụ đang chạy, vui lòng đợi xong hoặc bấm Dừng.")
             return
@@ -1457,12 +1618,17 @@ class ContentStudioTab(QWidget):
         ai_m, off_k = self.get_ai_prefs()
         dur_p = self.cb_sh_dur.currentData()
         mx = int(self.sp_sh_max.value())
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
             lambda log, progress, cancelled: content_tools.find_viral_clips(
                 src, duration_preset=dur_p, max_clips=mx, ai_mode=ai_m, offline_model_key=off_k,
                 log=log, progress=progress, cancelled=cancelled
             ),
             self._on_shorts_found,
+            title=f"Tìm khoảnh khắc Viral: {src_nm}",
+            category="🔥 Tìm Clip Viral",
+            source=src,
+            preset=f"Độ dài {dur_p}s · Tối đa {mx} clip",
         )
 
     def _on_shorts_found(self, res):
@@ -1494,12 +1660,19 @@ class ContentStudioTab(QWidget):
         sub_m = self.cb_sh_sub.currentData()
         r916 = self.chk_sh_916.isChecked()
         lg = self.ed_sh_logo.text().strip()
+        vid_snap = self._shorts_video
+        segs_snap = copy.deepcopy(self._shorts_segs)
+        sel_snap = copy.deepcopy(sel)
         self._run_bg(
             lambda log, progress, cancelled: content_tools.export_viral_clips(
-                self._shorts_video, self._shorts_segs, sel, burn_sub_mode=sub_m,
+                vid_snap, segs_snap, sel_snap, burn_sub_mode=sub_m,
                 reup_916=r916, logo_path=lg, log=log, progress=progress, cancelled=cancelled
             ),
-            lambda outs: (_open_file_or_folder(outs[0]), QMessageBox.information(self, "Đã cắt Clip Ngắn", f"✅ Đã lưu {len(outs)} clip viral!")),
+            lambda outs: _open_file_or_folder(outs[0]) if outs else None,
+            title=f"Xuất {len(sel_snap)} Clip Ngắn ({Path(vid_snap).name})",
+            category="✂️ Xuất Clip Viral",
+            source=vid_snap,
+            preset=f"Sub: {sub_m} · {'Khung 9:16' if r916 else 'Khung gốc'}",
         )
 
     # ---- 3B: Movie Recap (Clean Unclipped Layout + Speed Control + 1.0x Montage Badge) ----
@@ -1607,8 +1780,8 @@ class ContentStudioTab(QWidget):
             )
             self.txt_rc_story.setPlainText(story)
             _open_file_or_folder(out_p)
-            QMessageBox.information(self, "Hoàn tất Tóm tắt phim", f"✅ Đã xuất video tóm tắt phim (Cảnh 1.0x mượt mà):\n{out_p}")
 
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
             lambda log, progress, cancelled: content_tools.create_movie_recap(
                 src, target_minutes=mins, narrate_lang=lang, tts_engine_name=eng,
@@ -1616,6 +1789,10 @@ class ContentStudioTab(QWidget):
                 log=log, progress=progress, cancelled=cancelled
             ),
             _done,
+            title=f"Tóm tắt phim {mins:.1f}p: {src_nm}",
+            category="🎬 Tóm Tắt Phim AI",
+            source=src,
+            preset=f"{lang.upper()} · Tốc độ {sp_val:.2f}x · Cảnh thật 1.0x",
         )
 
     # ---- 3C: Text-Based Video Editor ----
@@ -1678,9 +1855,14 @@ class ContentStudioTab(QWidget):
         src = self.ed_te_src.text().strip()
         if not src:
             return
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
             lambda log, progress, cancelled: content_tools.transcribe_for_text_edit(src, log=log, progress=progress, cancelled=cancelled),
             self._on_te_loaded,
+            title=f"Đọc lời nói video: {src_nm}",
+            category="📖 Sửa Video Bằng Chữ",
+            source=src,
+            preset="Tách câu & phát hiện từ đệm",
         )
 
     def _on_te_loaded(self, res):
@@ -1718,13 +1900,19 @@ class ContentStudioTab(QWidget):
         fil = self.chk_te_filler.isChecked()
         sub_m = self.cb_te_sub.currentData()
         sv_srt = self.chk_te_srt.isChecked()
+        vid_snap = self._edit_video
+        rows_snap = copy.deepcopy(self._edit_rows)
         self._run_bg(
             lambda log, progress, cancelled: content_tools.render_text_edited_video(
-                self._edit_video, self._edit_rows, cut_silence_over_sec=sil,
+                vid_snap, rows_snap, cut_silence_over_sec=sil,
                 remove_fillers=fil, burn_sub_mode=sub_m, save_srt=sv_srt,
                 log=log, progress=progress, cancelled=cancelled
             ),
-            lambda out_p: (_open_file_or_folder(out_p), QMessageBox.information(self, "Đã sửa video", f"✅ Đã tạo video mới:\n{out_p}")),
+            lambda out_p: _open_file_or_folder(out_p) if out_p else None,
+            title=f"Xuất video cắt gọn: {Path(vid_snap).name}",
+            category="✂️ Sửa Video Bằng Chữ",
+            source=vid_snap,
+            preset=f"Cắt lặng >{sil:.1f}s · Sub: {sub_m}",
         )
 
     # ---- 3D, 3E, 3F: Spacious Dedicated Pages for 3-Stem, GPU Frames & Subtitles/Hashtags ----
@@ -1872,13 +2060,21 @@ class ContentStudioTab(QWidget):
         if not src:
             return
         fmt = self.cb_st_fmt.currentData()
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
 
         def _job(log, progress, cancelled):
             local_v, _ = content_tools.resolve_input_media(src, log=log, cancelled=cancelled)
             out_dir = str(Path(local_v).parent / f"{Path(local_v).stem}_3Stems")
             return bandit_sep.export_3stems_files(local_v, out_dir, fmt=fmt, log=log, progress=progress, cancelled=cancelled)
 
-        self._run_bg(_job, lambda paths: (_open_file_or_folder(paths["speech"]), QMessageBox.information(self, "Đã tách 3 kênh", "✅ Đã xuất riêng Lời nói, Nhạc nền và Hiệu ứng SFX!")))
+        self._run_bg(
+            _job,
+            lambda paths: _open_file_or_folder(paths["speech"]) if isinstance(paths, dict) and paths.get("speech") else None,
+            title=f"Tách 3 kênh Lời/Nhạc/SFX: {src_nm}",
+            category="🎵 Tách 3 Kênh Âm",
+            source=src,
+            preset=f"BandIt v2 · Định dạng .{fmt}",
+        )
 
     def _run_frames(self):
         src = self.ed_fr_src.text().strip()
@@ -1888,12 +2084,17 @@ class ContentStudioTab(QWidget):
         val = int(self.sp_fr_val.value())
         ext = self.cb_fr_fmt.currentData()
         grd = self.chk_fr_grid.isChecked()
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
             lambda log, progress, cancelled: content_tools.extract_video_frames(
                 src, mode=md, interval_sec=float(val), even_count=val,
                 img_format=ext, make_contact_grid=grd, log=log, cancelled=cancelled
             ),
-            lambda res: (_open_file_or_folder(res[0]), QMessageBox.information(self, "Tách ảnh hoàn tất", f"✅ Đã lưu {res[1]} khung hình vào:\n{res[0]}")),
+            lambda res: _open_file_or_folder(res[0]) if res else None,
+            title=f"Tách khung hình .{ext}: {src_nm}",
+            category="🖼 Tách Ảnh GPU",
+            source=src,
+            preset=f"{md} ({val}) · {'Có lưới Grid' if grd else 'Ảnh lẻ'}",
         )
 
     def _run_sub_extract(self):
@@ -1904,12 +2105,17 @@ class ContentStudioTab(QWidget):
         fmt = self.cb_sb_fmt.currentData()
         tr = self.cb_sb_lang.currentData() or ""
         bi = self.chk_sb_bi.isChecked()
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
             lambda log, progress, cancelled: content_tools.extract_subtitles_tool(
                 src, out_format=fmt, translate_to=tr, bilingual=bi,
                 ai_mode=ai_m, offline_model_key=off_k, log=log, progress=progress, cancelled=cancelled
             ),
-            lambda out_f: (_open_file_or_folder(out_f), QMessageBox.information(self, "Đã xuất phụ đề", f"✅ Đã lưu:\n{out_f}")),
+            lambda out_f: _open_file_or_folder(out_f) if out_f else None,
+            title=f"Xuất phụ đề .{fmt}: {src_nm}",
+            category="📄 Xuất Phụ Đề",
+            source=src,
+            preset=f"Định dạng .{fmt}" + (f" · Dịch {tr.upper()}" if tr else ""),
         )
 
     def _run_summary_hashtag(self):
@@ -1918,6 +2124,7 @@ class ContentStudioTab(QWidget):
             return
         ai_m, off_k = self.get_ai_prefs()
         tgt = self.cb_sb_lang.currentData() or "vi"
+        src_nm = Path(src).name if os.path.exists(src) else src[:46]
 
         def _job(log, progress, cancelled):
             local_v, title = content_tools.resolve_input_media(src, log=log, cancelled=cancelled)
@@ -1934,7 +2141,14 @@ class ContentStudioTab(QWidget):
             out_txt.write_text(formatted, encoding="utf-8")
             return formatted, str(out_txt)
 
-        self._run_bg(_job, lambda res: self.txt_sum_out.setPlainText(res[0] + f"\n(Đã lưu tệp: {res[1]})"))
+        self._run_bg(
+            _job,
+            lambda res: self.txt_sum_out.setPlainText(res[0] + f"\n(Đã lưu tệp: {res[1]})"),
+            title=f"Tóm tắt & Hashtag SEO: {src_nm}",
+            category="#️⃣ Tóm Tắt & Hashtag",
+            source=src,
+            preset=f"Ngôn ngữ {tgt.upper()} · {ai_m}",
+        )
 
     def _pick_file_into(self, line_edit: QLineEdit):
         p, _ = QFileDialog.getOpenFileName(self, "Chọn tệp Media", "", "Media (*.mp4 *.mkv *.mov *.avi *.webm *.mp3 *.wav *.m4a *.flac);;All (*.*)")
@@ -2408,6 +2622,23 @@ class SocialEcosystemTab(QWidget):
             title=self.ed_up_title.text().strip() or Path(fp).stem,
             description=self.ed_up_desc.text().strip(),
         )
+        if encoder_queue.get_queue_manager() is not None:
+            self.lbl_info.setText(f"🎞 Đã đẩy bài đăng '{job.title}' vào Hàng Chờ Trung Tâm.")
+            encoder_queue.enqueue_task(
+                category="🚀 Đăng Đa Kênh",
+                title=f"{job.title} ➔ {job.account_display}",
+                source_label=fp,
+                preset_summary=f"Đăng lên {job.platform.upper()} ({job.account_display})",
+                runner_fn=lambda log, progress, cancelled, j=job: social_hub.execute_browser_upload(j, log=log),
+                output_target=fp,
+                is_gpu_heavy=False,
+                on_complete_ui=lambda url: (
+                    self._refresh_posted_table(),
+                    self.lbl_info.setText(f"✅ Đã đăng hoàn tất: {url}"),
+                ),
+                on_error_ui=lambda e: self.lbl_info.setText(f"⚠ {e}"),
+            )
+            return
         self._run_bg(
             lambda log, progress, cancelled: social_hub.execute_browser_upload(job, log=log),
             lambda url: (self._refresh_posted_table(), QMessageBox.information(self, "Đã hoàn tất phiên đăng", f"Đã ghi nhận bài đăng vào lịch sử!\nLiên kết: {url}")),
