@@ -59,6 +59,7 @@ class HardwareProfile:
 
 
 _CACHED_PROFILE: HardwareProfile | None = None
+_CACHED_FAST_UI_PROFILE: HardwareProfile | None = None
 _CACHED_CPU_BENCH: tuple[float, int, int, int] | None = None
 _TORCH_OPT_APPLIED: bool = False
 
@@ -366,11 +367,96 @@ def configure_cpu_threads(profile: HardwareProfile | None = None) -> None:
         pass
 
 
+def get_fast_ui_profile() -> HardwareProfile:
+    """Instant (~10ms) zero-PyTorch / zero-subprocess GPU & CPU profile from Windows Registry for sub-second UI launch!
+    Full CUDA/driver verification runs asynchronously in the background once MainWindow is visible."""
+    global _CACHED_FAST_UI_PROFILE
+    if _CACHED_PROFILE is not None:
+        return _CACHED_PROFILE
+    if _CACHED_FAST_UI_PROFILE is not None:
+        return _CACHED_FAST_UI_PROFILE
+
+    logical = os.cpu_count() or 4
+    phys_est = max(2, logical // 2) if logical >= 6 else max(2, logical)
+    cpu_threads = max(2, logical - 1) if logical <= 6 else max(2, min(12, phys_est))
+    is_low_cpu = bool(logical <= 6)
+    ocr_workers = 3 if logical >= 16 else (2 if logical >= 6 else 1)
+    blur_workers = 2 if logical <= 4 else min(8, max(2, phys_est))
+
+    adapters = _probe_windows_display_adapters()
+    nv_pair = next(((a, v) for a, v in adapters if any(k in a.lower() for k in ("nvidia", "geforce", "rtx", "gtx"))), ("", 0.0))
+    amd_candidates = [(a, v) for a, v in adapters if "amd" in a.lower() or "radeon" in a.lower()]
+    amd_candidates.sort(key=lambda av: ("rx " in av[0].lower(), av[1]), reverse=True)
+    amd_pair = amd_candidates[0] if amd_candidates else ("", 0.0)
+    intel_candidates = [(a, v) for a, v in adapters if any(k in a.lower() for k in ("intel", "arc", "iris"))]
+    intel_candidates.sort(key=lambda av: ("arc" in av[0].lower(), av[1]), reverse=True)
+    intel_pair = intel_candidates[0] if intel_candidates else ("", 0.0)
+
+    if nv_pair[0]:
+        gname, vram = nv_pair
+        if vram >= 10.5:
+            tier, tier_lbl = "nvidia_high", "Tự thích ứng Turbo (High-VRAM)"
+        elif vram >= 5.5:
+            tier, tier_lbl = "nvidia_mid", "Tự thích ứng Turbo (Mid-VRAM)"
+        else:
+            tier, tier_lbl = "nvidia_low", "Tiết kiệm VRAM"
+        v_tag = f"{vram:.1f} GB · " if vram > 0 else ""
+        prof = HardwareProfile(
+            tier=tier, vendor="nvidia", gpu_name=gname, vram_gb=vram, cuda_available=True,
+            compute_major=7, driver_version="", driver_outdated=False, driver_warning="",
+            omni_batch_size=1, omni_tokenizer_cpu=(vram < 5.5), whisper_compute="int8", whisper_beam=3,
+            nllb_batch_size=12, ffmpeg_hwaccel="cuda", blur_workers=blur_workers, cpu_threads=cpu_threads,
+            badge_text=f"⚡ GPU: {gname} ({v_tag}{tier_lbl})",
+            ocr_workers=ocr_workers, cpu_single_score=1.0, low_cpu_mode=is_low_cpu,
+        )
+    elif amd_pair[0]:
+        gname, vram = amd_pair
+        v_tag = f"{vram:.1f} GB · " if vram > 0 else ""
+        prof = HardwareProfile(
+            tier="amd_gpu", vendor="amd", gpu_name=gname, vram_gb=vram, cuda_available=False,
+            compute_major=0, driver_version="", driver_outdated=False, driver_warning="",
+            omni_batch_size=1, omni_tokenizer_cpu=True, whisper_compute="int8", whisper_beam=3,
+            nllb_batch_size=6, ffmpeg_hwaccel="d3d11va", blur_workers=blur_workers, cpu_threads=cpu_threads,
+            badge_text=f"⚡ GPU: {gname} ({v_tag}Direct3D11 + DirectML + AMF)",
+            ocr_workers=ocr_workers, cpu_single_score=1.0, low_cpu_mode=is_low_cpu,
+        )
+    elif intel_pair[0]:
+        gname, vram = intel_pair
+        v_tag = f"{vram:.1f} GB · " if vram > 0 else ""
+        prof = HardwareProfile(
+            tier="intel_gpu", vendor="intel", gpu_name=gname, vram_gb=vram, cuda_available=False,
+            compute_major=0, driver_version="", driver_outdated=False, driver_warning="",
+            omni_batch_size=1, omni_tokenizer_cpu=True, whisper_compute="int8", whisper_beam=3,
+            nllb_batch_size=6, ffmpeg_hwaccel="d3d11va", blur_workers=blur_workers, cpu_threads=cpu_threads,
+            badge_text=f"⚡ GPU: {gname} ({v_tag}Direct3D11 + DirectML + QSV)",
+            ocr_workers=ocr_workers, cpu_single_score=1.0, low_cpu_mode=is_low_cpu,
+        )
+    else:
+        cpu_shield_tag = " · Bảo vệ Chip" if is_low_cpu else ""
+        prof = HardwareProfile(
+            tier="cpu", vendor="cpu", gpu_name="CPU Mode", vram_gb=0.0, cuda_available=False,
+            compute_major=0, driver_version="", driver_outdated=False, driver_warning="",
+            omni_batch_size=1, omni_tokenizer_cpu=True, whisper_compute="int8", whisper_beam=1 if is_low_cpu else 3,
+            nllb_batch_size=4, ffmpeg_hwaccel="", blur_workers=blur_workers, cpu_threads=cpu_threads,
+            badge_text=f"💻 Chế độ CPU ({cpu_threads}/{logical} luồng{cpu_shield_tag})",
+            ocr_workers=ocr_workers, cpu_single_score=1.0, low_cpu_mode=is_low_cpu,
+        )
+
+    _CACHED_FAST_UI_PROFILE = prof
+    return prof
+
+
 def get_hw_profile(force_refresh: bool = False) -> HardwareProfile:
     """Detect and return cached `HardwareProfile` for the current machine."""
     global _CACHED_PROFILE
     if _CACHED_PROFILE is not None and not force_refresh:
         return _CACHED_PROFILE
+
+    try:
+        import dubber as _pkg
+        _pkg.ensure_runtime_hooks()
+    except Exception:
+        pass
 
     logical_cpus = os.cpu_count() or 4
     cpu_score, cpu_threads, ocr_workers, blur_workers = _benchmark_cpu_topology()

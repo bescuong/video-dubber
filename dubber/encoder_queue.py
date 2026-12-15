@@ -454,7 +454,7 @@ class EncoderQueueTab(QWidget):
         self._workers: dict[str, _QueueJobWorker] = {}
         self._queue_state: str = "idle"  # "idle" | "running" | "paused"
 
-        prof = hw_profile.get_hw_profile()
+        prof = hw_profile.get_fast_ui_profile()
         gpu_slots = 2 if (prof.vram_gb >= 8.5 and not prof.low_cpu_mode) else 1
         self._gpu_sem = threading.Semaphore(gpu_slots)
 

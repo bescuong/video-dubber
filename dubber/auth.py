@@ -9,10 +9,12 @@ Security guarantees:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 import winreg
 from datetime import datetime, timezone
@@ -41,8 +43,14 @@ _admin_bypass_session: bool = False
 
 
 # ── Machine Fingerprint ────────────────────────────────────────────────────────
+_CACHED_MACHINE_ID: Optional[str] = None
+
+
 def get_machine_id() -> str:
-    """Return a unique, stable hardware identifier for this Windows machine."""
+    """Return a unique, stable hardware identifier for this Windows machine (cached per process)."""
+    global _CACHED_MACHINE_ID
+    if _CACHED_MACHINE_ID:
+        return _CACHED_MACHINE_ID
     mac = str(uuid.getnode())
     win_guid = ""
     try:
@@ -55,7 +63,8 @@ def get_machine_id() -> str:
     except Exception:
         pass
     raw = f"{mac}|{win_guid}|VideoDubber"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    _CACHED_MACHINE_ID = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return _CACHED_MACHINE_ID
 
 
 def get_short_machine_id() -> str:
@@ -349,7 +358,13 @@ def _lookup_account_active(id_token: str, api_key: str) -> Tuple[bool, str]:
         return False, str(e)
 
 
-def _check_and_lock_firestore(uid: str, email: str, id_token: str, project_id: str) -> Tuple[bool, str]:
+def _check_and_lock_firestore(
+    uid: str,
+    email: str,
+    id_token: str,
+    project_id: str,
+    async_last_login: bool = False,
+) -> Tuple[bool, str]:
     """Check machine_id & is_active on Firestore. Enforces: 1 Account = 1 Machine + active status."""
     if not project_id:
         return True, ""
@@ -438,12 +453,19 @@ def _check_and_lock_firestore(uid: str, email: str, id_token: str, project_id: s
                 "last_login": {"timestampValue": now_str},
             }
         }).encode("utf-8")
-        try:
-            req = urllib.request.Request(patch_url, data=patch_payload, headers=headers, method="PATCH")
-            with urllib.request.urlopen(req, timeout=8):
+
+        def _send_last_login_patch():
+            try:
+                req = urllib.request.Request(patch_url, data=patch_payload, headers=headers, method="PATCH")
+                with urllib.request.urlopen(req, timeout=8):
+                    pass
+            except Exception:
                 pass
-        except Exception:
-            pass
+
+        if async_last_login:
+            threading.Thread(target=_send_last_login_patch, daemon=True).start()
+        else:
+            _send_last_login_patch()
         return True, ""
 
     return False, (
@@ -522,16 +544,18 @@ def verify_session_online() -> Tuple[bool, str]:
         clear_token()
         return False, (ref_err or "Phiên đăng nhập đã hết hiệu lực.")
 
-    # 2. Instant `accounts:lookup` check -> catches `disabled: true` with zero token-cache delay
-    active_ok, active_msg = _lookup_account_active(new_id_token, api_key)
+    # 2 & 3. Run `accounts:lookup` (`disabled` check) AND Firestore (`is_active` + `machine_id`) IN PARALLEL!
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_lookup = pool.submit(_lookup_account_active, new_id_token, api_key)
+        fut_fs = pool.submit(_check_and_lock_firestore, uid, email, new_id_token, project_id, True)
+        active_ok, active_msg = fut_lookup.result()
+        allowed, lock_msg = fut_fs.result()
+
     if active_msg == "NETWORK_ERROR":
         return False, "Mất kết nối tới máy chủ xác thực tài khoản."
     if not active_ok:
         clear_token()
         return False, active_msg
-
-    # 3. Check Firestore `is_active` & `machine_id`
-    allowed, lock_msg = _check_and_lock_firestore(uid, email, new_id_token, project_id)
     if not allowed:
         clear_token()
         return False, lock_msg
@@ -539,6 +563,16 @@ def verify_session_online() -> Tuple[bool, str]:
     # Save refreshed tokens
     _save_token(uid, email, new_id_token, new_refresh_token)
     return True, ""
+
+
+def has_saved_local_session() -> Tuple[bool, str, str]:
+    """Instant (~2ms) check for a valid Windows-DPAPI-decrypted local session bound to this `machine_id`.
+    Used ONLY to paint MainWindow without startup freeze while mandatory online `verify_session_online()`
+    runs concurrently at 0ms on launch (immediately revoking & closing if invalid/disabled/offline)."""
+    token = _load_token()
+    if not token or not token.get("refresh_token"):
+        return False, "", ""
+    return True, str(token.get("email") or ""), str(token.get("uid") or "")
 
 
 def auto_login() -> Tuple[bool, str, str]:

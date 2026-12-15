@@ -115,11 +115,7 @@ def _setup_ssl_certificates():
 _setup_windows_dlls()
 _setup_ssl_certificates()
 
-try:
-    from .gpu_accel import activate_cached_directml_ort
-    activate_cached_directml_ort()
-except Exception:
-    pass
+_RUNTIME_HOOKS_READY = False
 
 
 def _setup_resilient_hf_hub():
@@ -168,4 +164,15 @@ def _setup_resilient_hf_hub():
         pass
 
 
-_setup_resilient_hf_hub()
+def ensure_runtime_hooks():
+    """Lazily activate cached DirectML runtime & resilient HuggingFace HTTP client off the UI startup path."""
+    global _RUNTIME_HOOKS_READY
+    if _RUNTIME_HOOKS_READY:
+        return
+    _RUNTIME_HOOKS_READY = True
+    try:
+        from .gpu_accel import activate_cached_directml_ort
+        activate_cached_directml_ort()
+    except Exception:
+        pass
+    _setup_resilient_hf_hub()

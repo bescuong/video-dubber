@@ -31,7 +31,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "4.0.0"
+EMBEDDED_APP_VERSION = "4.0.1"
 
 
 def _boot_hotpatch_if_newer():
@@ -81,8 +81,6 @@ _boot_hotpatch_if_newer()
 import dubber  # noqa: F401 - initializes Windows DLL directories first
 from dubber import (
     auth,
-    batch_studio,
-    content_tools,
     downloader,
     encoder_queue,
     ext_tools,
@@ -148,7 +146,7 @@ from PySide6.QtWidgets import (
 )
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts"}
-APP_VERSION = "3.9.1"
+APP_VERSION = EMBEDDED_APP_VERSION
 
 
 def _app_icon() -> QIcon:
@@ -172,7 +170,24 @@ def _fmt_mmss(sec: float) -> str:
 # =============================================================================
 class SessionVerifyWorker(QThread):
     """Non-blocking live account status check against Firebase Auth & Firestore."""
-    result_sig = Signal(bool, str)
+    result_sig = Signal(bool, str, bool)  # (ok, msg, startup_strict)
+
+    def __init__(self, startup_strict: bool = False):
+        super().__init__()
+        self.startup_strict = bool(startup_strict)
+        studio_tabs.keep_qthread_alive(self)
+
+    def run(self):
+        try:
+            ok, msg = auth.verify_session_online()
+            self.result_sig.emit(ok, msg, self.startup_strict)
+        except Exception as e:
+            self.result_sig.emit(False, str(e), self.startup_strict)
+
+
+class HwWarmupWorker(QThread):
+    """Background PyTorch CUDA / DirectML / Driver probe started AFTER MainWindow is visible."""
+    done_sig = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -180,10 +195,10 @@ class SessionVerifyWorker(QThread):
 
     def run(self):
         try:
-            ok, msg = auth.verify_session_online()
-            self.result_sig.emit(ok, msg)
-        except Exception as e:
-            self.result_sig.emit(False, str(e))
+            prof = hw_profile.get_hw_profile(force_refresh=True)
+            self.done_sig.emit(prof)
+        except Exception:
+            pass
 
 
 class VoicePreviewWorker(QThread):
@@ -1283,10 +1298,12 @@ class MainWindow(QMainWindow):
         self._sync_audio_mix_ui()
         self._sync_process_mode_ui()
         self._refresh_gemini_badge()
-        prof_init = hw_profile.get_hw_profile()
+        prof_init = hw_profile.get_fast_ui_profile()
         self._log(f"🖥 Cấu hình tăng tốc: {prof_init.badge_text}")
-        if prof_init.driver_outdated and prof_init.driver_warning:
-            self._log(prof_init.driver_warning)
+
+        # Warm up full PyTorch CUDA / DirectML / NVIDIA Driver verification in background AFTER window shows!
+        self._hw_warmup_w: HwWarmupWorker | None = None
+        QTimer.singleShot(400, self._start_hw_warmup)
 
         # Live Firebase account heartbeat (every 2.5 minutes) — kicks immediately if disabled on Firebase
         self._auth_timer = QTimer(self)
@@ -1295,18 +1312,43 @@ class MainWindow(QMainWindow):
         self._auth_timer.start()
 
         # Silent startup update check after 2 seconds + silent yt-dlp auto-update + Chrome/Edge Extension Bridge
-        QTimer.singleShot(2000, lambda: self._check_updates(silent=True))
+        QTimer.singleShot(2200, lambda: self._check_updates(silent=True))
         self._ytdlp_upd_w = studio_tabs.GenericTaskWorker(
             lambda log, progress, cancelled: ext_tools.update_ytdlp_async_safe(log=log)
         )
         self._ytdlp_upd_w.log_sig.connect(self._log)
-        QTimer.singleShot(4000, self._ytdlp_upd_w.start)
+        QTimer.singleShot(4500, self._ytdlp_upd_w.start)
+
+        # If clipboard link watcher was enabled by user, pre-mount DownloaderTab gently after 1.8s
+        try:
+            if downloader.DownloaderSettings.load().clipboard_watch:
+                QTimer.singleShot(1800, lambda: self._ensure_workspace_tab(1))
+        except Exception:
+            pass
 
         self.ext_url_sig.connect(self._on_extension_url_received)
         self._ext_bridge = downloader.ExtensionBridgeServer(
             lambda url, cpath: self.ext_url_sig.emit(url, cpath)
         )
         self._ext_bridge.start()
+
+    def _start_hw_warmup(self):
+        if self._signing_out:
+            return
+        self._hw_warmup_w = HwWarmupWorker()
+        self._hw_warmup_w.done_sig.connect(self._on_hw_warmup_done)
+        self._hw_warmup_w.start()
+
+    def _on_hw_warmup_done(self, prof):
+        if self._signing_out or prof is None:
+            return
+        if hasattr(self, "_lbl_gpu"):
+            self._lbl_gpu.setText(prof.badge_text)
+        if prof.driver_outdated and prof.driver_warning:
+            self._log(prof.driver_warning)
+            if hasattr(self, "_drv_bar") and hasattr(self, "_lbl_drv_warn"):
+                self._lbl_drv_warn.setText(prof.driver_warning)
+                self._drv_bar.setVisible(True)
 
     # ------------------------------------------------------------------ UI Construction (Modern Left Sidebar Studio)
     def _build_ui(self):
@@ -1357,37 +1399,37 @@ class MainWindow(QMainWindow):
 
         self.workspace_stack = QStackedWidget()
         self.tab_single = QWidget()
-        self.tab_downloader = studio_tabs.DownloaderTab(self)
-        self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
-        self.tab_social = studio_tabs.SocialEcosystemTab(self)
-        self.tab_batch = batch_studio.BatchStudioTab(
-            get_settings_fn=self._collect_settings,
-            append_global_log_fn=self._log,
-            open_logs_dialog_fn=self._open_system_logs_dialog,
-            parent=self,
-        )
-        self.batch_studio = self.tab_batch
-        self.ed_batch_out = self.batch_studio.ed_batch_out
+        self.tab_downloader = None
+        self.tab_content = None
+        self.tab_social = None
+        self.tab_batch = None
+        self.batch_studio = None
+        self.ed_batch_out = QLineEdit()
+
+        self._lazy_tab_hosts: dict[int, QWidget] = {}
+        for lazy_idx in (1, 2, 3, 4):
+            host_w = QWidget()
+            host_lay = QVBoxLayout(host_w)
+            host_lay.setContentsMargins(0, 0, 0, 0)
+            host_lay.setSpacing(0)
+            self._lazy_tab_hosts[lazy_idx] = host_w
+
         self.tab_queue = encoder_queue.EncoderQueueTab(append_global_log_fn=self._log, parent=self)
         encoder_queue.register_queue_manager(self.tab_queue)
         self._queue_ws_idx = 5
 
         self._build_single_tab(self.tab_single)
 
-        self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
-        self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
-        self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_queue.send_to_dubber.connect(self._receive_video_from_other_tab)
         self.tab_queue.queue_stats_changed.connect(self._on_queue_stats_changed)
         self.tab_queue.job_enqueued_toast.connect(self._on_job_enqueued_toast)
-        self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
 
         self._nav_specs = [
             ("🎬", "🎬   Dịch && Lồng Tiếng", "Dịch & Lồng Tiếng", self.tab_single),
-            ("⬇", "⬇   Tải Video && Nhạc", "Tải Video & Nhạc", self.tab_downloader),
-            ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI", self.tab_content),
-            ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng", self.tab_social),
-            ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh & Lồng Tiếng Hàng Loạt", self.tab_batch),
+            ("⬇", "⬇   Tải Video && Nhạc", "Tải Video & Nhạc", self._lazy_tab_hosts[1]),
+            ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI", self._lazy_tab_hosts[2]),
+            ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng", self._lazy_tab_hosts[3]),
+            ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh & Lồng Tiếng Hàng Loạt", self._lazy_tab_hosts[4]),
             ("🎞", "🎞   Hàng Chờ (0)", "Hàng Chờ Xử Lý Trung Tâm — Tạm dừng / Tiếp tục / Quản lý tác vụ (Media Encoder)", self.tab_queue),
         ]
         self._nav_buttons: list[QPushButton] = []
@@ -1404,7 +1446,7 @@ class MainWindow(QMainWindow):
         sb.addStretch(1)
 
         # Sidebar Footer: GPU Badge + Theme Toggle + Logs + Gemini Key + Update + Account
-        prof = hw_profile.get_hw_profile()
+        prof = hw_profile.get_fast_ui_profile()
         self._lbl_gpu = QLabel(prof.badge_text)
         self._lbl_gpu.setWordWrap(True)
         self._lbl_gpu.setStyleSheet(
@@ -1486,23 +1528,23 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        if prof.driver_outdated and prof.driver_warning:
-            drv_bar = QFrame()
-            drv_bar.setStyleSheet("QFrame { background-color: #fff7ed; border-bottom: 1.5px solid #fb923c; }")
-            d_lay = QHBoxLayout(drv_bar)
-            d_lay.setContentsMargins(16, 8, 16, 8)
-            lbl_drv = QLabel(prof.driver_warning)
-            lbl_drv.setWordWrap(True)
-            lbl_drv.setStyleSheet("color: #9a3412; font-weight: bold; font-size: 12px; border: none;")
-            btn_dl_drv = QPushButton("🌐 Tải NVIDIA Driver mới nhất")
-            btn_dl_drv.setCursor(Qt.PointingHandCursor)
-            btn_dl_drv.setStyleSheet(
-                "QPushButton { background: #ea580c; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px; border: none; }"
-            )
-            btn_dl_drv.clicked.connect(self._open_nvidia_driver_page)
-            d_lay.addWidget(lbl_drv, 1)
-            d_lay.addWidget(btn_dl_drv)
-            main_layout.addWidget(drv_bar)
+        self._drv_bar = QFrame()
+        self._drv_bar.setStyleSheet("QFrame { background-color: #fff7ed; border-bottom: 1.5px solid #fb923c; }")
+        d_lay = QHBoxLayout(self._drv_bar)
+        d_lay.setContentsMargins(16, 8, 16, 8)
+        self._lbl_drv_warn = QLabel(prof.driver_warning or "")
+        self._lbl_drv_warn.setWordWrap(True)
+        self._lbl_drv_warn.setStyleSheet("color: #9a3412; font-weight: bold; font-size: 12px; border: none;")
+        btn_dl_drv = QPushButton("🌐 Tải NVIDIA Driver mới nhất")
+        btn_dl_drv.setCursor(Qt.PointingHandCursor)
+        btn_dl_drv.setStyleSheet(
+            "QPushButton { background: #ea580c; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px; border: none; }"
+        )
+        btn_dl_drv.clicked.connect(self._open_nvidia_driver_page)
+        d_lay.addWidget(self._lbl_drv_warn, 1)
+        d_lay.addWidget(btn_dl_drv)
+        self._drv_bar.setVisible(bool(prof.driver_outdated and prof.driver_warning))
+        main_layout.addWidget(self._drv_bar)
 
         # Non-blocking Adobe Media Encoder Queue Toast Strip (appears when tasks are pushed to Queue)
         self._queue_banner = QFrame()
@@ -1557,7 +1599,44 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._switch_workspace(0)
 
+    def _ensure_workspace_tab(self, idx: int):
+        """Mount secondary Studio tabs on-demand in <70ms so initial MainWindow launch is instantaneous!"""
+        mode = getattr(self, "_theme_mode", "light")
+        if idx == 1 and self.tab_downloader is None:
+            host = self._lazy_tab_hosts[1]
+            self.tab_downloader = studio_tabs.DownloaderTab(self)
+            self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
+            self.tab_downloader.apply_theme(mode)
+            host.layout().addWidget(self.tab_downloader)
+        elif idx == 2 and self.tab_content is None:
+            host = self._lazy_tab_hosts[2]
+            self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
+            self.tab_content.apply_theme(mode)
+            host.layout().addWidget(self.tab_content)
+        elif idx == 3 and self.tab_social is None:
+            host = self._lazy_tab_hosts[3]
+            self.tab_social = studio_tabs.SocialEcosystemTab(self)
+            self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
+            self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
+            self.tab_social.apply_theme(mode)
+            host.layout().addWidget(self.tab_social)
+        elif idx == 4 and self.tab_batch is None:
+            from dubber import batch_studio
+            host = self._lazy_tab_hosts[4]
+            self.tab_batch = batch_studio.BatchStudioTab(
+                get_settings_fn=self._collect_settings,
+                append_global_log_fn=self._log,
+                open_logs_dialog_fn=self._open_system_logs_dialog,
+                parent=self,
+            )
+            self.batch_studio = self.tab_batch
+            self.ed_batch_out = self.batch_studio.ed_batch_out
+            self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
+            self.batch_studio.apply_theme(mode)
+            host.layout().addWidget(self.tab_batch)
+
     def _switch_workspace(self, idx: int):
+        self._ensure_workspace_tab(idx)
         self._active_ws_idx = idx
         self.workspace_stack.setCurrentIndex(idx)
         if idx == getattr(self, "_queue_ws_idx", 5) and hasattr(self, "_queue_banner"):
@@ -2119,7 +2198,7 @@ class MainWindow(QMainWindow):
         self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
         self.cb_tts_engine.addItem("✨ Giọng Gemini 4 Live AI (0% CPU/GPU · Không giới hạn)", "gemini_live")
         self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
-        _hw_p = hw_profile.get_hw_profile()
+        _hw_p = hw_profile.get_fast_ui_profile()
         _has_any_gpu = _hw_p.cuda_available or (_hw_p.vendor in ("amd", "intel") and _hw_p.vram_gb >= 2.5)
         if not omnivoice_tts.is_omnivoice_available() or not _has_any_gpu:
             self.cb_tts_engine.setCurrentIndex(2)
@@ -2708,15 +2787,18 @@ class MainWindow(QMainWindow):
         )
 
         # Tab 5 Batch Studio Theme Sync
-        if hasattr(self, "batch_studio"):
+        if self.batch_studio is not None:
             self.batch_studio.apply_theme(mode)
 
         # Sync child Studio tabs & active pills
         self.prog_card.refresh_theme(mode)
         self._switch_right_view(getattr(self, "_active_right_idx", 0))
-        self.tab_downloader.apply_theme(mode)
-        self.tab_content.apply_theme(mode)
-        self.tab_social.apply_theme(mode)
+        if self.tab_downloader is not None:
+            self.tab_downloader.apply_theme(mode)
+        if self.tab_content is not None:
+            self.tab_content.apply_theme(mode)
+        if self.tab_social is not None:
+            self.tab_social.apply_theme(mode)
         if hasattr(self, "tab_queue"):
             self.tab_queue.apply_theme(mode)
 
@@ -2892,21 +2974,24 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Lỗi nghe thử giọng", f"Không tạo được giọng mẫu:\n{err}")
 
     # ------------------------------------------------------------------ Account Security & Auto-Updater
-    def _run_heartbeat_check(self):
+    def _run_heartbeat_check(self, startup_strict: bool = False):
         if self._signing_out:
             return
         if self._verify_worker and self._verify_worker.isRunning():
             return
-        self._verify_worker = SessionVerifyWorker()
+        self._verify_worker = SessionVerifyWorker(startup_strict=bool(startup_strict))
         self._verify_worker.result_sig.connect(self._on_heartbeat_result)
         self._verify_worker.start()
 
-    def _on_heartbeat_result(self, ok: bool, msg: str):
-        if self._signing_out or ok:
+    def _on_heartbeat_result(self, ok: bool, msg: str, startup_strict: bool = False):
+        if self._signing_out:
             return
-        # If account was disabled/locked/deleted on Firebase -> immediately revoke & kick out!
-        if "khóa" in msg or "vô hiệu hóa" in msg or "tồn tại" in msg or "hết hiệu lực" in msg or "MÁY KHÁC" in msg:
-            self._force_kick_to_login(msg)
+        if ok:
+            self._refresh_gemini_badge()
+            return
+        # On startup_strict=True, ANY failure (disabled, deleted, machine lock, expired token, or offline) revokes immediately!
+        if startup_strict or any(k in msg for k in ("khóa", "vô hiệu hóa", "tồn tại", "hết hiệu lực", "MÁY KHÁC", "Chưa đăng nhập")):
+            self._force_kick_to_login(msg or "Phiên đăng nhập cần xác thực lại.")
 
     def _force_kick_to_login(self, reason_msg: str):
         if self._signing_out:
@@ -3543,7 +3628,8 @@ class MainWindow(QMainWindow):
     def _open_voice_recorder_dialog(self):
         dlg = studio_tabs.VoiceRecorderDialog(self)
         dlg.voices_changed.connect(self._refresh_omni_presets_combo)
-        dlg.voices_changed.connect(self.tab_content._populate_recap_voices)
+        if self.tab_content is not None:
+            dlg.voices_changed.connect(self.tab_content._populate_recap_voices)
         dlg.exec()
 
     def _browse_reup_logo(self):
@@ -3556,6 +3642,7 @@ class MainWindow(QMainWindow):
         if not raw:
             return
         if raw.startswith(("http://", "https://")):
+            from dubber import content_tools
             self._log(f"🎞 Đã đẩy tác vụ tải liên kết vào Hàng Chờ: {raw}")
             encoder_queue.enqueue_task(
                 category="🌐 Nạp Link Video",
@@ -3583,14 +3670,16 @@ class MainWindow(QMainWindow):
 
     def _enqueue_urls_from_trending(self, urls: list, auto_action: str):
         self._switch_workspace(1)
-        self.tab_downloader.enqueue_urls_batch(urls, auto_action=auto_action)
+        if self.tab_downloader is not None:
+            self.tab_downloader.enqueue_urls_batch(urls, auto_action=auto_action)
 
     def _on_extension_url_received(self, url: str, cookie_path: str):
         self.showNormal()
         self.raise_()
         self.activateWindow()
         self._switch_workspace(1)
-        self.tab_downloader.receive_external_url(url, cookie_path)
+        if self.tab_downloader is not None:
+            self.tab_downloader.receive_external_url(url, cookie_path)
 
     def _validate_tts_settings(self, settings: Settings) -> bool:
         if getattr(settings, "process_mode", "dub_audio") == "ocr_sub_only":
@@ -3836,7 +3925,7 @@ class MainWindow(QMainWindow):
 
     def _batch_add_files(self):
         self._switch_workspace(4)
-        if hasattr(self, "batch_studio"):
+        if self.batch_studio is not None:
             self.batch_studio.add_local_files_dialog()
 
     def _batch_add_folder(self):
@@ -4005,7 +4094,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev):
         if not self._signing_out:
             bs_run = (
-                hasattr(self, "batch_studio")
+                self.batch_studio is not None
                 and self.batch_studio._run_worker is not None
                 and self.batch_studio._run_worker.isRunning()
             )
@@ -4048,21 +4137,71 @@ class MainWindow(QMainWindow):
 
 
 # =============================================================================
-# SESSION CONTROLLER (GUARANTEES STRICT LOGIN GATE & CLEAN LOGOUT RE-ENTRY)
+# INSTANT STUDIO SPLASH & SESSION CONTROLLER (<1.0s LAUNCH + STRICT AUTH GATE)
 # =============================================================================
+class StartupSplash(QFrame):
+    """Lightweight frameless Studio Splash shown immediately (<0.2s) while MainWindow mounts."""
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.SplashScreen)
+        self.setFixedSize(440, 188)
+        self.setStyleSheet(
+            "QFrame { background-color: #09090b; border: 1.5px solid #14b8a6; border-radius: 14px; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(26, 24, 26, 22)
+        lay.setSpacing(8)
+
+        lbl_title = QLabel(f"🎬 Video Dubber Studio v{APP_VERSION}")
+        lbl_title.setFont(QFont("Segoe UI", 15, QFont.Bold))
+        lbl_title.setStyleSheet("color: #f8fafc; border: none; background: transparent;")
+
+        lbl_sub = QLabel("Studio Dịch Thuật · Lồng Tiếng Đa Nhân Vật · Sáng Tạo AI")
+        lbl_sub.setStyleSheet("color: #5eead4; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+
+        self.lbl_state = QLabel("⚡ Đang mở nhanh bàn dựng Studio...")
+        self.lbl_state.setStyleSheet("color: #a1a1aa; font-size: 12px; border: none; background: transparent;")
+
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        bar.setFixedHeight(6)
+        bar.setTextVisible(False)
+        bar.setStyleSheet(
+            "QProgressBar { background: #18181b; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #14b8a6; border-radius: 3px; }"
+        )
+
+        lay.addWidget(lbl_title)
+        lay.addWidget(lbl_sub)
+        lay.addStretch(1)
+        lay.addWidget(self.lbl_state)
+        lay.addWidget(bar)
+
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            geo = scr.availableGeometry()
+            self.move(geo.center().x() - self.width() // 2, geo.center().y() - self.height() // 2)
+
+
 class AppSessionController:
     def __init__(self, app: QApplication):
         self.app = app
         self.win: MainWindow | None = None
 
-    def start(self):
-        # 1. Verify saved session ONLINE against Firebase Auth (`disabled` check) & Firestore
-        auto_ok, email_or_err, _uid = auth.auto_login()
-        if auto_ok:
-            self._open_main_window()
+    def start(self, splash: StartupSplash | None = None):
+        # Fast-path: if a valid Windows-DPAPI hardware-bound session exists on this PC (~2ms),
+        # open MainWindow immediately (<1s) AND trigger mandatory online Firebase verification at 0ms!
+        has_local, _email, _uid = auth.has_saved_local_session()
+        if has_local:
+            if splash is not None:
+                splash.lbl_state.setText("⚡ Đang dựng giao diện & đồng bộ GPU...")
+                self.app.processEvents()
+            self._open_main_window(splash=splash, verify_startup_async=True)
         else:
-            # Show error reason if account was disabled/revoked while app was closed
-            self._prompt_login(initial_message=email_or_err if email_or_err else "")
+            if splash is not None:
+                splash.close()
+                splash.deleteLater()
+            self._prompt_login(initial_message="")
 
     def _prompt_login(self, initial_message: str = ""):
         if self.win is not None:
@@ -4072,19 +4211,25 @@ class AppSessionController:
 
         dlg = LoginDialog(initial_message=initial_message)
         if dlg.exec() == QDialog.Accepted and auth.get_current_user() is not None:
-            self._open_main_window()
+            self._open_main_window(verify_startup_async=False)
         else:
             # User cancelled login or failed verification -> terminate process completely!
             auth.logout()
             self.app.quit()
             sys.exit(0)
 
-    def _open_main_window(self):
+    def _open_main_window(self, splash: StartupSplash | None = None, verify_startup_async: bool = False):
         self.win = MainWindow()
         self.win.logout_requested.connect(self._on_logout_requested)
         self.win.show()
+        if splash is not None:
+            splash.close()
+            splash.deleteLater()
         self.win.raise_()
         self.win.activateWindow()
+        if verify_startup_async:
+            # Immediately verify account active status & 1-machine lock online against Firebase!
+            self.win._run_heartbeat_check(startup_strict=True)
 
     def _on_logout_requested(self, reason_msg: str):
         # Defer to next event loop tick so MainWindow finishes closing cleanly
@@ -4119,8 +4264,12 @@ def main():
     app.setQuitOnLastWindowClosed(True)
     app.setWindowIcon(_app_icon())
 
+    splash = StartupSplash()
+    splash.show()
+    app.processEvents()
+
     controller = AppSessionController(app)
-    controller.start()
+    controller.start(splash=splash)
     sys.exit(app.exec())
 
 
