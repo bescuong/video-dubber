@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản cập nhật v4.0.1 — Khởi Động Siêu Tốc (~0.8 giây, Nhanh gấp 12 lần):\n- Rút ngắn thời gian mở ứng dụng từ 11–22 giây xuống còn ~0.8 giây: hiển thị màn hình Splash phản hồi tức thì, đọc nhanh cấu hình Card đồ họa từ Windows Registry (~10ms) thay vì nạp cả khối thư viện PyTorch/CUDA (~2.5 GB DLL) trên luồng giao diện.\n- Mở ngay bàn dựng từ phiên đăng nhập mã hóa phần cứng Windows DPAPI và chạy đối chiếu tài khoản Firebase + Firestore song song ở hậu cảnh ngay giây đầu (giữ nguyên 100% bảo mật khóa máy & thu hồi tài khoản tức thì).\n- Nạp trễ (Lazy-Mount) 4 Tab phụ (Tải Video, Kho Công Cụ AI, Đa Kênh, Quét Kênh Hàng Loạt) và làm nóng GPU ngầm sau khi cửa sổ chính đã hiển thị mượt mà.\n- Bao gồm toàn bộ tính năng v4.0.0: Chống sót thoại 3 lớp (Zero-Drop), giao thức Edge 159+ chống mất tiếng và Chia Tập Review Series Phim Dài (5h – 30h).",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v4.0.1/VideoDubber_HotPatch_v4.0.1.zip",
-  "sha256": "8fd1951472c5d46afe9e1571d3819fab1e11d72be9e5ad8a93df584f9c6cf0cf"
+  "sha256": "3baed950c93b97a40b341fecbc54fd3728ab45b9acc717c410dc1944cb03cb06"
 }
