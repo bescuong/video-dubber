@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản cập nhật v3.9.1 — Khắc phục trộn âm Giọng Gemini 4 Live AI & Bộ đệm câu đọc thông minh:\n- Sửa triệt để lỗi tràn mảng 2D trong bước Trộn âm thanh (_mix) khi xuất video bằng '✨ Giọng Gemini 4 Live AI' (chuẩn hóa rãnh thoại 1D mono khớp hoàn toàn với bộ trộn nhạc nền/auto-ducking).\n- Bổ sung bộ nhớ đệm từng câu đọc (tts_gemini) cho Gemini 4 Live AI: khi bấm xuất lại video sau khi chỉnh phụ đề/âm lượng, các câu thoại không thay đổi được nạp tức thì trong 0.0 giây không cần thu âm lại.",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v3.9.1/VideoDubber_HotPatch_v3.9.1.zip",
-  "sha256": ""
+  "sha256": "191494d74023704dd1f571eec04042f56c717f6a58d56c6733abadcf96f250ff"
 }
