@@ -68,6 +68,68 @@ def resolve_input_media(
     return str(p), p.stem
 
 
+def _extract_embedded_or_sidecar_subs(
+    video_path: str,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[List[dict]]:
+    """Instant (<2s, 0 GPU, 0 token) transcript loader from sidecar `.srt` OR embedded `.mkv/.mp4` soft subtitles."""
+    p = Path(video_path).resolve()
+    for srt_cand in (
+        p.with_suffix(".srt"),
+        p.with_suffix(".vi.srt"),
+        p.with_suffix(".zh.srt"),
+        p.with_suffix(".cn.srt"),
+        p.with_suffix(".en.srt"),
+    ):
+        if srt_cand.is_file():
+            segs = parse_srt_file(str(srt_cand))
+            if len(segs) >= 5:
+                if log:
+                    log(f"📝 Đọc trực tiếp phụ đề rời có sẵn: {srt_cand.name} ({len(segs)} câu · 0s chờ)")
+                return segs
+
+    # Probe embedded text subtitle stream inside .mkv / .mp4 container
+    try:
+        import subprocess
+        st = p.stat()
+        sig = hashlib.md5(f"embsub|{p}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")).hexdigest()[:16]
+        cache_dir = Path(tempfile.gettempdir()) / "VideoDubber_TranscriptCache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        emb_srt = cache_dir / f"{sig}_embedded.srt"
+
+        if not emb_srt.is_file():
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            pr = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "s",
+                    "-show_entries", "stream=index,codec_name", "-of", "json", str(p),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=8, creationflags=flags,
+            )
+            s_data = json.loads(pr.stdout or "{}")
+            text_codecs = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+            has_text_sub = any(
+                str(s_it.get("codec_name") or "").lower() in text_codecs
+                for s_it in (s_data.get("streams") or [])
+            )
+            if not has_text_sub:
+                return None
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(p), "-map", "0:s:0", "-f", "srt", str(emb_srt)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True, creationflags=flags,
+            )
+
+        if emb_srt.is_file():
+            segs = parse_srt_file(str(emb_srt))
+            if len(segs) >= 8:
+                if log:
+                    log(f"📝 Trích xuất tức thì phụ đề mềm đóng gói sẵn trong video ({len(segs)} câu · 0% GPU)!")
+                return segs
+    except Exception:
+        pass
+    return None
+
+
 def _transcribe_cached(
     video_path: str,
     whisper_model: str = "medium",
@@ -91,14 +153,9 @@ def _transcribe_cached(
         except Exception:
             pass
 
-    # Check if sidecar .srt already exists right next to the movie/video
-    for srt_cand in (p.with_suffix(".srt"), p.with_suffix(".vi.srt"), p.with_suffix(".en.srt")):
-        if srt_cand.is_file():
-            segs = parse_srt_file(str(srt_cand))
-            if len(segs) >= 5:
-                if log:
-                    log(f"📝 Đọc trực tiếp phụ đề có sẵn cạnh video: {srt_cand.name} ({len(segs)} câu)")
-                return segs, "auto"
+    fast_subs = _extract_embedded_or_sidecar_subs(str(p), log=log)
+    if fast_subs:
+        return fast_subs, "auto"
 
     info = media.probe(str(p))
     wav16 = cache_dir / f"{sig}_16k.wav"
@@ -108,6 +165,106 @@ def _transcribe_cached(
     wav16.unlink(missing_ok=True)
     cfile.write_text(json.dumps({"segments": segs, "lang": det_lang}, ensure_ascii=False), encoding="utf-8")
     return segs, det_lang
+
+
+def _transcribe_slice_cached(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    total_duration: float,
+    whisper_model: str = "medium",
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+) -> Tuple[List[dict], str]:
+    """Stream-transcribe ONLY `[start_sec, end_sec]` of a 5h-30h movie (<250 MB temp disk, global timestamps)."""
+    p = Path(video_path).resolve()
+    s0 = max(0.0, float(start_sec))
+    s1 = min(float(total_duration), max(s0 + 5.0, float(end_sec)))
+
+    # If slice covers essentially the whole video (<= 45 min single movie), delegate to standard whole-file cache
+    if s0 <= 1.0 and (total_duration - s1) <= 2.0 and total_duration <= 2700.0:
+        return _transcribe_cached(
+            str(p), whisper_model=whisper_model, use_gpu=use_gpu, log=log, progress=progress
+        )
+
+    # 1. Instant sidecar / embedded soft-subtitle slice (< 2s, 0 GPU!)
+    fast_subs = _extract_embedded_or_sidecar_subs(str(p), log=log)
+    if fast_subs:
+        sliced = [
+            s for s in fast_subs
+            if float(s["end"]) > s0 + 0.2 and float(s["start"]) < s1 - 0.2
+        ]
+        if sliced:
+            return sliced, "auto"
+
+    st = p.stat()
+    cache_dir = Path(tempfile.gettempdir()) / "VideoDubber_TranscriptCache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2. Check if full-movie cache already exists
+    full_sig = hashlib.md5(f"{p}|{st.st_mtime_ns}|{st.st_size}|{whisper_model}".encode("utf-8")).hexdigest()[:16]
+    full_cfile = cache_dir / f"{full_sig}.json"
+    if full_cfile.is_file():
+        try:
+            d_full = json.loads(full_cfile.read_text(encoding="utf-8"))
+            sliced = [
+                s for s in (d_full.get("segments") or [])
+                if float(s["end"]) > s0 + 0.2 and float(s["start"]) < s1 - 0.2
+            ]
+            if sliced:
+                if log:
+                    log("⚡ Dùng ngay dữ liệu thoại lát cắt từ bộ nhớ đệm toàn phim.")
+                return sliced, d_full.get("lang", "vi")
+        except Exception:
+            pass
+
+    # 3. Per-episode slice cache (extracts only `-ss s0 -t dur` audio!)
+    slice_sig = hashlib.md5(
+        f"slice|{p}|{st.st_mtime_ns}|{st.st_size}|{whisper_model}|{int(round(s0))}|{int(round(s1))}".encode("utf-8")
+    ).hexdigest()[:18]
+    cfile = cache_dir / f"{slice_sig}.json"
+    if cfile.is_file():
+        try:
+            d = json.loads(cfile.read_text(encoding="utf-8"))
+            if log:
+                log(f"⚡ Kế thừa bản bóc băng đã lưu đệm của khung giờ ({s0/60:.0f}p → {s1/60:.0f}p).")
+            return d["segments"], d.get("lang", "vi")
+        except Exception:
+            pass
+
+    slice_dur = max(5.0, s1 - s0)
+    if log:
+        log(f"🎙 Trích xuất âm thanh lát cắt ({s0/60:.1f}p → {s1/60:.1f}p · {slice_dur/60:.1f} phút gốc) để nhận dạng thoại...")
+    wav16 = cache_dir / f"{slice_sig}_16k.wav"
+    try:
+        media.run([
+            "ffmpeg", "-v", "error", "-y",
+            "-ss", f"{s0:.3f}", "-t", f"{slice_dur:.3f}",
+            "-i", str(p), "-ac", "1", "-ar", "16000", str(wav16),
+        ])
+        from .transcribe import transcribe
+        local_segs, det_lang = transcribe(
+            str(wav16), whisper_model, None, use_gpu, log or print, progress, slice_dur
+        )
+    finally:
+        wav16.unlink(missing_ok=True)
+
+    # Shift slice-local timestamps back to global movie timeline [s0 .. s1]
+    global_segs: List[dict] = []
+    for s in local_segs:
+        gs = round(min(s1, s0 + float(s["start"])), 3)
+        ge = round(min(s1, max(gs + 0.15, s0 + float(s["end"]))), 3)
+        item = {"start": gs, "end": ge, "text": s["text"]}
+        if s.get("words"):
+            item["words"] = [
+                {"s": round(s0 + float(w["s"]), 2), "e": round(min(s1, s0 + float(w["e"])), 2), "w": w["w"]}
+                for w in s["words"]
+            ]
+        global_segs.append(item)
+
+    cfile.write_text(json.dumps({"segments": global_segs, "lang": det_lang}, ensure_ascii=False), encoding="utf-8")
+    return global_segs, det_lang
 
 
 def parse_srt_file(srt_path: str) -> List[dict]:
@@ -418,7 +575,81 @@ def _plan_natural_recap_subshots(
     return subshots
 
 
-def create_movie_recap(
+def plan_movie_recap_episodes(
+    duration_sec: float,
+    split_mode: str = "single",         # "single" | "auto_yt" | "auto_short" | "by_count" | "by_src_mins"
+    num_episodes: int = 8,
+    src_minutes_per_ep: float = 120.0,
+    target_recap_minutes: float = 4.0,
+) -> List[dict]:
+    """Plan 1..N chronological Recap Episodes for any movie length (from 10 min up to 30+ hours!)."""
+    dur = max(10.0, float(duration_sec))
+    mode = (split_mode or "single").strip().lower()
+    tgt_mins = max(1.0, float(target_recap_minutes))
+
+    if mode == "single":
+        return [{
+            "ep_index": 1,
+            "ep_total": 1,
+            "src_start": 0.0,
+            "src_end": round(dur, 2),
+            "src_duration": round(dur, 2),
+            "target_minutes": tgt_mins,
+        }]
+
+    if mode == "auto_yt":
+        # Ideal YouTube / Facebook Recap pacing: ~112.5 min (~1.875h) source -> ~14 min narrated episode
+        # (15h -> 8 episodes; 20h -> 10-11 episodes; <100m -> 1 episode)
+        ideal_chunk = 112.5 * 60.0
+        n_eps = max(1, int(round(dur / ideal_chunk)))
+        eff_tgt = tgt_mins if tgt_mins >= 6.0 else 14.0
+    elif mode == "auto_short":
+        # Ideal TikTok / Reels / Shorts Series pacing: ~37.5 min source -> ~3.8 min narrated part
+        # (15h -> 24 parts; 2h -> 3 parts)
+        ideal_chunk = 37.5 * 60.0
+        n_eps = max(1, int(round(dur / ideal_chunk)))
+        eff_tgt = tgt_mins if tgt_mins <= 6.0 else 3.8
+    elif mode == "by_src_mins":
+        chunk_s = max(10.0 * 60.0, float(src_minutes_per_ep) * 60.0)
+        raw_n = int(dur // chunk_s)
+        rem = dur - raw_n * chunk_s
+        if raw_n <= 0:
+            n_eps = 1
+        elif rem >= 0.30 * chunk_s:
+            n_eps = raw_n + 1
+        else:
+            n_eps = raw_n
+        eff_tgt = tgt_mins
+    else:  # "by_count"
+        n_eps = max(1, min(120, int(num_episodes)))
+        eff_tgt = tgt_mins
+
+    step = dur / float(n_eps)
+    episodes: List[dict] = []
+    for i in range(n_eps):
+        s0 = round(i * step, 2)
+        s1 = round(dur if (i == n_eps - 1) else ((i + 1) * step), 2)
+        episodes.append({
+            "ep_index": i + 1,
+            "ep_total": n_eps,
+            "src_start": s0,
+            "src_end": s1,
+            "src_duration": round(max(1.0, s1 - s0), 2),
+            "target_minutes": round(eff_tgt, 1),
+        })
+    return episodes
+
+
+def _format_hhmm(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h, rem = divmod(s, 3600)
+    m, sc = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}p"
+    return f"{m}p{sc:02d}s"
+
+
+def create_movie_recap_episode(
     source_or_url: str,
     target_minutes: float = 4.0,
     narrate_lang: str = "vi",
@@ -430,33 +661,97 @@ def create_movie_recap(
     offline_model_key: str = "qwen2.5-3b",
     burn_subs: bool = True,
     use_gpu: bool = True,
+    ep_index: int = 1,
+    ep_total: int = 1,
+    src_start: Optional[float] = None,
+    src_end: Optional[float] = None,
+    series_dir: Optional[str] = None,
+    gen_seo_post: bool = True,
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, List[dict]]:
-    """Create a complete narrated Movie Recap video `<Title> - recap.mp4` using smooth 1.0x real-time montage cuts."""
+    """Create a complete narrated Movie Recap video (Single Movie OR Episode `ep_index/ep_total` of a 5h-30h Series)
+    with `series_memory.json` character/story continuity, `1.0x` real-time cinema montage, and `.post.txt` SEO pack."""
     local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
     src_p = Path(local_v).resolve()
     info = media.probe(str(src_p))
     W, H = info["width"], info["height"]
-    dur = float(info["duration"])
-    target_sec = max(30.0, min(dur * 0.85, float(target_minutes) * 60.0))
+    full_dur = float(info["duration"])
 
-    segs, _det = _transcribe_cached(
-        str(src_p), whisper_model=whisper_model, use_gpu=use_gpu, log=log,
-        progress=(lambda f: progress(0.35 * f)) if progress else None,
+    ep_s = max(0.0, float(src_start)) if src_start is not None else 0.0
+    ep_e = min(full_dur, float(src_end)) if src_end is not None else full_dur
+    ep_e = max(ep_s + 5.0, ep_e)
+    ep_span = ep_e - ep_s
+    target_sec = max(20.0, min(ep_span * 0.88, float(target_minutes) * 60.0))
+
+    is_series = int(ep_total) > 1
+    out_folder: Optional[Path] = None
+    mem_path: Optional[Path] = None
+    series_memory: Dict[str, str] = {}
+
+    if is_series:
+        out_folder = Path(series_dir) if series_dir else (src_p.parent / f"{src_p.stem}_RecapSeries")
+        out_folder.mkdir(parents=True, exist_ok=True)
+        mem_path = out_folder / "series_memory.json"
+        if mem_path.is_file():
+            try:
+                series_memory = json.loads(mem_path.read_text(encoding="utf-8"))
+            except Exception:
+                series_memory = {}
+        if log:
+            log(
+                f"📚 [Tập {ep_index}/{ep_total}] Khung phim gốc: {_format_hhmm(ep_s)} → {_format_hhmm(ep_e)} "
+                f"({ep_span/60.0:.1f} phút gốc ➔ ~{target_sec/60.0:.1f} phút review)"
+            )
+
+    segs, _det = _transcribe_slice_cached(
+        str(src_p),
+        start_sec=ep_s,
+        end_sec=ep_e,
+        total_duration=full_dur,
+        whisper_model=whisper_model,
+        use_gpu=use_gpu,
+        log=log,
+        progress=(lambda f: progress(0.32 * f)) if progress else None,
     )
     if not segs:
-        raise RuntimeError("Bộ phim không có phụ đề hoặc lời thoại để AI tóm tắt cốt truyện.")
+        raise RuntimeError(
+            f"Khung giờ {_format_hhmm(ep_s)} → {_format_hhmm(ep_e)} không có phụ đề hoặc lời thoại để AI tóm tắt."
+        )
+
+    # Lock series genre once on Episode 1 via Gemini Decision 1 (10,000 RPD · 0 output tokens!)
+    genre_hint = str(series_memory.get("genre_style") or "")
+    if ai_mode == "gemini" and not genre_hint:
+        try:
+            from . import auth, gemini_hub
+            acc_k = auth.get_account_gemini_key()
+            if acc_k:
+                det_g = gemini_hub.analyze_script_decisions(
+                    segs[:90], raw_api_keys=acc_k, current_style="auto_natural",
+                    allow_role_refinement=False, log=log,
+                )
+                if det_g and det_g != "auto_natural":
+                    genre_hint = det_g
+                    series_memory["genre_style"] = det_g
+        except Exception:
+            pass
 
     lang_obj = config.LANGUAGES.get(narrate_lang, config.LANGUAGES["vi"])
     if log:
-        log(f"🧠 AI đang đọc toàn bộ mạch phim và viết kịch bản Tóm tắt phim (~{target_minutes:.1f} phút)...")
-    chapters = llm_engine.generate_movie_recap_script(
+        ep_tag = f"Tập {ep_index}/{ep_total} " if is_series else ""
+        log(f"🧠 AI đang biên kịch lời bình Tóm tắt phim {ep_tag}(~{target_sec/60.0:.1f} phút · giữ chuẩn tên nhân vật & mạch phim)...")
+
+    chapters, updated_memory = llm_engine.generate_movie_recap_episode_script(
         segments=segs,
-        movie_duration=dur,
+        ep_start_sec=ep_s,
+        ep_end_sec=ep_e,
         target_recap_seconds=target_sec,
         narrate_lang_name=lang_obj.name,
+        ep_index=ep_index,
+        ep_total=ep_total,
+        series_memory=series_memory,
+        genre_hint=genre_hint,
         ai_mode=ai_mode,
         offline_model_key=offline_model_key,
         log=log,
@@ -464,27 +759,49 @@ def create_movie_recap(
     )
     if not chapters:
         raise RuntimeError("AI không sinh được phân đoạn tóm tắt phim.")
+
+    if is_series and out_folder is not None and mem_path is not None:
+        try:
+            mem_path.write_text(json.dumps(updated_memory, ensure_ascii=False, indent=2), encoding="utf-8")
+            (out_folder / f"Tap_{ep_index:02d}_script.json").write_text(
+                json.dumps({"ep_index": ep_index, "ep_total": ep_total, "chapters": chapters}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
     if ai_mode == "gemini":
         try:
             from . import auth, gemini_hub
             chapters = gemini_hub.anchor_recap_chapters_with_embeddings(
-                chapters, segs, dur, auth.get_account_gemini_key(), log=log
+                chapters, segs, ep_e, auth.get_account_gemini_key(), log=log, min_time=ep_s
             )
         except Exception:
             pass
     if progress:
-        progress(0.50)
+        progress(0.48)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="vd_recap_"))
     enc = pipeline._pick_encoder(use_gpu, W, H)
     enc_flags = pipeline._enc_args(enc, 20, W, H, info["fps"])
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
+    v_choice = voice_preset_or_id or "male_deep"
+
+    # Maintain a single persistent Gemini 4 Live WebSocket pool across all beats of the episode when chosen!
+    live_pool = None
+    live_voice_name = "Charon"
+    if v_choice.startswith("gemini_live:"):
+        from . import auth, gemini_hub, gemini_translate
+        live_voice_name = v_choice.split("gemini_live:", 1)[1] or "Charon"
+        g_keys = gemini_translate.parse_api_keys(auth.get_account_gemini_key())
+        if g_keys:
+            live_pool = gemini_hub._LiveVoiceActorPool(g_keys)
 
     try:
         part_files: List[Path] = []
         recap_subs: List[dict] = []
         timeline_cursor = 0.0
-        prev_visual_end = 0.0
+        prev_visual_end = ep_s
 
         for idx, ch in enumerate(chapters):
             if cancelled and cancelled():
@@ -492,21 +809,20 @@ def create_movie_recap(
             if log:
                 log(f"🎬 Đang thu giọng kể & dựng cảnh tốc độ thật 1.0x cho phân đoạn {idx + 1}/{len(chapters)}...")
             nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
-            v_choice = voice_preset_or_id or "male_deep"
-            if v_choice.startswith("gemini_live:"):
-                from . import auth, gemini_hub
-                gv_name = v_choice.split("gemini_live:", 1)[1] or "Charon"
-                gemini_hub.synthesize_gemini_voice_sample(
-                    text=ch["narration"],
-                    raw_api_keys=auth.get_account_gemini_key(),
-                    voice_preset=gv_name,
-                    speech_speed=base_sp,
-                    out_wav_path=str(nar_wav),
-                )
-            else:
-                use_edge_here = v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()
+            synth_ok = False
 
-                if not use_edge_here:
+            if live_pool is not None:
+                try:
+                    from . import gemini_hub
+                    mono_l, _ml = live_pool.speak_mono_44k(ch["narration"], live_voice_name)
+                    if mono_l is not None and mono_l.size >= 100:
+                        mono_l = gemini_hub._apply_speed_pitch_ffmpeg(mono_l, speed=base_sp, pitch_hz=0)
+                        media.save_wav(str(nar_wav), np.vstack([mono_l, mono_l]), SR)
+                        synth_ok = True
+                except Exception:
+                    synth_ok = False
+            elif not (v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()):
+                try:
                     omnivoice_tts.synthesize_preview_wav_omnivoice(
                         preset=v_choice,
                         target_lang=narrate_lang,
@@ -517,19 +833,23 @@ def create_movie_recap(
                         speech_speed=base_sp,
                         log=log or (lambda _m: None),
                     )
-                else:
-                    raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
-                    v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
-                    tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
+                    synth_ok = nar_wav.is_file() and nar_wav.stat().st_size > 200
+                except Exception:
+                    synth_ok = False
+
+            if not synth_ok:
+                raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
+                v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
+                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
 
             nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
             beat_dur = max(1.6, round(len(nar_audio) / float(SR) + 0.28, 3))
             ch["spoken_duration"] = round(beat_dur, 2)
 
-            sst = float(ch["scene_start"])
-            sen = min(dur, max(sst + 2.5, float(ch["scene_end"])))
+            sst = max(ep_s, float(ch["scene_start"]))
+            sen = min(ep_e, max(sst + 2.5, float(ch["scene_end"])))
             subshots = _plan_natural_recap_subshots(
-                str(src_p), sst, sen, beat_dur, dur, segs, min_allowed_start=prev_visual_end
+                str(src_p), sst, sen, beat_dur, ep_e, segs, min_allowed_start=max(ep_s, prev_visual_end)
             )
             prev_visual_end = max(prev_visual_end, subshots[-1][0] + subshots[-1][1])
 
@@ -598,7 +918,7 @@ def create_movie_recap(
             timeline_cursor += beat_dur
 
             if progress:
-                progress(0.50 + 0.42 * ((idx + 1) / len(chapters)))
+                progress(0.48 + 0.44 * ((idx + 1) / len(chapters)))
 
         concat_txt = tmp_dir / "concat.txt"
         concat_txt.write_text(
@@ -612,7 +932,13 @@ def create_movie_recap(
             cwd=str(tmp_dir), check=True, creationflags=flags,
         )
 
-        out_recap = src_p.with_name(f"{title} - recap.mp4")
+        safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", title).strip() or src_p.stem
+        if is_series and out_folder is not None:
+            width_digits = max(2, len(str(ep_total)))
+            out_recap = out_folder / f"{safe_stem} - Review Tap {ep_index:0{width_digits}d}.mp4"
+        else:
+            out_recap = src_p.with_name(f"{safe_stem} - recap.mp4")
+
         if burn_subs and recap_subs:
             cfg_s = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
             (tmp_dir / "recap.ass").write_text(
@@ -630,9 +956,39 @@ def create_movie_recap(
         else:
             shutil.copy2(merged_mp4, out_recap)
 
+        # Auto-generate ready-to-upload SEO Post Pack (.post.txt) using High-Quota Gemini 3.5 Flash Lite / Gemma 4!
+        if gen_seo_post:
+            try:
+                nar_full_txt = "\n".join(ch["narration"] for ch in chapters)
+                ep_title_seed = (
+                    f"{title} - Tập {ep_index}/{ep_total}" if is_series else f"{title} - Review Tóm Tắt Phim"
+                )
+                meta = llm_engine.generate_post_metadata(
+                    base_title=ep_title_seed,
+                    script_text=nar_full_txt,
+                    target_lang=narrate_lang,
+                    ai_mode=ai_mode,
+                    offline_model_key=offline_model_key,
+                    log=log,
+                )
+                post_file = out_recap.with_suffix(".post.txt")
+                post_body = (
+                    f"🎬 TIÊU ĐỀ ĐỀ XUẤT:\n{meta.get('title', ep_title_seed)}\n\n"
+                    f"📝 MÔ TẢ ĐĂNG KÊNH (YouTube / Facebook / TikTok):\n{meta.get('description', '')}\n\n"
+                    f"📌 TÓM TẮT NỘI DUNG TẬP:\n{meta.get('summary', '')}\n\n"
+                    f"🏷 HASHTAG:\n{meta.get('hashtags', '')}\n"
+                )
+                post_file.write_text(post_body, encoding="utf-8")
+                if log:
+                    log(f"📝 Đã tạo kèm gói Tiêu đề + Mô tả + Hashtag đăng kênh: {post_file.name}")
+            except Exception as seo_err:
+                if log:
+                    log(f"ℹ Bỏ qua tạo tệp SEO .post.txt ({seo_err})")
+
         try:
             from . import social_hub
-            social_hub.register_library_item(str(out_recap), title=f"{title} - recap", source_url=str(src_p), kind="recap")
+            reg_title = out_recap.stem
+            social_hub.register_library_item(str(out_recap), title=reg_title, source_url=str(src_p), kind="recap")
         except Exception:
             pass
 
@@ -640,7 +996,47 @@ def create_movie_recap(
             progress(1.0)
         return str(out_recap), chapters
     finally:
+        if live_pool is not None:
+            live_pool.close_all()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def create_movie_recap(
+    source_or_url: str,
+    target_minutes: float = 4.0,
+    narrate_lang: str = "vi",
+    tts_engine_name: str = "omnivoice",
+    voice_preset_or_id: str = "male_deep",
+    speech_speed: float = 1.0,
+    whisper_model: str = "medium",
+    ai_mode: str = "gemini",
+    offline_model_key: str = "qwen2.5-3b",
+    burn_subs: bool = True,
+    use_gpu: bool = True,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, List[dict]]:
+    """Create a complete single-video narrated Movie Recap `<Title> - recap.mp4`."""
+    return create_movie_recap_episode(
+        source_or_url=source_or_url,
+        target_minutes=target_minutes,
+        narrate_lang=narrate_lang,
+        tts_engine_name=tts_engine_name,
+        voice_preset_or_id=voice_preset_or_id,
+        speech_speed=speech_speed,
+        whisper_model=whisper_model,
+        ai_mode=ai_mode,
+        offline_model_key=offline_model_key,
+        burn_subs=burn_subs,
+        use_gpu=use_gpu,
+        ep_index=1,
+        ep_total=1,
+        gen_seo_post=False,
+        log=log,
+        progress=progress,
+        cancelled=cancelled,
+    )
 
 
 # =============================================================================

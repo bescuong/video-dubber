@@ -31,7 +31,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "3.9.1"
+EMBEDDED_APP_VERSION = "4.0.0"
 
 
 def _boot_hotpatch_if_newer():

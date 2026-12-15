@@ -14,7 +14,7 @@ import tempfile
 import time
 import webbrowser
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
@@ -58,6 +58,7 @@ from . import (
     ui_theme,
     downloader,
     llm_engine,
+    media,
     omnivoice_tts,
     reup,
     social_hub,
@@ -1406,6 +1407,10 @@ class ContentStudioTab(QWidget):
             self.lbl_rc_badge.setStyleSheet(
                 f"background:{t['accent_tint']}; color:{t['accent_tint_text']}; border:1px solid {t['accent_tint_border']}; border-radius:8px; padding:6px 12px; font-size:12px; font-weight:600;"
             )
+        if hasattr(self, "lbl_rc_plan"):
+            self.lbl_rc_plan.setStyleSheet(
+                f"color:{t['text_secondary']}; font-size:12px; font-weight:600; border:none; background:transparent; padding:2px 4px;"
+            )
         if hasattr(self, "btn_rc_go"):
             self.btn_rc_go.setStyleSheet(ui_theme.btn_primary_css(mode, font_px=13, pad="0 20px"))
 
@@ -1431,7 +1436,7 @@ class ContentStudioTab(QWidget):
 
         cards = [
             (1, "✂️", "Cắt Clip Ngắn Viral", "AI tự chọn đoạn cao trào từ video dài, gắn phụ đề Karaoke & đóng khung dọc 9:16 cho Shorts, Reels, TikTok."),
-            (2, "🎞", "Tóm Tắt Phim AI (1.0x)", "AI đọc mạch phim, viết lời bình cuốn hút theo số phút đặt trước và cắt ghép cảnh tốc độ thật 1.0x mượt mà."),
+            (2, "🎞", "Tóm Tắt Phim & Chia Tập AI", "Tóm tắt phim lẻ hoặc tự động chia Phim dài 5h–30h thành Series nhiều tập nối mạch, khóa tên nhân vật & dựng cảnh thật 1.0x."),
             (3, "📝", "Sửa Video Bằng Chữ", "Hiện lời thoại thành danh sách câu: bỏ tích câu nào là cắt câu đó, tự động loại khoảng im lặng & từ thừa."),
             (4, "🎵", "Tách Giọng · Nhạc · SFX", "Mô hình BandIt v2 AI tách thành 3 tệp độc lập: Lời nói sạch, Nhạc nền và Tiếng động hiệu ứng SFX."),
             (5, "🖼", "Tách Ảnh Khung Hình GPU", "Trích xuất hàng loạt ảnh nét cao theo mỗi vài giây, tự động lúc chuyển cảnh hoặc tạo ảnh lưới tổng hợp."),
@@ -1675,36 +1680,85 @@ class ContentStudioTab(QWidget):
             preset=f"Sub: {sub_m} · {'Khung 9:16' if r916 else 'Khung gốc'}",
         )
 
-    # ---- 3B: Movie Recap (Clean Unclipped Layout + Speed Control + 1.0x Montage Badge) ----
+    # ---- 3B: Movie Recap & Long-Movie Multi-Episode Series (5h-30h -> Episode Queue + Series Memory + 1.0x Montage) ----
     def _build_recap_ui(self) -> QWidget:
         w = QFrame()
         w.setObjectName("StudioCard")
         v = QVBoxLayout(w)
         v.setContentsMargins(18, 16, 18, 16)
-        v.setSpacing(10)
+        v.setSpacing(9)
 
-        self.lbl_rc_badge = QLabel("✨ Dựng cảnh tốc độ thật 1.0x chống tua nhanh chóng mặt  ·  Tự động chọn phân cảnh sáng rõ khớp từng câu kể")
+        self.lbl_rc_badge = QLabel(
+            "✨ Dựng cảnh tốc độ thật 1.0x chống chóng mặt  ·  📚 Hỗ trợ Phim dài 5h–30h tự chia nhiều Tập nối mạch & khóa tên nhân vật"
+        )
         v.addWidget(self.lbl_rc_badge)
 
         r_file = QHBoxLayout()
         self.ed_rc_src = QLineEdit()
         self.ed_rc_src.setMinimumHeight(38)
-        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv) trên máy tính hoặc dán liên kết phim trực tuyến...")
+        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv — kể cả phim gộp dài 10–25 tiếng) hoặc dán liên kết trực tuyến...")
+        self.ed_rc_src.textChanged.connect(self._update_recap_plan_preview)
         b_pick = QPushButton("📂 Chọn phim...")
         b_pick.setMinimumHeight(38)
-        b_pick.clicked.connect(lambda: self._pick_file_into(self.ed_rc_src))
+        b_pick.clicked.connect(lambda: (self._pick_file_into(self.ed_rc_src), self._update_recap_plan_preview()))
         r_file.addWidget(QLabel("Tệp phim:"))
         r_file.addWidget(self.ed_rc_src, 1)
         r_file.addWidget(b_pick)
         v.addLayout(r_file)
 
+        # Row 2: Series Episode Splitting Mode + SEO Post & Karaoke Sub toggles
+        r_series = QHBoxLayout()
+        self.cb_rc_split_mode = QComboBox()
+        self.cb_rc_split_mode.setMinimumHeight(36)
+        self.cb_rc_split_mode.addItem("🎬 Làm 1 Video Tóm Tắt Gọn (Phim lẻ)", "single")
+        self.cb_rc_split_mode.addItem("📚 Tự động Series YouTube / FB (~2h phim gốc ➔ ~14 phút/tập)", "auto_yt")
+        self.cb_rc_split_mode.addItem("📱 Tự động Series TikTok / Reels (~38p phim gốc ➔ ~3.8 phút/phần)", "auto_short")
+        self.cb_rc_split_mode.addItem("🔢 Chia theo Số Tập cố định (VD: 8 tập, 12 tập...)", "by_count")
+        self.cb_rc_split_mode.addItem("⏱ Chia theo Phút phim gốc mỗi tập (VD: 120 phút/tập)", "by_src_mins")
+        self.cb_rc_split_mode.currentIndexChanged.connect(self._on_recap_split_mode_changed)
+
+        self.lbl_rc_ep_cnt = QLabel("Số tập:")
+        self.sp_rc_ep_count = QSpinBox()
+        self.sp_rc_ep_count.setMinimumHeight(36)
+        self.sp_rc_ep_count.setRange(2, 120)
+        self.sp_rc_ep_count.setSuffix(" tập")
+        self.sp_rc_ep_count.setValue(8)
+        self.sp_rc_ep_count.valueChanged.connect(self._update_recap_plan_preview)
+
+        self.lbl_rc_src_m = QLabel("Mỗi tập cắt:")
+        self.sp_rc_src_mins = QSpinBox()
+        self.sp_rc_src_mins.setMinimumHeight(36)
+        self.sp_rc_src_mins.setRange(15, 360)
+        self.sp_rc_src_mins.setSingleStep(15)
+        self.sp_rc_src_mins.setSuffix(" phút gốc")
+        self.sp_rc_src_mins.setValue(120)
+        self.sp_rc_src_mins.valueChanged.connect(self._update_recap_plan_preview)
+
+        self.chk_rc_burn = QCheckBox("🎤 Phụ đề Karaoke")
+        self.chk_rc_burn.setChecked(True)
+        self.chk_rc_seo = QCheckBox("📝 Kèm Tiêu đề & Hashtag (.post.txt)")
+        self.chk_rc_seo.setChecked(True)
+        self.chk_rc_seo.setToolTip("Tự động viết kèm tệp .post.txt gồm Tiêu đề thu hút, Mô tả, Tóm tắt ý chính & Hashtag cho từng tập")
+
+        r_series.addWidget(QLabel("Chế độ tập:"))
+        r_series.addWidget(self.cb_rc_split_mode, 1)
+        r_series.addWidget(self.lbl_rc_ep_cnt)
+        r_series.addWidget(self.sp_rc_ep_count)
+        r_series.addWidget(self.lbl_rc_src_m)
+        r_series.addWidget(self.sp_rc_src_mins)
+        r_series.addSpacing(6)
+        r_series.addWidget(self.chk_rc_burn)
+        r_series.addWidget(self.chk_rc_seo)
+        v.addLayout(r_series)
+
         r_opts = QHBoxLayout()
         self.sp_rc_min = QDoubleSpinBox()
         self.sp_rc_min.setMinimumHeight(38)
-        self.sp_rc_min.setRange(1.0, 30.0)
+        self.sp_rc_min.setRange(1.0, 25.0)
         self.sp_rc_min.setSingleStep(0.5)
-        self.sp_rc_min.setSuffix(" phút")
+        self.sp_rc_min.setSuffix(" phút/tập")
         self.sp_rc_min.setValue(4.0)
+        self.sp_rc_min.valueChanged.connect(self._update_recap_plan_preview)
 
         self.cb_rc_lang = QComboBox()
         self.cb_rc_lang.setMinimumHeight(38)
@@ -1724,14 +1778,14 @@ class ContentStudioTab(QWidget):
         self.sp_rc_speed.setValue(1.00)
         self.sp_rc_speed.setToolTip("Điều chỉnh tốc độ giọng đọc thuyết minh (0.85x chậm rãi · 1.00x chuẩn · 1.15x nhanh gọn)")
 
-        self.btn_rc_go = QPushButton("🎬 Tạo Video Tóm Tắt Phim")
+        self.btn_rc_go = QPushButton("🎬 Đẩy Vào Hàng Chờ Tạo Review")
         self.btn_rc_go.setMinimumHeight(40)
-        self.btn_rc_go.setMinimumWidth(205)
+        self.btn_rc_go.setMinimumWidth(220)
         self.btn_rc_go.setCursor(Qt.PointingHandCursor)
         self.btn_rc_go.clicked.connect(self._recap_run)
         b_go = self.btn_rc_go
 
-        r_opts.addWidget(QLabel("Độ dài:"))
+        r_opts.addWidget(QLabel("Độ dài xuất:"))
         r_opts.addWidget(self.sp_rc_min)
         r_opts.addSpacing(6)
         r_opts.addWidget(QLabel("Ngôn ngữ:"))
@@ -1746,11 +1800,98 @@ class ContentStudioTab(QWidget):
         r_opts.addWidget(b_go)
         v.addLayout(r_opts)
 
+        self.lbl_rc_plan = QLabel(
+            "💡 Chọn tệp phim để xem dự tính chia tập tự động. Với phim gộp dài 5h–30h, hãy chọn '📚 Tự động Series YouTube / FB' hoặc '📱 Series TikTok / Reels'."
+        )
+        self.lbl_rc_plan.setWordWrap(True)
+        v.addWidget(self.lbl_rc_plan)
+
         self.txt_rc_story = QPlainTextEdit()
         self.txt_rc_story.setReadOnly(True)
-        self.txt_rc_story.setPlaceholderText("Kịch bản tóm tắt từng phân đoạn kèm mốc cảnh tốc độ thật 1.0x sẽ hiển thị tại đây...")
+        self.txt_rc_story.setPlaceholderText(
+            "Lịch chia tập Series & kịch bản tóm tắt từng phân đoạn kèm mốc cảnh tốc độ thật 1.0x sẽ hiển thị tại đây..."
+        )
         v.addWidget(self.txt_rc_story, 1)
+
+        self._rc_probed_cache: Dict[str, float] = {}
+        self._on_recap_split_mode_changed()
         return w
+
+    def _on_recap_split_mode_changed(self):
+        mode = self.cb_rc_split_mode.currentData() or "single"
+        is_cnt = mode == "by_count"
+        is_srcm = mode == "by_src_mins"
+        self.lbl_rc_ep_cnt.setVisible(is_cnt)
+        self.sp_rc_ep_count.setVisible(is_cnt)
+        self.lbl_rc_src_m.setVisible(is_srcm)
+        self.sp_rc_src_mins.setVisible(is_srcm)
+
+        # Smart recommended output minutes per episode when switching presets
+        self.sp_rc_min.blockSignals(True)
+        if mode == "auto_yt":
+            self.sp_rc_min.setValue(14.0)
+        elif mode == "auto_short":
+            self.sp_rc_min.setValue(3.8)
+        elif mode == "by_count" and self.sp_rc_min.value() < 6.0:
+            self.sp_rc_min.setValue(12.0)
+        elif mode == "by_src_mins" and self.sp_rc_min.value() < 6.0:
+            self.sp_rc_min.setValue(12.0)
+        elif mode == "single" and self.sp_rc_min.value() >= 13.5:
+            self.sp_rc_min.setValue(4.5)
+        self.sp_rc_min.blockSignals(False)
+        self._update_recap_plan_preview()
+
+    def _probe_recap_duration_fast(self, src: str) -> Optional[float]:
+        if not src or src.startswith(("http://", "https://")) or not os.path.isfile(src):
+            return None
+        if src in self._rc_probed_cache:
+            return self._rc_probed_cache[src]
+        try:
+            info = media.probe(src)
+            d = float(info.get("duration") or 0.0)
+            if d > 1.0:
+                self._rc_probed_cache[src] = d
+                return d
+        except Exception:
+            pass
+        return None
+
+    def _update_recap_plan_preview(self):
+        if not hasattr(self, "lbl_rc_plan"):
+            return
+        src = self.ed_rc_src.text().strip()
+        mode = self.cb_rc_split_mode.currentData() or "single"
+        dur = self._probe_recap_duration_fast(src)
+        if dur is None:
+            if mode == "single":
+                self.lbl_rc_plan.setText("🎬 Chế độ 1 Video Tóm Tắt Gọn: Phù hợp phim lẻ dưới 2.5 tiếng.")
+            else:
+                self.lbl_rc_plan.setText(
+                    "📚 Chế độ Chia Tập Series: Tự động cắt phim dài thành từng Tập đẩy vào 🎞 Hàng Chờ, khóa Sổ tay nhân vật & nối mạch Cliffhanger liên tập."
+                )
+            return
+
+        plans = content_tools.plan_movie_recap_episodes(
+            duration_sec=dur,
+            split_mode=mode,
+            num_episodes=int(self.sp_rc_ep_count.value()),
+            src_minutes_per_ep=float(self.sp_rc_src_mins.value()),
+            target_recap_minutes=float(self.sp_rc_min.value()),
+        )
+        n_eps = len(plans)
+        tot_str = content_tools._format_hhmm(dur)
+        if n_eps <= 1:
+            tip = " (💡 Phim khá dài — khuyên chọn '📚 Tự động Series YouTube / FB' để chia nhiều tập chi tiết hơn!)" if dur >= 7200 else ""
+            self.lbl_rc_plan.setText(
+                f"📊 Phim gốc dài {tot_str} ➔ Xuất 1 video tóm tắt (~{plans[0]['target_minutes']:.1f} phút){tip}"
+            )
+        else:
+            avg_src = content_tools._format_hhmm(plans[0]["src_duration"])
+            tot_out = sum(p["target_minutes"] for p in plans)
+            self.lbl_rc_plan.setText(
+                f"📊 Phim gốc dài {tot_str} ➔ Tự chia thành {n_eps} Tập (~{avg_src} gốc/tập ➔ xuất ~{plans[0]['target_minutes']:.1f} phút/tập · "
+                f"tổng ~{tot_out:.0f} phút thành phẩm) · Tự lưu Sổ tay nhân vật & đẩy {n_eps} tác vụ vào 🎞 Hàng Chờ!"
+            )
 
     def _populate_recap_voices(self):
         self.cb_rc_voice.clear()
@@ -1773,7 +1914,154 @@ class ContentStudioTab(QWidget):
         lang = self.cb_rc_lang.currentData() or "vi"
         v_id = self.cb_rc_voice.currentData() or "male_deep"
         sp_val = float(self.sp_rc_speed.value())
+        s_mode = self.cb_rc_split_mode.currentData() or "single"
+        ep_cnt = int(self.sp_rc_ep_count.value())
+        src_m = float(self.sp_rc_src_mins.value())
+        want_burn = bool(self.chk_rc_burn.isChecked())
+        want_seo = bool(self.chk_rc_seo.isChecked())
         eng = "omnivoice" if omnivoice_tts.is_omnivoice_available() else "edge"
+
+        dur = self._probe_recap_duration_fast(src)
+        plans = (
+            content_tools.plan_movie_recap_episodes(
+                duration_sec=dur,
+                split_mode=s_mode,
+                num_episodes=ep_cnt,
+                src_minutes_per_ep=src_m,
+                target_recap_minutes=mins,
+            )
+            if dur is not None
+            else None
+        )
+
+        # Case A: Local Multi-Episode Series -> Enqueue each Episode 1..N into Central Encoder Queue!
+        if plans is not None and len(plans) > 1:
+            src_p = Path(src).resolve()
+            series_folder = str(src_p.parent / f"{src_p.stem}_RecapSeries")
+            n_eps = len(plans)
+
+            plan_lines = [
+                f"📚 ĐÃ LÊN LỊCH SERIES REVIEW PHIM DÀI ({n_eps} TẬP) VÀO TAB '🎞 HÀNG CHỜ':",
+                f"📂 Thư mục xuất Series & Sổ tay nhân vật: {series_folder}",
+                "",
+            ]
+            for ep in plans:
+                ep_i = int(ep["ep_index"])
+                s0 = float(ep["src_start"])
+                s1 = float(ep["src_end"])
+                t_m = float(ep["target_minutes"])
+                rng_lbl = f"{content_tools._format_hhmm(s0)} → {content_tools._format_hhmm(s1)}"
+                plan_lines.append(f"  • Tập {ep_i:02d}/{n_eps:02d}: Khung phim gốc [{rng_lbl}] ➔ Xuất ~{t_m:.1f} phút")
+
+                def _make_ep_runner(_ep_i=ep_i, _s0=s0, _s1=s1, _tm=t_m):
+                    return lambda log, progress, cancelled: content_tools.create_movie_recap_episode(
+                        src,
+                        target_minutes=_tm,
+                        narrate_lang=lang,
+                        tts_engine_name=eng,
+                        voice_preset_or_id=v_id,
+                        speech_speed=sp_val,
+                        ai_mode=ai_m,
+                        offline_model_key=off_k,
+                        burn_subs=want_burn,
+                        ep_index=_ep_i,
+                        ep_total=n_eps,
+                        src_start=_s0,
+                        src_end=_s1,
+                        series_dir=series_folder,
+                        gen_seo_post=want_seo,
+                        log=log,
+                        progress=progress,
+                        cancelled=cancelled,
+                    )
+
+                def _make_ep_done(_ep_i=ep_i):
+                    def _cb(res):
+                        out_p, chs = res
+                        ep_txt = f"\n\n━━━ ✅ HOÀN TẤT TẬP {_ep_i:02d}/{n_eps:02d}: {Path(out_p).name} ━━━\n" + "\n".join(
+                            f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s · {c.get('spoken_duration', 0):.1f}s]  {c['narration']}"
+                            for c in chs
+                        )
+                        self.txt_rc_story.appendPlainText(ep_txt)
+                        if _ep_i == n_eps:
+                            _open_file_or_folder(out_p)
+                    return _cb
+
+                ep_title = f"[Tập {ep_i:02d}/{n_eps:02d}] Review: {src_p.name}"
+                ep_preset = f"Gốc {rng_lbl} ➔ ~{t_m:.1f}p · {lang.upper()} · {sp_val:.2f}x"
+                self._run_bg(
+                    _make_ep_runner(),
+                    _make_ep_done(),
+                    title=ep_title,
+                    category="📚 Review Phim Dài (Series)",
+                    source=src,
+                    preset=ep_preset,
+                )
+
+            plan_lines.append("")
+            plan_lines.append("💡 Bạn có thể chuyển sang tab '🎞 Hàng Chờ' để theo dõi, Tạm dừng (0% CPU/GPU) hoặc Tiếp tục từng tập bất cứ lúc nào!")
+            self.txt_rc_story.setPlainText("\n".join(plan_lines))
+            self.lbl_status.setText(f"📚 Đã đẩy trọn bộ {n_eps} Tập Review Phim vào 🎞 Hàng Chờ!")
+            return
+
+        # Case B: Single-Movie Recap (or Online Link that resolves at runtime)
+        def _single_or_url_runner(log, progress, cancelled):
+            local_v, _t = content_tools.resolve_input_media(src, log=log, cancelled=cancelled)
+            if s_mode != "single":
+                d_info = media.probe(local_v)
+                url_plans = content_tools.plan_movie_recap_episodes(
+                    duration_sec=float(d_info["duration"]),
+                    split_mode=s_mode,
+                    num_episodes=ep_cnt,
+                    src_minutes_per_ep=src_m,
+                    target_recap_minutes=mins,
+                )
+                if len(url_plans) > 1:
+                    s_dir = str(Path(local_v).resolve().parent / f"{Path(local_v).stem}_RecapSeries")
+                    last_out, all_chs = "", []
+                    for idx_u, ep_u in enumerate(url_plans):
+                        p_base = idx_u / float(len(url_plans))
+                        p_span = 1.0 / float(len(url_plans))
+                        last_out, chs_u = content_tools.create_movie_recap_episode(
+                            local_v,
+                            target_minutes=float(ep_u["target_minutes"]),
+                            narrate_lang=lang,
+                            tts_engine_name=eng,
+                            voice_preset_or_id=v_id,
+                            speech_speed=sp_val,
+                            ai_mode=ai_m,
+                            offline_model_key=off_k,
+                            burn_subs=want_burn,
+                            ep_index=int(ep_u["ep_index"]),
+                            ep_total=len(url_plans),
+                            src_start=float(ep_u["src_start"]),
+                            src_end=float(ep_u["src_end"]),
+                            series_dir=s_dir,
+                            gen_seo_post=want_seo,
+                            log=log,
+                            progress=(lambda f, _b=p_base, _s=p_span: progress(_b + _s * f)) if progress else None,
+                            cancelled=cancelled,
+                        )
+                        all_chs.extend(chs_u)
+                    return last_out, all_chs
+
+            return content_tools.create_movie_recap_episode(
+                local_v,
+                target_minutes=mins,
+                narrate_lang=lang,
+                tts_engine_name=eng,
+                voice_preset_or_id=v_id,
+                speech_speed=sp_val,
+                ai_mode=ai_m,
+                offline_model_key=off_k,
+                burn_subs=want_burn,
+                ep_index=1,
+                ep_total=1,
+                gen_seo_post=want_seo,
+                log=log,
+                progress=progress,
+                cancelled=cancelled,
+            )
 
         def _done(res):
             out_p, chs = res
@@ -1786,11 +2074,7 @@ class ContentStudioTab(QWidget):
 
         src_nm = Path(src).name if os.path.exists(src) else src[:46]
         self._run_bg(
-            lambda log, progress, cancelled: content_tools.create_movie_recap(
-                src, target_minutes=mins, narrate_lang=lang, tts_engine_name=eng,
-                voice_preset_or_id=v_id, speech_speed=sp_val, ai_mode=ai_m, offline_model_key=off_k,
-                log=log, progress=progress, cancelled=cancelled
-            ),
+            _single_or_url_runner,
             _done,
             title=f"Tóm tắt phim {mins:.1f}p: {src_nm}",
             category="🎬 Tóm Tắt Phim AI",

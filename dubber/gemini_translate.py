@@ -354,15 +354,17 @@ def _call_gemini_generate(
     json_mode: bool = True,
     timeout: int = 75,
     inline_images: Optional[List[Tuple[str, bytes]]] = None,
+    max_output_tokens: int = 16384,
 ) -> Tuple[bool, str, str]:
     """Call Gemini REST `generateContent` (Text or Multimodal Vision). Returns `(success, response_text, error_reason)`."""
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{urllib.parse.quote(model_id)}:generateContent"
     )
+    eff_max_toks = 8192 if model_id.lower().startswith("gemma-") else max(4096, int(max_output_tokens))
     gen_cfg: dict = {
         "temperature": 0.2 if inline_images else 0.25,
-        "maxOutputTokens": 8192,
+        "maxOutputTokens": eff_max_toks,
     }
     if json_mode:
         gen_cfg["responseMimeType"] = "application/json"
@@ -543,7 +545,7 @@ def translate_script_with_gemini(
     raw_api_keys: str,
     style_code: str = "auto_natural",
     custom_notes: str = "",
-    chunk_size: int = 135,
+    chunk_size: int = 90,
     log=print,
     progress=None,
     cancelled=None,
@@ -584,12 +586,18 @@ def translate_script_with_gemini(
         sys_p, usr_p = _build_dubbing_prompts(
             sub_items, src_lang_name, tgt_lang_name, style_code, custom_notes, cur_memo
         )
-        ok, raw_out, err = _call_gemini_generate(k_str, mid, sys_p, usr_p, json_mode=True, timeout=85)
+        ok, raw_out, err = _call_gemini_generate(
+            k_str, mid, sys_p, usr_p, json_mode=True, timeout=90, max_output_tokens=16384
+        )
+        if not ok and "maxoutputtokens" in err.lower().replace("_", "") and not mid.lower().startswith("gemma-"):
+            ok, raw_out, err = _call_gemini_generate(
+                k_str, mid, sys_p, usr_p, json_mode=True, timeout=90, max_output_tokens=8192
+            )
         if not ok:
             return False, cur_memo, {}, err
         try:
             memo_new, out_map = _extract_json_payload(raw_out)
-            if len(out_map) < max(1, int(len(sub_items) * 0.85)):
+            if len(out_map) < max(1, int(len(sub_items) * 0.94)):
                 return False, cur_memo, {}, f"Thiếu câu dịch ({len(out_map)}/{len(sub_items)})"
             return True, (memo_new or cur_memo), out_map, ""
         except Exception as pe:
@@ -690,18 +698,39 @@ def translate_script_with_gemini(
         if memo:
             rolling_memo = memo
 
-        # Check if any rare single ID was missed by the LLM and repair cleanly
-        missing_payload = [it for it in batch_payload if it["id"] not in translated_map]
+        # Check if any rare single ID was missed by the LLM and repair cleanly (LLM retry -> Google Free fallback!)
+        missing_payload = [it for it in batch_payload if not (translated_map.get(it["id"]) or "").strip()]
         if missing_payload:
             try:
                 _, repair_map = _translate_batch_items(missing_payload)
                 translated_map.update(repair_map)
             except Exception:
                 pass
+            still_missing = [it for it in batch_payload if not (translated_map.get(it["id"]) or "").strip()]
+            if still_missing:
+                try:
+                    from .config import LANGUAGES
+                    from .translate import translate_google_free
+                    tgt_code = "vi"
+                    for lc, lobj in LANGUAGES.items():
+                        if lobj.name.lower() == tgt_lang_name.lower():
+                            tgt_code = lc
+                            break
+                    g_res = translate_google_free(
+                        [it["src"] for it in still_missing],
+                        src_lang="auto",
+                        tgt_lang=tgt_code,
+                        log=lambda _m: None,
+                    )
+                    for it_m, g_txt in zip(still_missing, g_res):
+                        if (g_txt or "").strip():
+                            translated_map[it_m["id"]] = g_txt.strip()
+                except Exception:
+                    pass
 
         for it in batch_payload:
             idx = it["id"]
-            final_translations[idx] = translated_map.get(idx, it["src"]).strip()
+            final_translations[idx] = (translated_map.get(idx) or it["src"]).strip()
 
         if progress:
             progress(min(1.0, end_i / total))

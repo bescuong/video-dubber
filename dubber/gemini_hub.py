@@ -478,20 +478,24 @@ def anchor_recap_chapters_with_embeddings(
     movie_duration: float,
     raw_api_keys: str,
     log: Optional[Callable[[str], None]] = None,
+    min_time: float = 0.0,
 ) -> List[dict]:
     """Use `Gemini Embedding 2` (cross-lingual semantic vectors!) to snap each Movie Recap chapter
     closer to the actual dialogue window matching its narration, while preserving chronological flow."""
-    if not chapters or len(segments) < 8 or not raw_api_keys:
+    if not chapters or len(segments) < 6 or not raw_api_keys:
         return chapters
 
-    # Group movie transcript into ~18-second semantic scene windows
+    ep_span = max(30.0, float(movie_duration) - float(min_time))
+    win_span = max(20.0, ep_span / 185.0)
+
+    # Group episode transcript into ~180 semantic scene windows
     windows: List[Tuple[float, float, str]] = []
     cur_txts: List[str] = []
     w_start = float(segments[0]["start"])
     w_end = float(segments[0]["end"])
     for s in segments:
         st, en = float(s["start"]), float(s["end"])
-        if cur_txts and (en - w_start > 22.0):
+        if cur_txts and (en - w_start > win_span):
             windows.append((w_start, w_end, " ".join(cur_txts)))
             cur_txts = [str(s.get("text") or "")]
             w_start, w_end = st, en
@@ -501,7 +505,7 @@ def anchor_recap_chapters_with_embeddings(
     if cur_txts:
         windows.append((w_start, w_end, " ".join(cur_txts)))
 
-    if len(windows) < 4 or len(windows) > 260:
+    if len(windows) < 3 or len(windows) > 320:
         return chapters
 
     combined_inputs = [ch["narration"] for ch in chapters] + [w[2] for w in windows]
@@ -514,14 +518,14 @@ def anchor_recap_chapters_with_embeddings(
     win_vecs = vecs[n_ch:]
     sim_mat = ch_vecs @ win_vecs.T  # (n_ch, n_win) cosine similarity (cross-lingual!)
 
-    last_t = 0.0
+    last_t = float(min_time)
     adjusted = 0
     for idx, ch in enumerate(chapters):
         orig_s = float(ch["scene_start"])
         orig_e = float(ch["scene_end"])
         span = max(6.0, orig_e - orig_s)
-        # Search within a chronological neighborhood (+/- 12% of movie duration) after `last_t`
-        radius = max(25.0, movie_duration * 0.12)
+        # Search within a chronological neighborhood (+/- 12% of episode span) after `last_t`
+        radius = max(25.0, ep_span * 0.12)
         lo_t = max(last_t, orig_s - radius)
         hi_t = min(movie_duration - 2.0, orig_e + radius)
 

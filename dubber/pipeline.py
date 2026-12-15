@@ -347,16 +347,46 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         p(1.0)
         cb.check()
 
-        # 2. Speech recognition (Whisper)
+        # 2. Speech recognition (Whisper + Dual-Source Zero-Drop Gap Recovery!)
         ts = time.time()
         p = cb.stage(STAGE_ASR)
         wav16 = wd / "asr16k.wav"
         media.run(["ffmpeg", "-v", "error", "-y", "-i", str(asr_src), "-ac", "1", "-ar", "16000", str(wav16)])
-        from .transcribe import transcribe
+        orig16 = wav16
+        if str(Path(asr_src).resolve()) != str(Path(video).resolve()):
+            orig16 = wd / "orig16k.wav"
+            if not orig16.exists():
+                try:
+                    media.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-ac", "1", "-ar", "16000", str(orig16)])
+                except Exception:
+                    orig16 = wav16
+
+        from .transcribe import transcribe, recover_missed_speech_gaps
         lang = None if settings.source_lang == "auto" else LANGUAGES.get(settings.source_lang, LANGUAGES["en"]).whisper_code
         segs, detected = transcribe(
             wav16, settings.whisper_model, lang, settings.use_gpu, cb.log, p, info["duration"]
         )
+        # If separated vocals lost all speech (heavy BGM/SFX attenuation), retry directly on raw movie audio!
+        if not segs and orig16 != wav16 and orig16.exists():
+            cb.log("🛡 Rãnh tách giọng quá nhỏ — tự động quét trực tiếp rãnh âm thanh gốc của phim...")
+            segs, detected = transcribe(
+                orig16, settings.whisper_model, lang, settings.use_gpu, cb.log, p, info["duration"]
+            )
+        elif segs and info["duration"] >= 3.0:
+            try:
+                segs = recover_missed_speech_gaps(
+                    segs,
+                    vocals_wav16k_path=wav16,
+                    orig_wav16k_path=orig16,
+                    model_name=settings.whisper_model,
+                    language=lang or detected,
+                    use_gpu=settings.use_gpu,
+                    total_duration=info["duration"],
+                    log=cb.log,
+                )
+            except Exception as rec_err:
+                cb.log(f"ℹ Bỏ qua bước quét bù khoảng trống ({rec_err})")
+
         cb.log(f"Nhận dạng được {len(segs)} câu thoại")
         stage_times.append(f"Whisper {time.time() - ts:.1f}s")
         cb.check()
@@ -374,6 +404,17 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
             from . import neural_casting
             from .gender import analyze_speakers
             y16 = media.load_audio(wav16, 16000, 1)[0]
+            if orig16 != wav16 and orig16.exists():
+                try:
+                    y16_orig = media.load_audio(orig16, 16000, 1)[0]
+                    n_min = min(len(y16), len(y16_orig))
+                    # Reinforce any UVR/Demucs-muted vocal frames with gentle original speech signal for CAM++ voiceprints
+                    quiet_mask = np.abs(y16[:n_min]) < 0.004
+                    if np.any(quiet_mask):
+                        y16 = y16.copy()
+                        y16[:n_min] = np.where(quiet_mask, y16[:n_min] + 0.55 * y16_orig[:n_min], y16[:n_min])
+                except Exception:
+                    pass
             p(0.18)
             dmode = getattr(settings, "diarization_mode", "auto_multi") or "auto_multi"
             if dmode == "auto_multi":
@@ -512,7 +553,8 @@ def analyze(video, settings: Settings, cb: Callbacks = None):
         )
 
     for s, t in zip(segs, translations):
-        s["translation"] = t
+        clean_t = (t or "").strip()
+        s["translation"] = clean_t if clean_t else (s.get("text") or "").strip()
     stage_times.append(f"Dịch {time.time() - ts:.1f}s")
     cb.check()
 
@@ -1037,6 +1079,8 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         from .tts import synthesize_track
 
         for s in segments:
+            if not (s.get("translation") or "").strip() and (s.get("text") or "").strip():
+                s["translation"] = str(s["text"]).strip()
             s["voice"] = resolve_voice_for_segment(s, settings)
 
         tts_eng = getattr(settings, "tts_engine", "omnivoice") or "omnivoice"

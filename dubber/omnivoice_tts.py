@@ -675,9 +675,9 @@ def synthesize_track_omnivoice(
     os.makedirs(cache_dir, exist_ok=True)
     active_pairs = [
         (idx, s) for idx, s in enumerate(segments)
-        if sanitize_tts_text(s.get("translation", ""))
+        if sanitize_tts_text(s.get("translation") or s.get("text") or "")
     ]
-    n_total = int((total_duration + 1.5) * SR)
+    n_total = int((total_duration + 2.5) * SR)
     if not active_pairs:
         return np.zeros(n_total, np.float32), []
 
@@ -807,7 +807,7 @@ def synthesize_track_omnivoice(
                 progress(0.12 + 0.83 * min(1.0, done_count / max(1, n_segs)))
 
         def _resolve_seg_meta(i: int, s: dict):
-            txt = sanitize_tts_text(s["translation"])
+            txt = sanitize_tts_text(s.get("translation") or s.get("text") or "")
             spk, eff_s = _effective_spk_and_seg(s)
             if global_prompt is not None:
                 spk_key = "GLOBAL_FILE"
@@ -886,13 +886,21 @@ def synthesize_track_omnivoice(
                 )
                 raw_24k = np.asarray(raw_list[0], dtype=np.float32).reshape(-1)
                 y_44k = _trim_silence(_resample_to_sr(raw_24k, sr_out, SR))
-                if len(y_44k) > 0:
-                    save_wav(it["cache_p"], y_44k[None, :], SR)
+                if len(y_44k) < 80:
+                    raise RuntimeError("OmniVoice trả về mẫu âm quá ngắn")
+                save_wav(it["cache_p"], y_44k[None, :], SR)
                 audios[idx] = y_44k
                 governor.record_step(1, float(it.get("est_dur", 2.0)), _time.perf_counter() - t_s)
             except Exception as e:
-                log(f"  ⚠ OmniVoice bỏ qua câu {idx + 1} ('{it['txt'][:40]}') do lỗi: {e}")
-                audios[idx] = np.zeros(0, np.float32)
+                from .tts import _synth_one_edge_f32
+                v_fb = segs[idx].get("voice") or "vi-VN-HoaiMyNeural"
+                fb_y = _synth_one_edge_f32(it["txt"], voice_spec=v_fb, speech_speed=base_sp)
+                if len(fb_y) >= 80:
+                    log(f"  🛡 Câu {idx + 1} được cứu tự động bằng Edge Neural TTS (OmniVoice gặp lỗi: {e})")
+                    audios[idx] = fb_y
+                else:
+                    log(f"  ⚠ OmniVoice bỏ qua câu {idx + 1} ('{it['txt'][:40]}') do lỗi: {e}")
+                    audios[idx] = np.zeros(0, np.float32)
             _bump_prog(1)
 
         # Sort each speaker's sentences by duration so batched sentences have near-zero padding waste,
@@ -948,7 +956,16 @@ def synthesize_track_omnivoice(
                     for x in chunk:
                         _synth_single_item(x)
 
-        final_audios = [a if a is not None else np.zeros(0, np.float32) for a in audios]
+        final_audios = []
+        for k_idx, a in enumerate(audios):
+            if a is not None and len(a) >= 80:
+                final_audios.append(a)
+            else:
+                from .tts import _synth_one_edge_f32
+                s_fb = segs[k_idx]
+                txt_fb = s_fb.get("translation") or s_fb.get("text") or ""
+                v_fb = s_fb.get("voice") or "vi-VN-HoaiMyNeural"
+                final_audios.append(_synth_one_edge_f32(txt_fb, voice_spec=v_fb, speech_speed=base_sp))
         if int(pitch_hz or 0) != 0:
             final_audios = [apply_pitch_shift(a, int(pitch_hz)) if len(a) > 0 else a for a in final_audios]
         track, info = place_audios_on_track(segs, final_audios, speeds, total_duration, min_gap_ms=min_gap_ms)

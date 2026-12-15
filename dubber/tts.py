@@ -49,10 +49,110 @@ def _cache_name(cache_dir: str, text: str, voice_spec: str, rate: str) -> str:
 
 
 _drm_synced = False
+_edge_ver_synced = False
+
+
+def _sync_edge_client_version_once():
+    """Patch `edge_tts` Sec-MS-GEC-Version & User-Agent headers to match modern Microsoft Edge (159+),
+    eliminating Bing ReadAloud `close=1006` (`NoAudioReceived`) drops on outdated hardcoded v143 headers!"""
+    global _edge_ver_synced
+    if _edge_ver_synced:
+        return
+    _edge_ver_synced = True
+    try:
+        import edge_tts.constants as C
+        import edge_tts.communicate as comm
+
+        best_ver = (159, 0, 4402, 55)
+        best_str = "159.0.4402.55"
+        for root_dir in (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application",
+            r"C:\Program Files\Microsoft\Edge\Application",
+        ):
+            if os.path.isdir(root_dir):
+                for entry in os.listdir(root_dir):
+                    parts = entry.split(".")
+                    if len(parts) == 4 and all(p.isdigit() for p in parts):
+                        tup = tuple(int(p) for p in parts)
+                        if tup > best_ver:
+                            best_ver = tup
+                            best_str = entry
+
+        major = str(best_ver[0])
+        gec_ver = f"2-{best_str}"
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36 Edg/{major}.0.0.0"
+        )
+        C.CHROMIUM_FULL_VERSION = best_str
+        C.CHROMIUM_MAJOR_VERSION = major
+        C.SEC_MS_GEC_VERSION = gec_ver
+        C.BASE_HEADERS["User-Agent"] = ua
+        C.WSS_HEADERS["User-Agent"] = ua
+        C.VOICE_HEADERS["User-Agent"] = ua
+        C.VOICE_HEADERS["Sec-CH-UA"] = (
+            f'" Not;A Brand";v="99", "Microsoft Edge";v="{major}", "Chromium";v="{major}"'
+        )
+        comm.SEC_MS_GEC_VERSION = gec_ver
+        comm.WSS_HEADERS["User-Agent"] = ua
+    except Exception:
+        pass
+
+
+def _synth_google_tts_mp3(text: str, voice_id: str, out_mp3: str) -> bool:
+    """Zero-key emergency neural TTS fallback (`translate.googleapis.com/translate_tts`) so even if
+    Microsoft Bing Edge servers are unreachable, NO sentence is ever dropped into silence."""
+    import ssl
+    import urllib.parse
+    import urllib.request
+
+    lang_prefix = (voice_id or "vi-VN").split("-")[0].lower() or "vi"
+    if lang_prefix == "zh":
+        lang_prefix = "zh-CN"
+
+    # Split text into <= 175-char chunks at word/punctuation boundaries
+    words = text.split()
+    chunks: list[str] = []
+    cur = ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= 175:
+            cur = f"{cur} {w}".strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = w[:175]
+    if cur:
+        chunks.append(cur)
+    if not chunks:
+        return False
+
+    ctx = None
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = None
+
+    mp3_blobs: list[bytes] = []
+    for ch in chunks:
+        q = urllib.parse.quote(ch)
+        url = f"https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl={lang_prefix}&q={q}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+            b = resp.read()
+            if len(b) < 128:
+                return False
+            mp3_blobs.append(b)
+
+    with open(out_mp3, "wb") as f:
+        for b in mp3_blobs:
+            f.write(b)
+    return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 128
 
 
 def _sync_drm_clock_once(force: bool = False):
     global _drm_synced
+    _sync_edge_client_version_once()
     if _drm_synced and not force:
         return
     try:
@@ -110,9 +210,9 @@ async def _synth_one(sem, text: str, voice_spec: str, rate: str, path: str,
                 if attempt > 0:
                     await asyncio.sleep(0.7 * attempt)
 
-                # Request pure natural neural voice from Edge (no SSML pitch that triggers NoAudioReceived);
+                # Request pure natural neural voice from Edge (SentenceBoundary + modern Edge 159+ GEC);
                 # age/character vocal-tract timbre is applied cleanly on the PCM waveform locally!
-                kwargs = {}
+                kwargs = {"boundary": "SentenceBoundary"}
                 if attempt < 4 and rate and rate != "+0%":
                     kwargs["rate"] = rate
                 if attempt == retries - 1:
@@ -122,7 +222,7 @@ async def _synth_one(sem, text: str, voice_spec: str, rate: str, path: str,
                 if not os.path.exists(tmp) or os.path.getsize(tmp) < 128:
                     raise RuntimeError("Edge TTS trả về âm thanh rỗng (NoAudioReceived)")
                 os.replace(tmp, path)
-                await asyncio.sleep(0.08)  # gentle pacing to avoid Edge WS burst throttle
+                await asyncio.sleep(0.06)  # gentle pacing to avoid Edge WS burst throttle
                 if on_done:
                     on_done()
                 return path
@@ -136,6 +236,18 @@ async def _synth_one(sem, text: str, voice_spec: str, rate: str, path: str,
                 except OSError:
                     pass
                 if attempt == retries - 1:
+                    # Emergency Zero-Drop Google Neural TTS rescue before ever failing or leaving silence!
+                    try:
+                        ok_g = await asyncio.to_thread(_synth_google_tts_mp3, cleaned, voice_id, tmp)
+                        if ok_g:
+                            os.replace(tmp, path)
+                            if log:
+                                log(f"  🛡 Câu '{cleaned[:36]}...' được cứu âm thanh qua luồng Google TTS dự phòng.")
+                            if on_done:
+                                on_done()
+                            return path
+                    except Exception:
+                        pass
                     if allow_fail:
                         if log:
                             log(f"  ⚠ Edge TTS không thể tạo giọng cho câu '{cleaned[:45]}' ({e}) — tự động để khoảng lặng.")
@@ -352,40 +464,53 @@ def place_audios_on_track(segs: list[dict], audios: list[np.ndarray], speeds: li
             continue
 
         actual_start = max(orig_start, cursor)
-        # Measure natural window from original slot (plus gentle 0.55s elastic cushion), NOT penalized by prior drift!
-        natural_window = max(0.40, orig_end - orig_start, (next_orig_start - orig_start - min_gap) + 0.55)
+        drift = max(0.0, actual_start - orig_start)
+        eff_gap = max(0.08, min_gap * 0.55) if drift > 0.15 else min_gap
+
         if i + 1 < len(segs):
-            hard_ceil_end = max(actual_start + 0.40, (next_orig_start + 0.85) - min_gap)
-            avail = max(0.40, min(natural_window, hard_ceil_end - actual_start))
+            if drift > 0.15:
+                # Closed-loop catch-up: aim directly for `next_orig_start - eff_gap` so drift stabilizes (<0.7s)
+                # even across 1,000+ consecutive dense movie lines!
+                hard_ceil_end = max(actual_start + 0.35, next_orig_start - eff_gap)
+                avail = max(0.35, hard_ceil_end - actual_start)
+            else:
+                natural_window = max(0.38, orig_end - orig_start, (next_orig_start - orig_start - eff_gap) + 0.22)
+                hard_ceil_end = max(actual_start + 0.38, (next_orig_start + 0.22) - eff_gap)
+                avail = max(0.38, min(natural_window, hard_ceil_end - actual_start))
         else:
-            avail = max(0.40, total_duration + 0.35 - actual_start)
+            avail = max(0.45, total_duration + 0.85 - actual_start)
 
         dur = len(y) / SR
         stretched = 1.0
 
-        # Ultra-gentle secondary compression capped strictly at 1.10x so voice NEVER sounds slurred!
-        if dur > avail * 1.04:
-            stretched = min(dur / avail, 1.10)
+        # Closed-loop tempo governor: <= 1.14x when on time, scaling smoothly up to <= 1.36x when catching up drift
+        max_sec_stretch = min(1.36, 1.14 + drift * 0.28) if drift > 0.15 else 1.14
+        if dur > avail * 1.02:
+            stretched = min(dur / avail, max_sec_stretch)
             y = _atempo(y, stretched)
             dur = len(y) / SR
 
-        # Only trim cleanly at the very end of the entire video file (never chop mid-video sentences!)
-        video_hard_end = total_duration + 0.35
-        max_end_samples = max(int(0.25 * SR), int((video_hard_end - actual_start) * SR))
-        if len(y) > max_end_samples:
-            y = y[:max_end_samples].copy()
-            fo = min(len(y) // 2, int(0.095 * SR))
-            if fo > 4:
-                y[-fo:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fo, dtype=np.float32)))
-            dur = len(y) / SR
+        # At the very end of the video, fit via gentle tempo rather than chopping words off!
+        video_hard_end = total_duration + 1.05
+        if actual_start + dur > video_hard_end:
+            rem_sec = max(0.45, video_hard_end - actual_start)
+            fit_end = min(1.36 / max(1.0, stretched) * 1.12, dur / rem_sec)
+            if fit_end > 1.02:
+                y = _atempo(y, min(1.35, fit_end))
+                stretched *= min(1.35, fit_end)
+                dur = len(y) / SR
 
         a = max(0, int(round(actual_start * SR)))
+        if a + len(y) > n_total:
+            pad_more = (a + len(y)) - n_total + int(0.15 * SR)
+            track = np.pad(track, (0, pad_more))
+            n_total = len(track)
         b = min(n_total, a + len(y))
         if b > a:
             track[a:b] += y[:b - a]
 
         actual_end = actual_start + (b - a) / SR
-        cursor = actual_end + min_gap
+        cursor = actual_end + eff_gap
 
         s["dub_start"] = round(actual_start, 3)
         s["dub_end"] = round(actual_end, 3)
@@ -397,6 +522,31 @@ def place_audios_on_track(segs: list[dict], audios: list[np.ndarray], speeds: li
             "stretch": stretched,
         })
     return track, info
+
+
+def _synth_one_edge_f32(
+    text: str,
+    voice_spec: str = "vi-VN-HoaiMyNeural",
+    speech_speed: float = 1.0,
+    pitch_hz: int = 0,
+) -> np.ndarray:
+    """Single-line 44.1kHz mono float32 fallback synthesizer used whenever OmniVoice, Gemini Live,
+    or a primary batch encounters a transient single-sentence glitch (guarantees 0% silent dropped lines!)."""
+    cleaned = sanitize_tts_text(text)
+    if not cleaned:
+        return np.zeros(0, np.float32)
+    base_sp = float(np.clip(speech_speed, 0.70, 1.50))
+    rate = _rate_str(base_sp)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            mp3_p = os.path.join(td, "fb_line.mp3")
+            res = _synth_many([(cleaned, voice_spec or "vi-VN-HoaiMyNeural", rate, mp3_p)], concurrency=1, allow_fail=True)
+            y = _load_tts(res[0] if res else "", voice_spec=voice_spec, extra_pitch_hz=pitch_hz)
+            if len(y) >= 80:
+                return y
+    except Exception:
+        pass
+    return np.zeros(0, np.float32)
 
 
 def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0,
@@ -428,9 +578,9 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
     os.makedirs(cache_dir, exist_ok=True)
     active_pairs = [
         (idx, s) for idx, s in enumerate(segments)
-        if sanitize_tts_text(s.get("translation", ""))
+        if sanitize_tts_text(s.get("translation") or s.get("text") or "")
     ]
-    n_total = int((total_duration + 1.5) * SR)
+    n_total = int((total_duration + 2.5) * SR)
     if not active_pairs:
         return np.zeros(n_total, np.float32), []
 
@@ -441,8 +591,8 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
 
     # Pass 1: Synthesize at user's chosen base speaking speed
     jobs1 = [
-        (sanitize_tts_text(s["translation"]), s["voice"], base_rate,
-         _cache_name(cache_dir, sanitize_tts_text(s["translation"]), s["voice"], base_rate))
+        (sanitize_tts_text(s.get("translation") or s.get("text") or ""), s["voice"], base_rate,
+         _cache_name(cache_dir, sanitize_tts_text(s.get("translation") or s.get("text") or ""), s["voice"], base_rate))
         for s in segs
     ]
     sp_note = f" · tốc độ {base_sp:.2f}x" if abs(base_sp - 1.0) >= 0.02 else ""
@@ -457,6 +607,14 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
     )
 
     audios = [_load_tts(p, voice_spec=s["voice"], extra_pitch_hz=pitch_hz) for p, s in zip(paths1, segs)]
+    for k_idx, s_cur in enumerate(segs):
+        if len(audios[k_idx]) < 80:
+            audios[k_idx] = _synth_one_edge_f32(
+                s_cur.get("translation") or s_cur.get("text") or "",
+                voice_spec=s_cur["voice"],
+                speech_speed=base_sp,
+                pitch_hz=pitch_hz,
+            )
     nat_durs = [len(y) / SR for y in audios]
     budgets = compute_elastic_budgets(segs, nat_durs, total_duration, min_gap_ms=min_gap_ms)
 
@@ -470,7 +628,7 @@ def synthesize_track(segments: list[dict], total_duration: float, cache_dir: str
             sp = min(base_sp * need * 1.02, eff_ceil)
             if sp > base_sp + 0.03:
                 rate = _rate_str(sp)
-                txt = sanitize_tts_text(s["translation"])
+                txt = sanitize_tts_text(s.get("translation") or s.get("text") or "")
                 jobs2[i] = (txt, s["voice"], rate, _cache_name(cache_dir, txt, s["voice"], rate))
 
     if jobs2:

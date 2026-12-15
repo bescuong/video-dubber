@@ -473,7 +473,7 @@ def detect_subtitles(video, info, settings, log=print, progress=None, cancelled=
                     cv2.morphologyEx(g_small, cv2.MORPH_BLACKHAT, skip_k),
                 ).astype(np.float32)
 
-                if float(np.percentile(stroke_e, 99.5)) < 14.0:
+                if float(np.max(stroke_e)) < 22.0 and float(np.percentile(stroke_e, 99.8)) < 11.0:
                     prev_thumb = stroke_e
                     skip_streak = 0
                     pending.append((i, "EMPTY", None, w, h, scale))
@@ -660,7 +660,7 @@ def extract_ocr_subtitles(
                 cv2.morphologyEx(g_small, cv2.MORPH_BLACKHAT, skip_k),
             ).astype(np.float32)
 
-            if float(np.percentile(stroke_e, 99.5)) < 14.0:
+            if float(np.max(stroke_e)) < 22.0 and float(np.percentile(stroke_e, 99.8)) < 11.0:
                 boxes = []
                 prev_thumb = stroke_e
                 prev_boxes = []
@@ -755,8 +755,11 @@ def extract_ocr_subtitles(
     samples = _remove_static(samples, W, H, skip_centered=True)
     samples = _temporal_stabilize(samples, W, H)
 
-    # Filter out 1-frame flickers (< 0.20s unless entire video is ultra-short)
-    events = [ev for ev in raw_events if ev["count"] >= 2 or (ev["end"] - ev["start"]) >= 0.25]
+    # Filter out 1-frame noise flickers while preserving crisp short exclamations ("Hả?", "Đi!", "好!")
+    events = [
+        ev for ev in raw_events
+        if ev["count"] >= 2 or (ev["end"] - ev["start"]) >= 0.18 or float(ev.get("sharp", 0.0)) >= 45.0
+    ]
     if not events and raw_events:
         events = raw_events
 
@@ -1180,8 +1183,8 @@ def _normalized_sub_intervals(segments: list[dict], include_orig: bool = False) 
     and strictly prevent any screen overlap."""
     items: list[list] = []
     for s in segments:
-        raw = s.get("translation", "").strip()
-        orig = s.get("text", "").strip()
+        orig = (s.get("text") or "").strip()
+        raw = (s.get("translation") or orig).strip()
         if not raw:
             continue
         st = float(s.get("dub_start", s["start"]))
