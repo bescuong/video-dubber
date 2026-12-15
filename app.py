@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -183,22 +184,6 @@ class SessionVerifyWorker(QThread):
             self.result_sig.emit(ok, msg, self.startup_strict)
         except Exception as e:
             self.result_sig.emit(False, str(e), self.startup_strict)
-
-
-class HwWarmupWorker(QThread):
-    """Background PyTorch CUDA / DirectML / Driver probe started AFTER MainWindow is visible."""
-    done_sig = Signal(object)
-
-    def __init__(self):
-        super().__init__()
-        studio_tabs.keep_qthread_alive(self)
-
-    def run(self):
-        try:
-            prof = hw_profile.get_hw_profile(force_refresh=True)
-            self.done_sig.emit(prof)
-        except Exception:
-            pass
 
 
 class VoicePreviewWorker(QThread):
@@ -1261,6 +1246,7 @@ class BatchTableWidget(QTableWidget):
 class MainWindow(QMainWindow):
     logout_requested = Signal(str)
     ext_url_sig = Signal(str, str)  # emits optional reason message for LoginDialog
+    hw_warmup_sig = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -1301,8 +1287,8 @@ class MainWindow(QMainWindow):
         prof_init = hw_profile.get_fast_ui_profile()
         self._log(f"🖥 Cấu hình tăng tốc: {prof_init.badge_text}")
 
-        # Warm up full PyTorch CUDA / DirectML / NVIDIA Driver verification in background AFTER window shows!
-        self._hw_warmup_w: HwWarmupWorker | None = None
+        # Warm up full PyTorch CUDA / DirectML / NVIDIA Driver verification in daemon thread AFTER window shows!
+        self.hw_warmup_sig.connect(self._on_hw_warmup_done)
         QTimer.singleShot(400, self._start_hw_warmup)
 
         # Live Firebase account heartbeat (every 2.5 minutes) — kicks immediately if disabled on Firebase
@@ -1335,9 +1321,16 @@ class MainWindow(QMainWindow):
     def _start_hw_warmup(self):
         if self._signing_out:
             return
-        self._hw_warmup_w = HwWarmupWorker()
-        self._hw_warmup_w.done_sig.connect(self._on_hw_warmup_done)
-        self._hw_warmup_w.start()
+
+        def _bg_probe():
+            try:
+                prof = hw_profile.get_hw_profile(force_refresh=True)
+                if not self._signing_out:
+                    self.hw_warmup_sig.emit(prof)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_probe, name="VD-HwWarmup", daemon=True).start()
 
     def _on_hw_warmup_done(self, prof):
         if self._signing_out or prof is None:
@@ -3079,6 +3072,8 @@ class MainWindow(QMainWindow):
         return bool(gemini_translate.parse_api_keys(auth.get_account_gemini_key()))
 
     def _check_updates(self, silent: bool = False):
+        if self._signing_out:
+            return
         if self._pending_update_info and self._pending_update_info.get("has_update") and not silent:
             dlg = updater.UpdateDialog(APP_VERSION, self._pending_update_info, self)
             dlg.exec()
