@@ -798,6 +798,7 @@ def synthesize_track_gemini_live(
     segments: List[dict],
     total_duration: float,
     raw_api_keys: str,
+    cache_dir: Optional[str] = None,
     voice_preset: str = "auto_roles",
     max_speedup: float = 1.32,
     min_gap_ms: int = 220,
@@ -808,10 +809,15 @@ def synthesize_track_gemini_live(
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[np.ndarray, List[dict]]:
     """Synthesize full multi-character dubbed audio track via `Gemini 4 Live (Unlimited RPD)` WebSocket pool
-    with 0% CPU/GPU load, automatic 7-age character voice mapping, and elastic anti-overlap timeline placement."""
+    with 0% CPU/GPU load, automatic 7-age character voice mapping, per-line disk cache, and 1-D mono return."""
+    import hashlib
     keys = gemini_translate.parse_api_keys(raw_api_keys)
     if not keys:
         raise RuntimeError("Chưa nhập khóa Gemini API để dùng Giọng Gemini 4 Live AI.")
+
+    c_dir = Path(cache_dir) if cache_dir else None
+    if c_dir is not None:
+        c_dir.mkdir(parents=True, exist_ok=True)
 
     total_samples = max(int(math.ceil(total_duration * SR_OUT)) + SR_OUT * 2, SR_OUT)
     track = np.zeros(total_samples, dtype=np.float32)
@@ -822,6 +828,7 @@ def synthesize_track_gemini_live(
     used_model = ""
     cursor_sec = 0.0
     n_segs = len(segments)
+    cache_hits = 0
 
     log("✨ Gemini 4 Live Neural TTS (Unlimited RPD · 0% tải CPU/GPU): Đang thu âm đa nhân vật...")
     try:
@@ -845,13 +852,32 @@ def synthesize_track_gemini_live(
             else:
                 v_name = voice_preset
 
-            mono, mlbl = pool.speak_mono_44k(txt, v_name)
-            if mlbl and not used_model:
-                used_model = mlbl
-                log(f"  🎙 Đã kết nối luồng giọng trực tiếp: {used_model}")
+            mono: Optional[np.ndarray] = None
+            c_file: Optional[Path] = None
+            if c_dir is not None:
+                h_key = hashlib.md5(f"{v_name}|{txt}".encode("utf-8")).hexdigest()[:16]
+                c_file = c_dir / f"gl_{h_key}.npy"
+                if c_file.is_file():
+                    try:
+                        cached_arr = np.load(str(c_file))
+                        if cached_arr.ndim == 1 and cached_arr.size >= 80:
+                            mono = cached_arr.astype(np.float32)
+                            cache_hits += 1
+                    except Exception:
+                        mono = None
+
+            if mono is None:
+                mono, mlbl = pool.speak_mono_44k(txt, v_name)
+                if mlbl and not used_model:
+                    used_model = mlbl
+                    log(f"  🎙 Đã kết nối luồng giọng trực tiếp: {used_model}")
+                if mono is not None and mono.size >= 80 and c_file is not None:
+                    try:
+                        np.save(str(c_file), mono.astype(np.float32))
+                    except Exception:
+                        pass
 
             if mono is None or mono.size < 80:
-                # Fallback single line to Edge TTS if network blip occurs so video never drops a sentence
                 from . import tts as edge_mod
                 v_edge = s.get("voice") or "vi-VN-HoaiMyNeural"
                 tmp_arr = edge_mod._synth_one_edge_f32(txt, v_edge) if hasattr(edge_mod, "_synth_one_edge_f32") else np.zeros(int(SR_OUT * 0.4), dtype=np.float32)
@@ -893,9 +919,11 @@ def synthesize_track_gemini_live(
     finally:
         pool.close_all()
 
+    if cache_hits:
+        log(f"  ⚡ Kế thừa {cache_hits}/{n_segs} câu đọc Gemini Live đã lưu đệm.")
     target_n = int(math.ceil(max(total_duration, cursor_sec) * SR_OUT))
-    track = np.clip(track[: max(1, min(track.size, target_n))], -0.98, 0.98)
-    return np.vstack([track, track]), tinfo
+    track = np.clip(track[: max(1, min(track.size, target_n))], -0.98, 0.98).astype(np.float32)
+    return track, tinfo
 
 
 def translate_batch_via_live_ws(

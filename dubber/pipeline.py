@@ -629,6 +629,11 @@ def _ensure_separated_stems_for_render(wd: Path, video, info: dict, settings, cb
 
 
 def _mix(dub, wd, info, settings, video, cb):
+    dub = np.asarray(dub, dtype=np.float32)
+    if dub.ndim == 2:
+        dub = dub.mean(axis=0) if dub.shape[0] <= 4 else dub.mean(axis=1)
+    elif dub.ndim > 2:
+        dub = dub.reshape(-1)
     n = len(dub)
     vocals_p, bg_p = wd / "vocals.wav", wd / "background.wav"
     sfx_p = wd / "sfx.wav"
@@ -1058,6 +1063,7 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 segments,
                 info["duration"],
                 raw_api_keys=gem_keys_tts,
+                cache_dir=str(wd / "tts_gemini"),
                 voice_preset=getattr(settings, "gemini_voice_preset", "auto_roles"),
                 max_speedup=settings.max_speedup,
                 min_gap_ms=getattr(settings, "min_gap_ms", 240),
