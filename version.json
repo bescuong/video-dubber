@@ -3,5 +3,5 @@
   "repo": "bescuong/video-dubber",
   "notes": "Bản cập nhật v4.1.1 — Chống Kẹt Khóa Tệp Video 4K/Lớn & Tích Hợp Gỡ Khóa Xóa Tệp Tự Động:\n- Triệt tiêu hoàn toàn lỗi không xóa được tệp video lớn (1GB–8GB 4K) do tiến trình Thumbnail của Windows Explorer (dllhost.exe / mfmp4srcsnk.dll) giữ khóa nhân hệ thống (Filter Oplock): mọi luồng xuất video (Review Phim, Lồng Tiếng, Re-up, Cắt Clip, Sửa Video) nay đều ghi và dịch chuyển header +faststart trên tệp tạm ẩn .vdpart trước khi công bố nguyên tử sang .mp4.\n- Chuẩn hóa tự động các ký tự đặc biệt toàn chiều rộng (｜, ：, ？, ＊...) trên tên tệp video đầu ra để tránh lỗi khóa đường dẫn trên Windows.\n- Nâng cấp trình phát video tích hợp tự động nhả khóa Media Foundation ngay khi đóng, bấm phím Esc hoặc chuyển trình phát ngoài, kèm nút '🗑 Xóa tệp' ngay trên thanh điều khiển.\n- Bổ sung nút '🗑 Mở khóa & Xóa video (phím Delete)' trong Thư Viện Video và nút '🗑' trên từng dòng Hàng Chờ: tự động gỡ khóa tiến trình Thumbnail Windows bị treo và xóa sạch tệp video + phụ đề/.post.txt mà không bao giờ làm đơ giao diện.",
   "hotpatch_url": "https://github.com/bescuong/video-dubber/releases/download/v4.1.1/VideoDubber_HotPatch_v4.1.1.zip",
-  "sha256": ""
+  "sha256": "443b552fe39984d5cdb719997bc5be7ffe9ab95c2b008c389c5d799c1d2a09ec"
 }
