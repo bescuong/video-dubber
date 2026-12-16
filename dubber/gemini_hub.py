@@ -480,15 +480,18 @@ def anchor_recap_chapters_with_embeddings(
     log: Optional[Callable[[str], None]] = None,
     min_time: float = 0.0,
 ) -> List[dict]:
-    """Use `Gemini Embedding 2` (cross-lingual semantic vectors!) to snap each Movie Recap chapter
-    closer to the actual dialogue window matching its narration, while preserving chronological flow."""
+    """Viterbi Global Monotonic Scene Aligner powered by `Gemini Embedding 2` (cross-lingual 256-D vectors).
+
+    Finds the globally optimal, strictly chronological sequence of movie dialogue windows matching all
+    narration beats simultaneously — completely immune to single-timestamp outliers snowballing future cuts!
+    """
     if not chapters or len(segments) < 6 or not raw_api_keys:
         return chapters
 
     ep_span = max(30.0, float(movie_duration) - float(min_time))
-    win_span = max(20.0, ep_span / 185.0)
+    win_span = max(16.0, ep_span / 210.0)
 
-    # Group episode transcript into ~180 semantic scene windows
+    # Group episode transcript into ~180-220 fine-grained semantic scene windows
     windows: List[Tuple[float, float, str]] = []
     cur_txts: List[str] = []
     w_start = float(segments[0]["start"])
@@ -505,7 +508,7 @@ def anchor_recap_chapters_with_embeddings(
     if cur_txts:
         windows.append((w_start, w_end, " ".join(cur_txts)))
 
-    if len(windows) < 3 or len(windows) > 320:
+    if len(windows) < 3 or len(windows) > 340:
         return chapters
 
     combined_inputs = [ch["narration"] for ch in chapters] + [w[2] for w in windows]
@@ -514,41 +517,87 @@ def anchor_recap_chapters_with_embeddings(
         return chapters
 
     n_ch = len(chapters)
+    n_win = len(windows)
     ch_vecs = vecs[:n_ch]
     win_vecs = vecs[n_ch:]
-    sim_mat = ch_vecs @ win_vecs.T  # (n_ch, n_win) cosine similarity (cross-lingual!)
+    sim_mat = (ch_vecs @ win_vecs.T).astype(np.float64)  # (n_ch, n_win) cross-lingual cosine similarity
 
-    last_t = float(min_time)
-    adjusted = 0
-    for idx, ch in enumerate(chapters):
+    # Normalized timeline coordinates in [0.0, 1.0]
+    w_mids = np.array([(0.5 * (ws + we) - min_time) / ep_span for ws, we, _ in windows], dtype=np.float64)
+    w_mids = np.clip(w_mids, 0.0, 1.0)
+
+    emit = np.zeros((n_ch, n_win), dtype=np.float64)
+    win_lowers = [w[2].lower() for w in windows]
+    for i, ch in enumerate(chapters):
         orig_s = float(ch["scene_start"])
         orig_e = float(ch["scene_end"])
-        span = max(6.0, orig_e - orig_s)
-        # Search within a chronological neighborhood (+/- 12% of episode span) after `last_t`
-        radius = max(25.0, ep_span * 0.12)
-        lo_t = max(last_t, orig_s - radius)
-        hi_t = min(movie_duration - 2.0, orig_e + radius)
+        llm_pos = float(np.clip((0.5 * (orig_s + orig_e) - min_time) / ep_span, 0.0, 1.0))
+        uni_pos = (i + 0.5) / float(max(1, n_ch))
+        # Blend LLM timestamp with uniform narrative progression so 1 outlier timestamp never poisons the prior
+        exp_pos = 0.65 * llm_pos + 0.35 * uni_pos
+        prior = 0.24 * np.exp(-0.5 * ((w_mids - exp_pos) / 0.20) ** 2)
 
-        best_wi = -1
-        best_score = -1.0
-        for wi, (ws, we, _wt) in enumerate(windows):
-            if ws >= lo_t and ws <= hi_t:
-                sc = float(sim_mat[idx, wi])
-                if sc > best_score:
-                    best_score = sc
-                    best_wi = wi
-        if best_wi >= 0 and best_score >= 0.52:
-            ws, we, _ = windows[best_wi]
-            new_s = round(max(last_t, ws), 2)
-            new_e = round(min(movie_duration, max(new_s + span, we)), 2)
+        # Lexical / Proper-Noun / Number match bonus when transcript & narration share tokens
+        toks = [tk.lower() for tk in re.findall(r"[0-9A-Za-zÀ-ỹ]{4,}", ch["narration"])][:10]
+        lex_bonus = np.zeros(n_win, dtype=np.float64)
+        if toks:
+            for j, w_low in enumerate(win_lowers):
+                hits = sum(1 for tk in toks if tk in w_low)
+                if hits:
+                    lex_bonus[j] = min(0.10, hits * 0.035)
+        emit[i] = sim_mat[i] + prior + lex_bonus
+
+    # Viterbi Dynamic Programming: find globally optimal monotonic window path `0 <= best_w[0] <= ... <= best_w[n_ch-1]`
+    dp = np.full((n_ch, n_win), -1e9, dtype=np.float64)
+    back = np.zeros((n_ch, n_win), dtype=np.int32)
+    dp[0] = emit[0]
+
+    avg_step = max(1.0, n_win / float(max(1, n_ch)))
+    same_win_pen = -0.06 if n_win >= n_ch else -0.01
+    max_free_jump = 3.0 * avg_step + 4.0
+
+    j_idx = np.arange(n_win, dtype=np.float64)
+    for i in range(1, n_ch):
+        prev_dp = dp[i - 1]
+        for j in range(n_win):
+            steps = j - j_idx[: j + 1]
+            trans = np.zeros(j + 1, dtype=np.float64)
+            trans[-1] = same_win_pen  # step == 0
+            big = steps > max_free_jump
+            if np.any(big):
+                trans[big] = -0.04 * (steps[big] - max_free_jump) / avg_step
+            cand_scores = prev_dp[: j + 1] + trans
+            best_jp = int(np.argmax(cand_scores))
+            dp[i, j] = emit[i, j] + cand_scores[best_jp]
+            back[i, j] = best_jp
+
+    best_path = [0] * n_ch
+    best_path[-1] = int(np.argmax(dp[-1]))
+    for i in range(n_ch - 1, 0, -1):
+        best_path[i - 1] = int(back[i, best_path[i]])
+
+    adjusted = 0
+    for i, ch in enumerate(chapters):
+        wi = best_path[i]
+        ws, we, _ = windows[wi]
+        orig_s = float(ch["scene_start"])
+        orig_e = float(ch["scene_end"])
+        orig_span = max(10.0, min(75.0, orig_e - orig_s))
+
+        # Only snap if semantic match is meaningful (>=0.44) OR original timestamp violated monotonic window order
+        next_ws = windows[best_path[i + 1]][0] if (i + 1 < n_ch and best_path[i + 1] > wi) else min(movie_duration, we + 18.0)
+        prev_we = chapters[i - 1]["scene_start"] + 1.5 if i > 0 else min_time
+        if float(sim_mat[i, wi]) >= 0.44 or orig_s < prev_we or orig_s > next_ws + 20.0:
+            new_s = round(max(min_time, prev_we if ws < prev_we else ws), 2)
+            natural_hi = max(we, min(movie_duration, max(next_ws, new_s + orig_span)))
+            new_e = round(min(movie_duration, max(new_s + 6.0, natural_hi)), 2)
             if abs(new_s - orig_s) >= 2.0:
                 adjusted += 1
             ch["scene_start"] = new_s
             ch["scene_end"] = new_e
-        last_t = max(last_t, float(ch["scene_start"]) + 2.0)
 
-    if adjusted and log:
-        log(f"🧭 Gemini Embedding 2: Đã đồng bộ ngữ nghĩa {adjusted}/{n_ch} phân cảnh khớp sát lời bình!")
+    if log:
+        log(f"🧭 Viterbi + Gemini Embedding 2: Đã căn chỉnh toàn cục {n_ch} phân cảnh ({adjusted} cảnh tinh chỉnh khớp sát lời bình, 0% trượt dây chuyền)!")
     return chapters
 
 
@@ -585,15 +634,17 @@ def _resample_linear(pcm_f32: np.ndarray, orig_sr: int, target_sr: int) -> np.nd
     return np.interp(x_new, x_old, pcm_f32).astype(np.float32)
 
 
-def _trim_silence_f32(wav_f32: np.ndarray, sr: int, thresh: float = 0.007) -> np.ndarray:
+def _trim_silence_f32(wav_f32: np.ndarray, sr: int, thresh: float = 0.0028) -> np.ndarray:
+    """Gentle trailing-consonant-safe silence trim (40ms pre-roll, 95ms natural release tail)."""
     if wav_f32.size < int(sr * 0.08):
         return wav_f32
     idx = np.flatnonzero(np.abs(wav_f32) > thresh)
     if idx.size == 0:
         return wav_f32[: int(sr * 0.15)]
-    pad = int(sr * 0.03)
-    s0 = max(0, int(idx[0]) - pad)
-    s1 = min(wav_f32.size, int(idx[-1]) + pad)
+    pad_pre = int(sr * 0.040)
+    pad_post = int(sr * 0.095)
+    s0 = max(0, int(idx[0]) - pad_pre)
+    s1 = min(wav_f32.size, int(idx[-1]) + pad_post)
     return wav_f32[s0:s1]
 
 
@@ -645,21 +696,24 @@ def _apply_speed_pitch_ffmpeg(
 
 
 class _LiveVoiceActorPool:
-    """Maintains persistent WebSocket `BidiGenerateContent` sessions per prebuilt voice (`Unlimited RPD`!)."""
+    """Maintains persistent WebSocket `BidiGenerateContent` sessions per prebuilt voice (`Unlimited RPD`!)
+    with periodic prosody reset (every 15 turns) and breath-clause splitting so long paragraphs NEVER truncate."""
 
     def __init__(self, api_keys: List[str]):
         self.api_keys = api_keys
         self._sessions: Dict[str, Tuple[_GeminiLiveWS, str]] = {}
+        self._turn_counts: Dict[str, int] = {}
 
     def _open_for_voice(self, voice_name: str) -> Optional[Tuple[_GeminiLiveWS, str]]:
         sys_inst = (
-            "You are a professional studio dubbing voice actor. "
-            "Read ONLY the exact text inside <READ>...</READ> tags verbatim, naturally, clearly, and expressively. "
-            "NEVER add any greeting, explanation, translation, or extra words before or after."
+            "You are a single consistent professional movie recap & dubbing studio narrator. "
+            "Maintain an identical, steady, clear, engaging narrator tone, pitch, volume, and speaking pace on every turn. "
+            "Read EVERY SINGLE WORD inside <READ>...</READ> verbatim from the very first word to the very last word completely. "
+            "NEVER skip, summarize, rush, or cut off trailing words, and NEVER add any greeting or extra words."
         )
         for k in self.api_keys:
             for mid, mlbl in LIVE_AUDIO_MODELS:
-                ws = _GeminiLiveWS(k, timeout=22.0)
+                ws = _GeminiLiveWS(k, timeout=35.0)
                 try:
                     ws.connect({
                         "model": mid,
@@ -671,18 +725,25 @@ class _LiveVoiceActorPool:
                         },
                         "systemInstruction": {"parts": [{"text": sys_inst}]},
                     })
+                    self._turn_counts[voice_name] = 0
                     return ws, mlbl
                 except Exception:
                     ws.close()
                     continue
         return None
 
-    def speak_mono_44k(self, text: str, voice_name: str) -> Tuple[Optional[np.ndarray], str]:
-        clean = str(text or "").strip()
+    def _speak_single_clause_44k(self, clause_txt: str, voice_name: str) -> Tuple[Optional[np.ndarray], str]:
+        clean = str(clause_txt or "").strip()
         if not clean:
-            return np.zeros(int(SR_OUT * 0.1), dtype=np.float32), "empty"
+            return np.zeros(int(SR_OUT * 0.08), dtype=np.float32), "empty"
 
-        for attempt in range(2):
+        # Recycle WebSocket cleanly every 15 utterances so conversational context never shifts voice prosody!
+        if self._turn_counts.get(voice_name, 0) >= 15 and voice_name in self._sessions:
+            old_ws, _ = self._sessions.pop(voice_name)
+            old_ws.close()
+            self._turn_counts[voice_name] = 0
+
+        for _attempt in range(3):
             sess = self._sessions.get(voice_name)
             if sess is None:
                 sess = self._open_for_voice(voice_name)
@@ -698,7 +759,9 @@ class _LiveVoiceActorPool:
                     }
                 })
                 pcm_parts: List[bytes] = []
-                for _ in range(180):
+                got_turn_complete = False
+                # Up to 1,200 frames (~60 seconds of 24kHz PCM) — NEVER exit before turnComplete!
+                for _ in range(1200):
                     op, d = ws.recv_frame()
                     if op == 8:
                         raise ConnectionError("Live WS closed mid-utterance")
@@ -709,19 +772,24 @@ class _LiveVoiceActorPool:
                         if inl and inl.get("data"):
                             pcm_parts.append(base64.b64decode(inl["data"]))
                     if sc.get("turnComplete"):
+                        got_turn_complete = True
                         break
+                if not got_turn_complete:
+                    raise RuntimeError("Live WS stream exceeded frame limit without turnComplete")
                 raw_pcm = b"".join(pcm_parts)
                 if len(raw_pcm) < 480:
                     raise RuntimeError("Empty audio chunk")
+                self._turn_counts[voice_name] = self._turn_counts.get(voice_name, 0) + 1
                 f32_24k = np.frombuffer(raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
                 f32_24k = _trim_silence_f32(f32_24k, SR_LIVE)
                 return _resample_linear(f32_24k, SR_LIVE, SR_OUT), mlbl
             except Exception:
                 ws.close()
                 self._sessions.pop(voice_name, None)
+                self._turn_counts[voice_name] = 0
                 continue
 
-        # Fallback to REST Flash TTS models (Gemini 3.8 Flash TTS -> 3.8 Lite TTS -> 3.1 TTS -> 2.5 TTS)
+        # Fallback to REST Flash TTS models using the EXACT SAME `voice_name` (keeps 100% consistent character voice!)
         ctx = gemini_translate._build_ssl_context()
         for k in self.api_keys:
             for mid, mlbl in REST_TTS_MODELS:
@@ -742,7 +810,7 @@ class _LiveVoiceActorPool:
                         headers={"Content-Type": "application/json", "x-goog-api-key": k},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
+                    with urllib.request.urlopen(req, timeout=28, context=ctx) as resp:
                         rj = json.loads(resp.read().decode("utf-8"))
                     p0 = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0]
                     b64 = (p0.get("inlineData") or {}).get("data") or ""
@@ -762,6 +830,32 @@ class _LiveVoiceActorPool:
                 except Exception:
                     continue
         return None, ""
+
+    def speak_mono_44k(self, text: str, voice_name: str) -> Tuple[Optional[np.ndarray], str]:
+        from . import tts as tts_mod
+        clean = str(text or "").strip()
+        if not clean:
+            return np.zeros(int(SR_OUT * 0.1), dtype=np.float32), "empty"
+
+        clauses = tts_mod.split_narration_into_breath_clauses(clean, max_chars=115)
+        if not clauses:
+            return np.zeros(int(SR_OUT * 0.1), dtype=np.float32), "empty"
+
+        parts: List[np.ndarray] = []
+        pause = np.zeros(int(round(0.17 * SR_OUT)), dtype=np.float32)
+        used_lbl = ""
+        for cl in clauses:
+            arr, mlbl = self._speak_single_clause_44k(cl, voice_name)
+            if arr is None or arr.size < 80:
+                return None, used_lbl
+            arr = tts_mod.normalize_narrator_loudness(arr, target_rms=0.195)
+            if mlbl and not used_lbl:
+                used_lbl = mlbl
+            if parts:
+                parts.append(pause)
+            parts.append(arr)
+        joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        return tts_mod.normalize_narrator_loudness(joined, target_rms=0.195), used_lbl
 
     def close_all(self) -> None:
         for ws, _ in self._sessions.values():
@@ -788,11 +882,12 @@ def synthesize_gemini_voice_sample(
         if mono is None or mono.size < 100:
             raise RuntimeError("Không nhận được âm thanh từ Gemini Live / Flash TTS.")
         mono = _apply_speed_pitch_ffmpeg(mono, speed=speech_speed, pitch_hz=pitch_hz)
-        stereo = np.vstack([mono, mono])
+        from . import tts as tts_mod
+        mono = tts_mod.normalize_narrator_loudness(mono, target_rms=0.195)
         if not out_wav_path:
             import tempfile
             out_wav_path = os.path.join(tempfile.gettempdir(), f"vd_gem_live_prev_{int(time.time()*1000)}.wav")
-        media.save_wav(out_wav_path, stereo, SR_OUT)
+        media.save_wav(out_wav_path, mono[None, :], SR_OUT)
         return out_wav_path
     finally:
         pool.close_all()

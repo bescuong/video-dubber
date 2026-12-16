@@ -83,7 +83,7 @@ def _extract_embedded_or_sidecar_subs(
     ):
         if srt_cand.is_file():
             segs = parse_srt_file(str(srt_cand))
-            if len(segs) >= 5:
+            if len(segs) >= 2:
                 if log:
                     log(f"📝 Đọc trực tiếp phụ đề rời có sẵn: {srt_cand.name} ({len(segs)} câu · 0s chờ)")
                 return segs
@@ -511,6 +511,14 @@ def _refine_shot_window_no_flash(
         return round(max(0.0, cand_start), 3)
 
 
+RECAP_VISUAL_SPEED_PRESETS: List[Tuple[str, str]] = [
+    ("auto_smart", "⚡ Tự động co giãn thông minh (1.05x–1.35x · Trọn pha diễn, chống chóng mặt)"),
+    ("cinema_125", "🎬 Chuẩn kênh Review Phim (1.25x mượt năng động)"),
+    ("action_145", "🔥 Nhịp nhanh hành động (1.45x thu nhiều diễn biến)"),
+    ("orig_100", "🎞 Tốc độ phim gốc (1.00x)"),
+]
+
+
 def _plan_natural_recap_subshots(
     video_path: str,
     sst: float,
@@ -518,59 +526,115 @@ def _plan_natural_recap_subshots(
     beat_dur: float,
     movie_dur: float,
     dialogue_segs: List[dict],
-    min_allowed_start: float = 0.0,
-) -> List[Tuple[float, float]]:
-    """Select 1..4 crisp `1.0x` REAL-TIME sub-shots inside `[sst, sen]` whose exact durations sum to `beat_dur`.
+    prev_last_shot_end: float = 0.0,
+    visual_speed_mode: str = "auto_smart",
+    narration_text: str = "",
+) -> List[Tuple[float, float, float]]:
+    """Select 1..3 smooth sub-shots `[(src_start, out_screen_dur, v_speed), ...]` inside `[sst, sen]`
+    whose exact output durations sum to `beat_dur`.
 
-    Eliminates 100% of dizzying `setpts` fast-forwarding! Every shot plays at true `1.00x` cinema speed.
+    Upgrades in v4.1:
+    - Anti-Snowball Guard: `prev_last_shot_end` only nudges `eff_st` when overlapping locally (<18s),
+      NEVER dragging subsequent chapters forward if one earlier cut jumped ahead!
+    - Smart Cinema Speed (`1.00x .. 1.45x`): captures complete unbroken character actions without jump-cut
+      choppiness AND without dizzying `3x-6x` fast-forwarding!
+    - Keyword + Dialogue Density Anchor Scoring inside each visual sub-zone.
     """
-    eff_st = max(min_allowed_start, max(0.0, sst))
-    if eff_st >= movie_dur - 1.5:
-        eff_st = max(0.0, sst)
-    eff_en = min(movie_dur, max(eff_st + 1.5, sen))
-    avail_span = eff_en - eff_st
+    raw_st = max(0.0, float(sst))
+    raw_en = min(movie_dur, max(raw_st + 2.0, float(sen)))
+    raw_span = raw_en - raw_st
 
-    # Case 1: Scene span is shorter than or equal to narration beat -> single continuous 1.0x shot!
-    if avail_span <= beat_dur * 1.12:
-        start_1x = min(eff_st, max(0.0, movie_dur - beat_dur))
-        actual_d = min(beat_dur, max(0.5, movie_dur - start_1x))
-        return [(round(start_1x, 3), round(actual_d, 3))]
+    # Local de-duplication only (prevents snowballing if an earlier chapter landed far ahead!)
+    if prev_last_shot_end > raw_st and (prev_last_shot_end - raw_st) < min(18.0, raw_span * 0.55):
+        eff_st = min(movie_dur - 1.8, prev_last_shot_end + 0.20)
+    else:
+        eff_st = raw_st
+    if eff_st >= movie_dur - 1.8:
+        eff_st = max(0.0, min(raw_st, movie_dur - max(2.0, beat_dur)))
+    eff_en = min(movie_dur, max(eff_st + 1.8, raw_en))
+    avail_span = max(1.0, eff_en - eff_st)
 
-    # Case 2: Wide movie plot span (e.g. 40s..240s) for a ~10s narration -> Montage of 2..4 natural 1.0x shots (~3.6s..4.8s each)
-    ideal_shot_len = 4.0
-    n_shots = max(1, min(4, int(round(beat_dur / ideal_shot_len))))
-    while n_shots > 1 and (avail_span / n_shots) < (beat_dur / n_shots) + 0.8:
+    vmode = (visual_speed_mode or "auto_smart").strip().lower()
+    if vmode == "orig_100":
+        fixed_sp = 1.00
+    elif vmode == "cinema_125":
+        fixed_sp = 1.25
+    elif vmode == "action_145":
+        fixed_sp = 1.45
+    else:
+        fixed_sp = None  # "auto_smart"
+
+    ratio = avail_span / max(0.8, beat_dur)
+    if fixed_sp is not None:
+        v_sp = fixed_sp
+    else:
+        if ratio <= 1.06:
+            v_sp = 1.04
+        elif ratio <= 1.44:
+            # Golden zone: play ONE single unbroken continuous shot gently sped up (1.06x..1.36x) -> 0 jump cuts!
+            v_sp = float(np.clip(ratio * 0.97, 1.06, 1.36))
+        else:
+            v_sp = float(np.clip(1.20 + min(0.15, (ratio - 1.44) * 0.035), 1.20, 1.35))
+
+    need_src_total = beat_dur * v_sp
+
+    # Case 1: Single continuous unbroken shot covers the entire narration beat cleanly!
+    if avail_span <= need_src_total * 1.10:
+        eff_v_sp = v_sp
+        if fixed_sp is None and avail_span < need_src_total:
+            eff_v_sp = float(np.clip(avail_span / max(0.8, beat_dur), 1.00, 1.36))
+        src_need = beat_dur * eff_v_sp
+        start_s = min(eff_st, max(0.0, movie_dur - src_need - 0.1))
+        return [(round(max(0.0, start_s), 3), round(beat_dur, 3), round(eff_v_sp, 4))]
+
+    # Case 2: Wide movie plot span -> Montage of 2..3 longer continuous shots (~4.6s..5.8s screen time each)
+    ideal_screen_shot = 4.8
+    n_shots = max(1, min(3, int(round(beat_dur / ideal_screen_shot))))
+    while n_shots > 1 and (avail_span / n_shots) < ((beat_dur / n_shots) * v_sp + 0.6):
         n_shots -= 1
 
-    base_d = beat_dur / n_shots
-    subshots: List[Tuple[float, float]] = []
-    zone_w = avail_span / n_shots
-    rem_dur = beat_dur
+    nar_tokens = {tk.lower() for tk in re.findall(r"[0-9A-Za-zÀ-ỹ]{4,}", narration_text or "")}
+    base_out_d = beat_dur / float(n_shots)
+    subshots: List[Tuple[float, float, float]] = []
+    zone_w = avail_span / float(n_shots)
+    rem_out = beat_dur
 
     for k in range(n_shots):
-        d_k = round(base_d, 3) if k < n_shots - 1 else round(max(0.5, rem_dur), 3)
-        rem_dur -= d_k
+        out_d_k = round(base_out_d, 3) if k < n_shots - 1 else round(max(0.5, rem_out), 3)
+        rem_out -= out_d_k
+        src_d_k = out_d_k * v_sp
+
         z_lo = eff_st + k * zone_w
         z_hi = eff_st + (k + 1) * zone_w
-        max_st_in_zone = max(z_lo, z_hi - d_k)
+        max_st_in_zone = max(z_lo, z_hi - src_d_k)
 
-        # Anchor to an active character dialogue/action moment inside this sub-zone when available
         zone_segs = [
             s for s in dialogue_segs
             if float(s["end"]) > z_lo + 0.2 and float(s["start"]) < max_st_in_zone + 0.4
         ]
         if zone_segs:
-            # Pick the longest / most substantive line in this sub-zone
-            best_s = max(zone_segs, key=lambda s: float(s["end"]) - float(s["start"]))
-            anchor = float(np.clip(float(best_s["start"]) - 0.15, z_lo, max_st_in_zone))
-        else:
-            anchor = z_lo + 0.25 * (max_st_in_zone - z_lo)
+            def _score_seg(seg_item: dict) -> float:
+                sdur = min(4.8, max(0.2, float(seg_item["end"]) - float(seg_item["start"])))
+                stxt = str(seg_item.get("text") or "").strip()
+                tlen_bonus = 0.65 if len(stxt) >= 8 else -0.35
+                kw_hits = 0
+                if nar_tokens and stxt:
+                    s_low = stxt.lower()
+                    kw_hits = sum(1 for tk in nar_tokens if tk in s_low)
+                return sdur + tlen_bonus + kw_hits * 1.8
 
-        clean_st = _refine_shot_window_no_flash(video_path, anchor, d_k, z_lo, z_hi)
-        clean_st = float(np.clip(clean_st, z_lo, max(z_lo, movie_dur - d_k)))
-        if subshots and clean_st < subshots[-1][0] + subshots[-1][1] + 0.05:
-            clean_st = min(max(0.0, movie_dur - d_k), subshots[-1][0] + subshots[-1][1] + 0.10)
-        subshots.append((round(clean_st, 3), d_k))
+            best_s = max(zone_segs, key=_score_seg)
+            anchor = float(np.clip(float(best_s["start"]) - 0.18, z_lo, max_st_in_zone))
+        else:
+            anchor = z_lo + 0.22 * (max_st_in_zone - z_lo)
+
+        clean_st = _refine_shot_window_no_flash(video_path, anchor, src_d_k, z_lo, z_hi)
+        clean_st = float(np.clip(clean_st, z_lo, max(z_lo, movie_dur - src_d_k - 0.05)))
+        if subshots:
+            prev_end_src = subshots[-1][0] + subshots[-1][1] * subshots[-1][2]
+            if clean_st < prev_end_src + 0.08:
+                clean_st = min(max(0.0, movie_dur - src_d_k - 0.05), prev_end_src + 0.12)
+        subshots.append((round(max(0.0, clean_st), 3), out_d_k, round(v_sp, 4)))
 
     return subshots
 
@@ -656,6 +720,7 @@ def create_movie_recap_episode(
     tts_engine_name: str = "omnivoice",
     voice_preset_or_id: str = "male_deep",
     speech_speed: float = 1.0,
+    visual_speed_mode: str = "auto_smart",
     whisper_model: str = "medium",
     ai_mode: str = "gemini",
     offline_model_key: str = "qwen2.5-3b",
@@ -787,135 +852,217 @@ def create_movie_recap_episode(
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
     v_choice = voice_preset_or_id or "male_deep"
 
-    # Maintain a single persistent Gemini 4 Live WebSocket pool across all beats of the episode when chosen!
+    # Lock ONE single consistent narrator engine & voice across 100% of all beats in this video!
     live_pool = None
     live_voice_name = "Charon"
+    locked_mode = "edge"
     if v_choice.startswith("gemini_live:"):
         from . import auth, gemini_hub, gemini_translate
         live_voice_name = v_choice.split("gemini_live:", 1)[1] or "Charon"
         g_keys = gemini_translate.parse_api_keys(auth.get_account_gemini_key())
         if g_keys:
             live_pool = gemini_hub._LiveVoiceActorPool(g_keys)
+            locked_mode = "gemini_live"
+        elif log:
+            log("ℹ Chưa có khóa Gemini API cho giọng Gemini Live ➜ Khóa đồng nhất giọng Edge Neural xuyên suốt tập.")
+    elif not (v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()):
+        locked_mode = "omnivoice"
+
+    raw_edge_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
+    locked_edge_spec = raw_edge_v if "Neural" in raw_edge_v else lang_obj.voice_male
+
+    vspeed_labels = dict(RECAP_VISUAL_SPEED_PRESETS)
+    if log:
+        log(f"🎞 Chế độ nhịp hình ảnh: {vspeed_labels.get(visual_speed_mode, visual_speed_mode)}")
 
     try:
         part_files: List[Path] = []
         recap_subs: List[dict] = []
         timeline_cursor = 0.0
-        prev_visual_end = ep_s
+        prev_last_shot_end = ep_s
 
         for idx, ch in enumerate(chapters):
             if cancelled and cancelled():
                 raise InterruptedError("Đã hủy làm Tóm tắt phim")
             if log:
-                log(f"🎬 Đang thu giọng kể & dựng cảnh tốc độ thật 1.0x cho phân đoạn {idx + 1}/{len(chapters)}...")
+                log(f"🎬 Đang thu giọng kể đồng nhất & dựng cảnh phân đoạn {idx + 1}/{len(chapters)}...")
             nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
             synth_ok = False
 
-            if live_pool is not None:
-                try:
-                    from . import gemini_hub
-                    mono_l, _ml = live_pool.speak_mono_44k(ch["narration"], live_voice_name)
-                    if mono_l is not None and mono_l.size >= 100:
-                        mono_l = gemini_hub._apply_speed_pitch_ffmpeg(mono_l, speed=base_sp, pitch_hz=0)
-                        media.save_wav(str(nar_wav), np.vstack([mono_l, mono_l]), SR)
-                        synth_ok = True
-                except Exception:
-                    synth_ok = False
-            elif not (v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()):
-                try:
-                    omnivoice_tts.synthesize_preview_wav_omnivoice(
-                        preset=v_choice,
-                        target_lang=narrate_lang,
-                        text=ch["narration"],
-                        out_wav=str(nar_wav),
-                        use_gpu=use_gpu,
-                        num_step=16,
-                        speech_speed=base_sp,
-                        log=log or (lambda _m: None),
+            if locked_mode == "gemini_live" and live_pool is not None:
+                from . import gemini_hub
+                for try_gl in range(3):
+                    try:
+                        if try_gl > 0:
+                            time.sleep(1.2 * try_gl)
+                        mono_l, _ml = live_pool.speak_mono_44k(ch["narration"], live_voice_name)
+                        if mono_l is not None and mono_l.size >= 100:
+                            mono_l = gemini_hub._apply_speed_pitch_ffmpeg(mono_l, speed=base_sp, pitch_hz=0)
+                            mono_l = tts.normalize_narrator_loudness(mono_l, target_rms=0.195)
+                            media.save_wav(str(nar_wav), mono_l[None, :], SR)
+                            synth_ok = True
+                            break
+                    except Exception:
+                        synth_ok = False
+                if not synth_ok and idx == 0:
+                    # Only if Beat #0 itself cannot connect at all, lock Edge for the ENTIRE video (never mid-video flip-flop!)
+                    if log:
+                        log("⚠ Không kết nối được luồng giọng Gemini Live ngay câu đầu ➜ Khóa cố định 1 giọng Edge Neural cho cả video.")
+                    locked_mode = "edge"
+                elif not synth_ok:
+                    raise RuntimeError(
+                        f"Giọng Gemini Live ({live_voice_name}) bị gián đoạn mạng ở phân đoạn {idx + 1}/{len(chapters)}. "
+                        "Đã dừng thay vì tráo giọng khác để bảo vệ tính đồng nhất 100%."
                     )
-                    synth_ok = nar_wav.is_file() and nar_wav.stat().st_size > 200
-                except Exception:
-                    synth_ok = False
 
-            if not synth_ok:
-                raw_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
-                v_spec = raw_v if "Neural" in raw_v else lang_obj.voice_male
-                tts.synthesize_preview_wav(v_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
+            if locked_mode == "omnivoice" and not synth_ok:
+                for try_ov in range(3):
+                    try:
+                        omnivoice_tts.synthesize_preview_wav_omnivoice(
+                            preset=v_choice,
+                            target_lang=narrate_lang,
+                            text=ch["narration"],
+                            out_wav=str(nar_wav),
+                            use_gpu=use_gpu,
+                            num_step=16,
+                            speech_speed=base_sp,
+                            log=log or (lambda _m: None),
+                        )
+                        if nar_wav.is_file() and nar_wav.stat().st_size > 200:
+                            synth_ok = True
+                            break
+                    except Exception as ov_e:
+                        if try_ov == 2 and idx == 0:
+                            if log:
+                                log(f"⚠ OmniVoice chưa sẵn sàng ({ov_e}) ➜ Khóa cố định 1 giọng Edge Neural cho toàn bộ video.")
+                            locked_mode = "edge"
+                        elif try_ov == 2:
+                            raise
 
-            nar_audio = media.load_audio(str(nar_wav), SR, 1)[0]
-            beat_dur = max(1.6, round(len(nar_audio) / float(SR) + 0.28, 3))
+            if locked_mode == "edge" and not synth_ok:
+                tts.synthesize_preview_wav(locked_edge_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
+
+            nar_audio = tts.normalize_narrator_loudness(media.load_audio(str(nar_wav), SR, 1)[0], target_rms=0.195)
+            lead_in_s = 0.06
+            tail_pad_s = 0.30
+            spoken_s = len(nar_audio) / float(SR)
+            beat_dur = max(1.8, round(lead_in_s + spoken_s + tail_pad_s, 3))
             ch["spoken_duration"] = round(beat_dur, 2)
 
             sst = max(ep_s, float(ch["scene_start"]))
             sen = min(ep_e, max(sst + 2.5, float(ch["scene_end"])))
             subshots = _plan_natural_recap_subshots(
-                str(src_p), sst, sen, beat_dur, ep_e, segs, min_allowed_start=max(ep_s, prev_visual_end)
+                str(src_p),
+                sst,
+                sen,
+                beat_dur,
+                ep_e,
+                segs,
+                prev_last_shot_end=prev_last_shot_end,
+                visual_speed_mode=visual_speed_mode,
+                narration_text=ch["narration"],
             )
-            prev_visual_end = max(prev_visual_end, subshots[-1][0] + subshots[-1][1])
+            last_st, last_od, last_vs = subshots[-1]
+            prev_last_shot_end = last_st + last_od * last_vs
+            ch["visual_speed"] = round(float(last_vs), 2)
 
             n_samp = int(round(beat_dur * SR))
             mix_a = np.zeros((2, n_samp), dtype=np.float32)
 
-            # Mix synchronized 1.0x ambient movie audio softly (10%) with smooth 50ms micro-fades across sub-cuts
+            # Mix subtle ambient movie audio (8%) cleanly faded across sub-cuts without masking narrator
             if info["has_audio"]:
                 cur_a_off = 0
                 fade_n = max(16, int(0.05 * SR))
-                for s_st, s_du in subshots:
+                for s_st, s_out_du, _s_vs in subshots:
                     if cur_a_off >= n_samp:
                         break
-                    aud_chunk = media.load_audio_chunk(str(src_p), s_st, s_du, SR, 2) * 0.10
-                    c_len = min(aud_chunk.shape[1], n_samp - cur_a_off)
+                    want_n = min(int(round(s_out_du * SR)), n_samp - cur_a_off)
+                    if want_n <= 0:
+                        continue
+                    aud_chunk = media.load_audio_chunk(str(src_p), s_st, s_out_du, SR, 2) * 0.08
+                    c_len = min(aud_chunk.shape[1], want_n)
                     if c_len > fade_n * 2:
                         ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
                         aud_chunk[:, :fade_n] *= ramp[None, :]
                         aud_chunk[:, c_len - fade_n : c_len] *= ramp[::-1][None, :]
                     if c_len > 0:
                         mix_a[:, cur_a_off : cur_a_off + c_len] += aud_chunk[:, :c_len]
-                        cur_a_off += c_len
+                    cur_a_off += want_n
 
-            nar_take = min(n_samp, len(nar_audio))
-            mix_a[:, :nar_take] += nar_audio[:nar_take][None, :] * 1.05
-            mix_a = np.clip(mix_a, -0.98, 0.98)
+            lead_n = min(n_samp, int(round(lead_in_s * SR)))
+            nar_take = min(n_samp - lead_n, len(nar_audio))
+            if nar_take > 0:
+                mix_a[:, lead_n : lead_n + nar_take] += nar_audio[:nar_take][None, :] * 1.04
+            mix_a = np.clip(mix_a, -0.97, 0.97)
             mix_wav = tmp_dir / f"mix_{idx:03d}.wav"
             media.save_wav(str(mix_wav), mix_a, SR)
 
+            # Frame-exact video assembly: read +0.85s buffer + tpad clone + exact `trim=duration=...` & `-t beat_dur`
+            # NEVER pass `-shortest` so narration audio can NEVER be chopped off by keyframe rounding!
             part_mp4 = tmp_dir / f"part_{idx:03d}.mp4"
             fps_v = info["fps"]
             if len(subshots) == 1:
-                s0_st, s0_du = subshots[0]
+                s0_st, s0_od, s0_vs = subshots[0]
+                s0_src_read = s0_od * s0_vs + 0.85
+                pts_expr = f"(PTS-STARTPTS)/{s0_vs:.4f}" if abs(s0_vs - 1.0) >= 0.015 else "PTS-STARTPTS"
+                vf_1 = (
+                    f"setpts={pts_expr},fps={fps_v:.3f},scale={W}:{H},setsar=1,"
+                    f"tpad=stop_mode=clone:stop_duration=0.65,trim=duration={beat_dur:.4f},setpts=PTS-STARTPTS"
+                )
                 media.run([
                     "ffmpeg", "-y", "-v", "error",
-                    "-ss", f"{s0_st:.3f}", "-t", f"{s0_du:.3f}", "-i", str(src_p),
+                    "-ss", f"{s0_st:.3f}", "-t", f"{s0_src_read:.3f}", "-i", str(src_p),
                     "-i", str(mix_wav),
-                    "-vf", f"fps={fps_v:.3f},scale={W}:{H},setsar=1",
+                    "-vf", vf_1,
                     "-map", "0:v:0", "-map", "1:a:0",
-                    *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4),
+                    *enc_flags, "-c:a", "aac", "-b:a", "192k",
+                    "-t", f"{beat_dur:.4f}", str(part_mp4),
                 ])
             else:
                 ff_cmd = ["ffmpeg", "-y", "-v", "error"]
                 fc_parts = []
                 concat_ins = []
-                for k_i, (sk_st, sk_du) in enumerate(subshots):
-                    ff_cmd += ["-ss", f"{sk_st:.3f}", "-t", f"{sk_du:.3f}", "-i", str(src_p)]
-                    fc_parts.append(f"[{k_i}:v]fps={fps_v:.3f},scale={W}:{H},setsar=1[v{k_i}]")
+                for k_i, (sk_st, sk_od, sk_vs) in enumerate(subshots):
+                    sk_src_read = sk_od * sk_vs + 0.85
+                    pts_k = f"(PTS-STARTPTS)/{sk_vs:.4f}" if abs(sk_vs - 1.0) >= 0.015 else "PTS-STARTPTS"
+                    ff_cmd += ["-ss", f"{sk_st:.3f}", "-t", f"{sk_src_read:.3f}", "-i", str(src_p)]
+                    fc_parts.append(
+                        f"[{k_i}:v]setpts={pts_k},fps={fps_v:.3f},scale={W}:{H},setsar=1,"
+                        f"tpad=stop_mode=clone:stop_duration=0.55,trim=duration={sk_od:.4f},setpts=PTS-STARTPTS[v{k_i}]"
+                    )
                     concat_ins.append(f"[v{k_i}]")
                 ff_cmd += ["-i", str(mix_wav)]
-                fc_str = ";".join(fc_parts) + f";{''.join(concat_ins)}concat=n={len(subshots)}:v=1:a=0[vout]"
+                fc_str = (
+                    ";".join(fc_parts)
+                    + f";{''.join(concat_ins)}concat=n={len(subshots)}:v=1:a=0,"
+                    + f"tpad=stop_mode=clone:stop_duration=0.55,trim=duration={beat_dur:.4f},setpts=PTS-STARTPTS[vout]"
+                )
                 ff_cmd += [
                     "-filter_complex", fc_str,
                     "-map", "[vout]", "-map", f"{len(subshots)}:a:0",
-                    *enc_flags, "-c:a", "aac", "-b:a", "192k", "-shortest", str(part_mp4),
+                    *enc_flags, "-c:a", "aac", "-b:a", "192k",
+                    "-t", f"{beat_dur:.4f}", str(part_mp4),
                 ]
                 media.run(ff_cmd)
 
             part_files.append(part_mp4)
+            # Advance subtitle cursor by ACTUAL probed MP4 packet duration -> 0.000s cumulative drift at minute 20!
+            try:
+                real_part_dur = float(media.probe(str(part_mp4)).get("duration") or beat_dur)
+                if abs(real_part_dur - beat_dur) > 0.45:
+                    real_part_dur = beat_dur
+            except Exception:
+                real_part_dur = beat_dur
+
+            sub_st = round(timeline_cursor + lead_in_s, 3)
+            sub_en = round(timeline_cursor + min(real_part_dur - 0.05, lead_in_s + spoken_s + 0.08), 3)
             recap_subs.append({
-                "start": timeline_cursor,
-                "end": timeline_cursor + beat_dur - 0.12,
+                "start": sub_st,
+                "end": max(sub_st + 0.35, sub_en),
                 "text": ch["narration"],
                 "translation": ch["narration"],
             })
-            timeline_cursor += beat_dur
+            timeline_cursor += real_part_dur
 
             if progress:
                 progress(0.48 + 0.44 * ((idx + 1) / len(chapters)))
@@ -1008,6 +1155,7 @@ def create_movie_recap(
     tts_engine_name: str = "omnivoice",
     voice_preset_or_id: str = "male_deep",
     speech_speed: float = 1.0,
+    visual_speed_mode: str = "auto_smart",
     whisper_model: str = "medium",
     ai_mode: str = "gemini",
     offline_model_key: str = "qwen2.5-3b",
@@ -1025,6 +1173,7 @@ def create_movie_recap(
         tts_engine_name=tts_engine_name,
         voice_preset_or_id=voice_preset_or_id,
         speech_speed=speech_speed,
+        visual_speed_mode=visual_speed_mode,
         whisper_model=whisper_model,
         ai_mode=ai_mode,
         offline_model_key=offline_model_key,

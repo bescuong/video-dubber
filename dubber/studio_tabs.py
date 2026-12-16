@@ -1689,14 +1689,14 @@ class ContentStudioTab(QWidget):
         v.setSpacing(9)
 
         self.lbl_rc_badge = QLabel(
-            "✨ Dựng cảnh tốc độ thật 1.0x chống chóng mặt  ·  📚 Hỗ trợ Phim dài 5h–30h tự chia nhiều Tập nối mạch & khóa tên nhân vật"
+            "✨ Biên kịch 2 Tầng khóa cứng tên & đại từ  ·  🎙 Khóa 1 giọng đồng nhất 100% không hụt câu  ·  ⚡ Nhịp cảnh thông minh 1.05x–1.45x"
         )
         v.addWidget(self.lbl_rc_badge)
 
         r_file = QHBoxLayout()
         self.ed_rc_src = QLineEdit()
         self.ed_rc_src.setMinimumHeight(38)
-        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv — kể cả phim gộp dài 10–25 tiếng) hoặc dán liên kết trực tuyến...")
+        self.ed_rc_src.setPlaceholderText("Chọn tệp bộ phim (.mp4, .mkv — phim lẻ 2h hoặc phim gộp dài 10–25 tiếng) hoặc dán liên kết trực tuyến...")
         self.ed_rc_src.textChanged.connect(self._update_recap_plan_preview)
         b_pick = QPushButton("📂 Chọn phim...")
         b_pick.setMinimumHeight(38)
@@ -1706,7 +1706,7 @@ class ContentStudioTab(QWidget):
         r_file.addWidget(b_pick)
         v.addLayout(r_file)
 
-        # Row 2: Series Episode Splitting Mode + SEO Post & Karaoke Sub toggles
+        # Row 2: Series Episode Splitting Mode + Smart Visual Speed Mode
         r_series = QHBoxLayout()
         self.cb_rc_split_mode = QComboBox()
         self.cb_rc_split_mode.setMinimumHeight(36)
@@ -1734,21 +1734,26 @@ class ContentStudioTab(QWidget):
         self.sp_rc_src_mins.setValue(120)
         self.sp_rc_src_mins.valueChanged.connect(self._update_recap_plan_preview)
 
-        self.chk_rc_burn = QCheckBox("🎤 Phụ đề Karaoke")
-        self.chk_rc_burn.setChecked(True)
-        self.chk_rc_seo = QCheckBox("📝 Kèm Tiêu đề & Hashtag (.post.txt)")
-        self.chk_rc_seo.setChecked(True)
-        self.chk_rc_seo.setToolTip("Tự động viết kèm tệp .post.txt gồm Tiêu đề thu hút, Mô tả, Tóm tắt ý chính & Hashtag cho từng tập")
+        self.cb_rc_vspeed = QComboBox()
+        self.cb_rc_vspeed.setMinimumHeight(36)
+        for vs_code, vs_lbl in content_tools.RECAP_VISUAL_SPEED_PRESETS:
+            self.cb_rc_vspeed.addItem(vs_lbl, vs_code)
+        self.cb_rc_vspeed.setToolTip(
+            "Điều chỉnh nhịp tốc độ hình ảnh phim gốc:\n"
+            "• Tự động 1.05x–1.35x: Thu trọn vẹn pha diễn/hành động liền mạch mà không bị chóng mặt.\n"
+            "• Chuẩn Review 1.25x / Nhanh 1.45x: Tăng nhịp hình ảnh năng động, bao phủ nhiều cảnh phim hơn.\n"
+            "• Gốc 1.00x: Giữ nguyên tốc độ khung hình gốc."
+        )
 
         r_series.addWidget(QLabel("Chế độ tập:"))
-        r_series.addWidget(self.cb_rc_split_mode, 1)
+        r_series.addWidget(self.cb_rc_split_mode, 3)
         r_series.addWidget(self.lbl_rc_ep_cnt)
         r_series.addWidget(self.sp_rc_ep_count)
         r_series.addWidget(self.lbl_rc_src_m)
         r_series.addWidget(self.sp_rc_src_mins)
-        r_series.addSpacing(6)
-        r_series.addWidget(self.chk_rc_burn)
-        r_series.addWidget(self.chk_rc_seo)
+        r_series.addSpacing(8)
+        r_series.addWidget(QLabel("Nhịp hình:"))
+        r_series.addWidget(self.cb_rc_vspeed, 3)
         v.addLayout(r_series)
 
         r_opts = QHBoxLayout()
@@ -1791,20 +1796,32 @@ class ContentStudioTab(QWidget):
         r_opts.addWidget(QLabel("Ngôn ngữ:"))
         r_opts.addWidget(self.cb_rc_lang)
         r_opts.addSpacing(6)
-        r_opts.addWidget(QLabel("Giọng:"))
+        r_opts.addWidget(QLabel("Giọng kể:"))
         r_opts.addWidget(self.cb_rc_voice, 1)
         r_opts.addSpacing(6)
-        r_opts.addWidget(QLabel("Tốc độ:"))
+        r_opts.addWidget(QLabel("Tốc độ đọc:"))
         r_opts.addWidget(self.sp_rc_speed)
         r_opts.addSpacing(6)
         r_opts.addWidget(b_go)
         v.addLayout(r_opts)
 
+        r_meta = QHBoxLayout()
+        self.chk_rc_burn = QCheckBox("🎤 Phụ đề Karaoke khớp câu đọc 1:1")
+        self.chk_rc_burn.setChecked(True)
+        self.chk_rc_seo = QCheckBox("📝 Kèm Tiêu đề & Hashtag (.post.txt)")
+        self.chk_rc_seo.setChecked(True)
+        self.chk_rc_seo.setToolTip("Tự động viết kèm tệp .post.txt gồm Tiêu đề thu hút, Mô tả, Tóm tắt ý chính & Hashtag cho từng tập")
+
         self.lbl_rc_plan = QLabel(
             "💡 Chọn tệp phim để xem dự tính chia tập tự động. Với phim gộp dài 5h–30h, hãy chọn '📚 Tự động Series YouTube / FB' hoặc '📱 Series TikTok / Reels'."
         )
         self.lbl_rc_plan.setWordWrap(True)
-        v.addWidget(self.lbl_rc_plan)
+        r_meta.addWidget(self.chk_rc_burn)
+        r_meta.addSpacing(8)
+        r_meta.addWidget(self.chk_rc_seo)
+        r_meta.addSpacing(12)
+        r_meta.addWidget(self.lbl_rc_plan, 1)
+        v.addLayout(r_meta)
 
         self.txt_rc_story = QPlainTextEdit()
         self.txt_rc_story.setReadOnly(True)
@@ -1914,6 +1931,13 @@ class ContentStudioTab(QWidget):
         lang = self.cb_rc_lang.currentData() or "vi"
         v_id = self.cb_rc_voice.currentData() or "male_deep"
         sp_val = float(self.sp_rc_speed.value())
+        vs_mode = self.cb_rc_vspeed.currentData() or "auto_smart"
+        vs_short = {
+            "auto_smart": "Hình Auto 1.05–1.35x",
+            "cinema_125": "Hình 1.25x",
+            "action_145": "Hình 1.45x",
+            "orig_100": "Hình 1.0x",
+        }.get(vs_mode, vs_mode)
         s_mode = self.cb_rc_split_mode.currentData() or "single"
         ep_cnt = int(self.sp_rc_ep_count.value())
         src_m = float(self.sp_rc_src_mins.value())
@@ -1961,6 +1985,7 @@ class ContentStudioTab(QWidget):
                         tts_engine_name=eng,
                         voice_preset_or_id=v_id,
                         speech_speed=sp_val,
+                        visual_speed_mode=vs_mode,
                         ai_mode=ai_m,
                         offline_model_key=off_k,
                         burn_subs=want_burn,
@@ -1988,7 +2013,7 @@ class ContentStudioTab(QWidget):
                     return _cb
 
                 ep_title = f"[Tập {ep_i:02d}/{n_eps:02d}] Review: {src_p.name}"
-                ep_preset = f"Gốc {rng_lbl} ➔ ~{t_m:.1f}p · {lang.upper()} · {sp_val:.2f}x"
+                ep_preset = f"Gốc {rng_lbl} ➔ ~{t_m:.1f}p · {lang.upper()} · Đọc {sp_val:.2f}x · {vs_short}"
                 self._run_bg(
                     _make_ep_runner(),
                     _make_ep_done(),
@@ -2029,6 +2054,7 @@ class ContentStudioTab(QWidget):
                             tts_engine_name=eng,
                             voice_preset_or_id=v_id,
                             speech_speed=sp_val,
+                            visual_speed_mode=vs_mode,
                             ai_mode=ai_m,
                             offline_model_key=off_k,
                             burn_subs=want_burn,
@@ -2052,6 +2078,7 @@ class ContentStudioTab(QWidget):
                 tts_engine_name=eng,
                 voice_preset_or_id=v_id,
                 speech_speed=sp_val,
+                visual_speed_mode=vs_mode,
                 ai_mode=ai_m,
                 offline_model_key=off_k,
                 burn_subs=want_burn,
@@ -2066,7 +2093,7 @@ class ContentStudioTab(QWidget):
         def _done(res):
             out_p, chs = res
             story = "\n\n".join(
-                f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s · {c.get('spoken_duration', 0):.1f}s]  {c['narration']}"
+                f"[{c['scene_start']:.1f}s → {c['scene_end']:.1f}s · Đọc {c.get('spoken_duration', 0):.1f}s · Hình {c.get('visual_speed', 1.0):.2f}x]  {c['narration']}"
                 for c in chs
             )
             self.txt_rc_story.setPlainText(story)
@@ -2079,7 +2106,7 @@ class ContentStudioTab(QWidget):
             title=f"Tóm tắt phim {mins:.1f}p: {src_nm}",
             category="🎬 Tóm Tắt Phim AI",
             source=src,
-            preset=f"{lang.upper()} · Tốc độ {sp_val:.2f}x · Cảnh thật 1.0x",
+            preset=f"{lang.upper()} · Đọc {sp_val:.2f}x · {vs_short}",
         )
 
     # ---- 3C: Text-Based Video Editor ----

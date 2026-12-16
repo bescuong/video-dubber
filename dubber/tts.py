@@ -549,20 +549,113 @@ def _synth_one_edge_f32(
     return np.zeros(0, np.float32)
 
 
+def split_narration_into_breath_clauses(text: str, max_chars: int = 115) -> list[str]:
+    """Split a long narration paragraph into natural breath-sized clauses (<= `max_chars` each)
+    at sentence or comma/semicolon boundaries while preserving 100.0% of words verbatim.
+    Prevents OmniVoice diffusion window overflow & Gemini Live WebSocket mid-sentence truncation!"""
+    cleaned = sanitize_tts_text(text)
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    # 1. Split on full sentence-ending punctuation first
+    sents = [p.strip() for p in re.split(r"(?<=[.!?。！？…।])\s+", cleaned) if p.strip()]
+    atomic: list[str] = []
+    for s in sents:
+        if len(s) <= max_chars:
+            atomic.append(s)
+            continue
+        # 2. Split long compound sentences on comma / semicolon / colon / dash pauses
+        sub_clauses = [c.strip() for c in re.split(r"(?<=[,;，；:：—–])\s*", s) if c.strip()]
+        for sc in sub_clauses:
+            if len(sc) <= max_chars:
+                atomic.append(sc)
+                continue
+            # 3. Hard fallback: split cleanly at word boundaries near max_chars
+            words = sc.split(" ")
+            if len(words) <= 2:
+                for pos in range(0, len(sc), max_chars):
+                    if sc[pos:pos + max_chars].strip():
+                        atomic.append(sc[pos:pos + max_chars].strip())
+            else:
+                cur_w: list[str] = []
+                cur_l = 0
+                for w in words:
+                    if cur_w and cur_l + len(w) + 1 > max_chars:
+                        atomic.append(" ".join(cur_w))
+                        cur_w = [w]
+                        cur_l = len(w)
+                    else:
+                        cur_w.append(w)
+                        cur_l += len(w) + (1 if len(cur_w) > 1 else 0)
+                if cur_w:
+                    atomic.append(" ".join(cur_w))
+
+    # Pack adjacent short clauses smoothly up to `max_chars` so speech flows naturally
+    packed: list[str] = []
+    is_cjk = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", cleaned)) and (" " not in cleaned)
+    joiner = "" if is_cjk else " "
+    for cl in atomic:
+        if packed and len(packed[-1]) + len(joiner) + len(cl) <= max_chars:
+            packed[-1] = f"{packed[-1]}{joiner}{cl}".strip()
+        else:
+            packed.append(cl)
+    return packed or [cleaned]
+
+
+def normalize_narrator_loudness(mono_44k: np.ndarray, target_rms: float = 0.195) -> np.ndarray:
+    """Normalize a 44.1kHz mono narration clip to uniform broadcast studio loudness with soft-knee peak limiter."""
+    y = np.asarray(mono_44k, dtype=np.float32).reshape(-1)
+    if y.size < 64:
+        return y
+    active = np.abs(y) > 0.008
+    if int(np.sum(active)) >= 120:
+        cur_rms = float(np.sqrt(np.mean(y[active] ** 2)))
+    else:
+        cur_rms = float(np.sqrt(np.mean(y ** 2)))
+    if cur_rms > 1e-4:
+        gain = float(np.clip(target_rms / cur_rms, 0.20, 2.65))
+        y = y * gain
+    # Smooth soft-knee ceiling at 0.90 so peaks never distort
+    abs_y = np.abs(y)
+    over = abs_y > 0.78
+    if np.any(over):
+        y = y.copy()
+        y[over] = np.sign(y[over]) * (0.78 + 0.14 * np.tanh((abs_y[over] - 0.78) / 0.14))
+        act2 = np.abs(y) > 0.008
+        if int(np.sum(act2)) >= 120:
+            rms2 = float(np.sqrt(np.mean(y[act2] ** 2)))
+            if rms2 > 1e-4 and abs(rms2 - target_rms) > 0.008:
+                g2 = float(np.clip(target_rms / rms2, 0.75, 1.18))
+                y = np.clip(y * g2, -0.92, 0.92)
+    return _apply_micro_fades(np.clip(y, -0.93, 0.93), fade_in_ms=14.0, fade_out_ms=34.0)
+
+
 def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0,
                            pitch_hz: int = 0) -> str:
-    """Generate a short WAV file for the GUI 'Nghe thử giọng' button (Edge TTS) with speed & pitch support."""
+    """Generate a WAV file for 'Nghe thử giọng' or Movie Recap narration (Edge TTS) with clause safety & loudness lock."""
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
     rate = _rate_str(base_sp)
+    clauses = split_narration_into_breath_clauses(text, max_chars=155)
+    if not clauses:
+        raise RuntimeError("Không tạo được âm thanh mẫu (văn bản rỗng)")
     with tempfile.TemporaryDirectory() as td:
-        mp3_p = os.path.join(td, "preview.mp3")
-        res = _synth_many([(text, voice_spec, rate, mp3_p)], concurrency=1, allow_fail=False)
-        y = _load_tts(res[0] if res else "", voice_spec=voice_spec, extra_pitch_hz=pitch_hz)
+        jobs = [(cl, voice_spec, rate, os.path.join(td, f"cl_{i:02d}.mp3")) for i, cl in enumerate(clauses)]
+        res = _synth_many(jobs, concurrency=1, allow_fail=False)
+        parts: list[np.ndarray] = []
+        pause = np.zeros(int(round(0.16 * SR)), dtype=np.float32)
+        for p_mp3 in res:
+            seg_y = _load_tts(p_mp3, voice_spec=voice_spec, extra_pitch_hz=pitch_hz)
+            if len(seg_y) > 0:
+                seg_y = normalize_narrator_loudness(seg_y, target_rms=0.195)
+                if parts:
+                    parts.append(pause)
+                parts.append(seg_y)
+        y = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
         if len(y) == 0:
             raise RuntimeError("Không tạo được âm thanh mẫu")
-        peak = float(np.max(np.abs(y)))
-        if peak > 0.01:
-            y = y * (0.88 / peak)
+        y = normalize_narrator_loudness(y, target_rms=0.195)
         save_wav(out_wav, y[None], SR)
     return out_wav
 

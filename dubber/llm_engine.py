@@ -408,6 +408,103 @@ def _format_recap_transcript_window(
     return full_blob[:max_chars]
 
 
+def _build_master_story_bible(
+    segments: List[dict],
+    ep_start_sec: float,
+    ep_end_sec: float,
+    n_beats: int,
+    n_acts: int,
+    narrate_lang_name: str,
+    ep_index: int,
+    ep_total: int,
+    series_memory: Dict[str, str],
+    genre_hint: str,
+    ai_mode: str,
+    offline_model_key: str,
+    task_profile: str,
+    log: Optional[Callable[[str], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Dict[str, object]:
+    """Tier-1 Holistic Pass: Read the ENTIRE 1-3h movie transcript once to lock Character Names,
+    Pronouns ('anh/cô/hắn/lão'), Narrator Persona, and a chronological Multi-Act Blueprint
+    so multi-part 15-25 min scripts stay 100% unified from minute 0 to minute 25!"""
+    max_c = 115000 if ai_mode == "gemini" else 26000
+    script_blob = _format_recap_transcript_window(segments, max_chars=max_c)
+    span_mins = max(1.0, (ep_end_sec - ep_start_sec) / 60.0)
+
+    genre_desc = ""
+    if genre_hint and genre_hint in gemini_translate.TRANSLATION_STYLES:
+        g_title, g_rule = gemini_translate.TRANSLATION_STYLES[genre_hint]
+        genre_desc = f"\n- Thể loại phim: {g_title} ({g_rule})"
+
+    prev_glossary = str(series_memory.get("character_glossary") or "").strip()
+    prev_note = (
+        f"\n📌 SỔ TAY NHÂN VẬT TỪ TẬP TRƯỚC (Bắt buộc kế thừa 100%): {prev_glossary}"
+        if prev_glossary else ""
+    )
+
+    sys_p = (
+        f"Bạn là Tổng Đạo diễn Biên kịch Review Phim chuyên nghiệp bằng {narrate_lang_name}.\n"
+        f"Bộ phim/tập phim này dài {span_mins:.1f} phút (từ giây {ep_start_sec:.1f} đến {ep_end_sec:.1f}).{genre_desc}{prev_note}\n"
+        f"Nhiệm vụ TẦNG 1: Đọc toàn bộ lời thoại từ đầu tới cuối để lập ĐỀ CƯƠNG TỔNG & SỔ KHÓA NHÂN VẬT cho video review gồm {n_beats} phân đoạn (chia làm {n_acts} Hồi nối tiếp nhau):\n"
+        "1. `narrator_persona`: Quy định giọng văn ngôi thứ 3 khách quan, mạch lạc, cuốn hút, thống nhất 1 phong cách từ đầu đến cuối (tuyệt đối không xưng 'tôi/mình').\n"
+        "2. `character_bible`: Liệt kê TẤT CẢ nhân vật quan trọng kèm ĐÚNG 1 TÊN GỌI cố định và ĐÚNG 1 ĐẠI TỪ XƯNG HÔ cố định khi kể (VD: 'Trần Bắc Huyền: luôn gọi là anh hoặc Bắc Huyền, cấm lúc gọi hắn lúc gọi cậu; Tô Mộc Vũ: luôn gọi là cô...').\n"
+        "3. `overall_synopsis`: Tóm tắt trọn vẹn cốt truyện từ mở đầu, cao trào tới kết cục (4-6 câu) để các Hồi bám đúng trục chính.\n"
+        f"4. `acts`: Chia khoảng [{ep_start_sec:.1f}, {ep_end_sec:.1f}] thành đúng {n_acts} Hồi liên tiếp theo các bước ngoặt thật của phim (`act_start`, `act_end`, `summary` tóm tắt chi tiết diễn biến chính kèm mốc giây của Hồi đó).\n"
+        "Trả về duy nhất 1 JSON hợp lệ:\n"
+        '{\n'
+        '  "narrator_persona": "Ngôi thứ 3 điện ảnh, kịch tính, câu văn gãy gọn...",\n'
+        '  "character_bible": "Tên A (vai trò - luôn gọi là anh), Tên B (vai trò - luôn gọi là cô)...",\n'
+        '  "overall_synopsis": "Toàn bộ trục cốt truyện chính...",\n'
+        '  "acts": [\n'
+        '    {"act_start": 0.0, "act_end": 1800.0, "summary": "Diễn biến chi tiết Hồi 1..."}\n'
+        '  ]\n'
+        '}'
+    )
+    usr_p = f"TOÀN BỘ LỜI THOẠI PHIM ({ep_start_sec:.1f}s -> {ep_end_sec:.1f}s):\n{script_blob}"
+    try:
+        raw = generate_llm_response(
+            sys_p, usr_p, ai_mode=ai_mode, offline_model_key=offline_model_key,
+            json_mode=True, task_profile=task_profile, log=log, cancelled=cancelled,
+        )
+        obj = _extract_json_obj(raw)
+    except InterruptedError:
+        raise
+    except Exception:
+        obj = {}
+
+    raw_acts = obj.get("acts") if isinstance(obj.get("acts"), list) else []
+    clean_acts: List[dict] = []
+    step_s = (ep_end_sec - ep_start_sec) / float(max(1, n_acts))
+    cursor = ep_start_sec
+    for idx in range(n_acts):
+        a_obj = raw_acts[idx] if idx < len(raw_acts) and isinstance(raw_acts[idx], dict) else {}
+        a_st = cursor
+        if idx == n_acts - 1:
+            a_en = ep_end_sec
+        else:
+            cand_en = float(a_obj.get("act_end", ep_start_sec + (idx + 1) * step_s))
+            if ep_start_sec > 60.0 and cand_en <= (ep_end_sec - ep_start_sec) and cand_en < ep_start_sec * 0.5:
+                cand_en += ep_start_sec
+            min_en = a_st + max(30.0, step_s * 0.45)
+            max_en = ep_end_sec - max(30.0, step_s * 0.45 * (n_acts - 1 - idx))
+            a_en = float(max(min_en, min(max_en, cand_en))) if max_en > min_en else (a_st + step_s)
+        clean_acts.append({
+            "act_index": idx + 1,
+            "act_start": round(a_st, 2),
+            "act_end": round(a_en, 2),
+            "summary": str(a_obj.get("summary") or f"Phần {idx + 1}/{n_acts} của mạch phim").strip(),
+        })
+        cursor = a_en
+
+    return {
+        "narrator_persona": str(obj.get("narrator_persona") or "Ngôi thứ 3 điện ảnh, mạch lạc, cuốn hút, nhất quán 100%.").strip(),
+        "character_bible": str(obj.get("character_bible") or prev_glossary).strip(),
+        "overall_synopsis": str(obj.get("overall_synopsis") or "").strip(),
+        "acts": clean_acts,
+    }
+
+
 def _generate_recap_pass(
     segs_slice: List[dict],
     win_start: float,
@@ -417,16 +514,19 @@ def _generate_recap_pass(
     narrate_lang_name: str,
     ep_index: int,
     ep_total: int,
-    part_role: str,  # "full" | "first_half" | "second_half"
+    part_role: str,  # "full" | "act_first" | "act_mid" | "act_last"
     series_memory: Dict[str, str],
     genre_hint: str,
     ai_mode: str,
     offline_model_key: str,
     task_profile: str,
+    master_bible: Optional[Dict[str, object]] = None,
+    act_summary_hint: str = "",
+    trailing_narration_tail: str = "",
     log: Optional[Callable[[str], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[List[dict], str, str, str]:
-    """Run one narrative generation pass and return `(chapters, character_glossary, part_summary, cliffhanger)`."""
+    """Run one narrative generation pass strictly locked to `master_bible` and `trailing_narration_tail`."""
     max_c = 115000 if ai_mode == "gemini" else 26000
     script_blob = _format_recap_transcript_window(segs_slice, max_chars=max_c)
     span_mins = max(1.0, (win_end - win_start) / 60.0)
@@ -436,57 +536,70 @@ def _generate_recap_pass(
         g_title, g_rule = gemini_translate.TRANSLATION_STYLES[genre_hint]
         genre_desc = f"\n- Thể loại & Văn phong khóa chặt cho cả bộ phim: {g_title} ({g_rule})"
 
+    is_first_part = part_role in ("full", "first_half", "act_first")
+    is_last_part = part_role in ("full", "second_half", "act_last")
+
     ep_rules = []
     if ep_total > 1:
-        ep_rules.append(f"- Đây là TẬP {ep_index}/{ep_total} của Series Tóm tắt bộ phim dài (khung thời gian gốc từ {win_start:.1f}s đến {win_end:.1f}s).")
-        if part_role in ("full", "first_half"):
+        ep_rules.append(f"- Đây là TẬP {ep_index}/{ep_total} của Series Tóm tắt bộ phim dài (khung thời gian phần này từ {win_start:.1f}s đến {win_end:.1f}s).")
+        if is_first_part:
             if ep_index == 1:
                 ep_rules.append("- Phân đoạn đầu tiên phải có câu Hook mở màn Tập 1 thật lôi cuốn, giới thiệu bối cảnh và nhân vật chính ấn tượng.")
             else:
                 ep_rules.append(f"- Phân đoạn đầu tiên của Tập {ep_index} phải nối mạch mượt mà với cuối Tập {ep_index - 1} (ví dụ: 'Tiếp nối tập trước, sau khi...').")
-        if part_role == "second_half":
-            ep_rules.append("- Đây là NỬA SAU của cùng tập review: hãy viết nối tiếp liền mạch ngay sau nửa đầu (KHÔNG chào mở đầu lại).")
-        if part_role in ("full", "second_half"):
+        else:
+            ep_rules.append("- Đây là HỒI TIẾP THEO trong cùng một video review: BẮT BUỘC viết câu đầu nối tiếp tự nhiên ngay sau câu cuối của Hồi trước (TUYỆT ĐỐI KHÔNG chào mở bài lại, KHÔNG tóm tắt lặp lại sự kiện Hồi trước).")
+        if is_last_part:
             if ep_index < ep_total:
                 ep_rules.append(f"- Phân đoạn cuối cùng của Tập {ep_index} phải khép lại ở một cao trào bỏ lửng (Cliffhanger) kích thích khán giả xem ngay Tập {ep_index + 1}!")
             else:
                 ep_rules.append(f"- Đây là TẬP CUỐI ({ep_index}/{ep_total}): hãy khép lại đại kết cục trọn vẹn, sâu sắc cho toàn bộ bộ phim.")
     else:
-        if part_role == "second_half":
-            ep_rules.append("- Đây là NỬA SAU của video review: hãy kể nối tiếp liền mạch ngay sau diễn biến nửa đầu và khép lại kết phim trọn vẹn.")
+        if not is_first_part:
+            ep_rules.append("- Đây là HỒI TIẾP THEO của cùng 1 bài review phim liền mạch: hãy viết câu đầu tiên nối tiếp mượt mà ngay sau câu cuối của Hồi trước (KHÔNG mở đầu lại, KHÔNG lặp lại ý cũ).")
+        if is_last_part and part_role != "full":
+            ep_rules.append("- Đây là HỒI CUỐI của video review: hãy dẫn dắt cao trào và khép lại kết phim trọn vẹn, giàu cảm xúc.")
 
     mem_blocks = []
-    if series_memory.get("character_glossary"):
+    locked_char_bible = str((master_bible or {}).get("character_bible") or series_memory.get("character_glossary") or "").strip()
+    if locked_char_bible:
         mem_blocks.append(
-            f"📌 SỔ TAY NHÂN VẬT & XƯNG HÔ CỐ ĐỊNH (BẮT BUỘC GIỮ ĐÚNG 100% TÊN & VAI VẾ):\n{series_memory['character_glossary']}"
+            "🔒 BẢNG KHÓA TÊN NHÂN VẬT & ĐẠI TỪ XƯNG HÔ TUYỆT ĐỐI (BẮT BUỘC TUÂN THỦ 100% Ở MỌI CÂU — CẤM ĐỔI ĐẠI TỪ GIỮA CHỪNG):\n"
+            + locked_char_bible
         )
+    if master_bible and master_bible.get("narrator_persona"):
+        mem_blocks.append(f"🎙 GIỌNG VĂN & NGÔI KỂ CỐ ĐỊNH:\n{master_bible['narrator_persona']}")
+    if master_bible and master_bible.get("overall_synopsis"):
+        mem_blocks.append(f"🗺 TRỤC CỐT TRUYỆN TỔNG THỂ TOÀN PHIM:\n{master_bible['overall_synopsis']}")
+    if act_summary_hint:
+        mem_blocks.append(f"🎯 TRỌNG TÂM DIỄN BIẾN CỦA HỒI NÀY ({win_start:.1f}s -> {win_end:.1f}s):\n{act_summary_hint}")
     if series_memory.get("story_so_far"):
+        mem_blocks.append(f"📖 TÓM TẮT MẠCH TRUYỆN ĐÃ KỂ TRƯỚC ĐÓ:\n{series_memory['story_so_far']}")
+    if trailing_narration_tail:
         mem_blocks.append(
-            f"📖 TÓM TẮT MẠCH TRUYỆN CÁC PHẦN TRƯỚC:\n{series_memory['story_so_far']}"
+            "✍️ CÂU CUỐI VỪA ĐỌC Ở HỒI TRƯỚC (Hãy viết phân đoạn đầu tiên nối tiếp tự nhiên ngay sau câu này):\n"
+            + trailing_narration_tail
         )
-    if series_memory.get("last_episode_cliffhanger"):
-        mem_blocks.append(
-            f"🔗 ĐIỂM KẾT TẬP TRƯỚC CẦN NỐI MẠCH:\n{series_memory['last_episode_cliffhanger']}"
-        )
+    elif series_memory.get("last_episode_cliffhanger"):
+        mem_blocks.append(f"🔗 ĐIỂM KẾT TẬP TRƯỚC CẦN NỐI MẠCH:\n{series_memory['last_episode_cliffhanger']}")
 
     ep_rules_str = ("\n" + "\n".join(ep_rules)) if ep_rules else ""
     sys_p = (
         f"Bạn là Biên kịch Review & Tóm tắt Phim chuyên nghiệp hàng đầu bằng {narrate_lang_name}.\n"
         f"Phần phim này dài {span_mins:.1f} phút (từ giây {win_start:.1f} đến giây {win_end:.1f}). "
-        f"Hãy đọc kỹ toàn bộ lời thoại, nắm trọn diễn biến cốt truyện và viết đúng khoảng {n_beats} phân đoạn kể chuyện "
-        f"trải đều từ {win_start:.1f}s đến {win_end:.1f}s.{genre_desc}{ep_rules_str}\n"
-        f"- Mỗi phân đoạn dài khoảng {max(12, words_per_beat - 6)} đến {words_per_beat + 6} từ, giọng kể cuốn hút, giàu hình ảnh, dễ hiểu.\n"
-        f"- Trường `scene_start` và `scene_end` BẮT BUỘC nằm trong khoảng [{win_start:.1f}, {win_end:.1f}], "
-        "chỉ đúng mốc thời gian (giây) của phân cảnh tương ứng trong phim gốc, tăng dần theo thời gian và KHÔNG chồng lấn nhau.\n"
-        "- Đồng thời cập nhật `character_glossary` (danh sách tên chuẩn của các nhân vật xuất hiện + vai vế/xưng hô), "
-        "`episode_summary` (tóm tắt 2-3 câu cốt truyện phần này), và `cliffhanger` (1 câu điểm kết cuối phần này).\n"
+        f"Hãy đọc kỹ lời thoại và viết đúng khoảng {n_beats} phân đoạn kể chuyện "
+        f"trải đều theo đúng trình tự thời gian từ {win_start:.1f}s đến {win_end:.1f}s.{genre_desc}{ep_rules_str}\n"
+        f"- Mỗi phân đoạn (`narration`) là 1-2 câu hoàn chỉnh, tròn ý, dài khoảng {max(14, words_per_beat - 5)} đến {words_per_beat + 5} từ, "
+        "câu chữ gãy gọn để diễn viên đọc hết câu dứt khoát, không viết câu lê thê quá dài.\n"
+        "- GIỮ THỐNG NHẤT TUYỆT ĐỐI 100% tên nhân vật, đại từ nhân xưng (anh/cô/hắn/bà/ông...) và giọng kể xuyên suốt tất cả các phân đoạn.\n"
+        f"- Trường `scene_start` và `scene_end` BẮT BUỘC chỉ đúng mốc giây thực tế [{win_start:.1f}, {win_end:.1f}] của chính cảnh phim đang được kể trong `narration`, tăng dần theo mạch phim.\n"
         "Trả về duy nhất 1 JSON hợp lệ:\n"
         '{\n'
-        '  "character_glossary": "Tên nhân vật A (vai trò/xưng hô), Tên nhân vật B...",\n'
-        '  "episode_summary": "Tóm tắt ngắn gọn các sự kiện chính đã xảy ra...",\n'
-        '  "cliffhanger": "Sự kiện gay cấn ở cuối phần này...",\n'
+        '  "character_glossary": "Tên nhân vật A (đại từ cố định), Tên nhân vật B...",\n'
+        '  "episode_summary": "Tóm tắt ngắn gọn 2-3 câu các sự kiện chính đã kể trong phần này...",\n'
+        '  "cliffhanger": "Sự kiện kết cuối phần này...",\n'
         '  "chapters": [\n'
-        '    {"scene_start": 15.0, "scene_end": 42.0, "narration": "Lời bình kể chuyện cuốn hút..."}\n'
+        '    {"scene_start": 15.0, "scene_end": 48.0, "narration": "Lời bình kể chuyện tròn ý khớp đúng cảnh 15s-48s..."}\n'
         '  ]\n'
         '}'
     )
@@ -551,7 +664,7 @@ def generate_movie_recap_episode_script(
     # so the user's 20-RPD Hydrogen quota stays untouched while still reading 115,000-char episode scripts!
     task_prof = "high_quota" if ep_total >= 6 else "flagship"
 
-    if n_beats <= 34 or len(segments) < 16:
+    if n_beats <= 26 or len(segments) < 16:
         chapters, glossary, ep_sum, cliff = _generate_recap_pass(
             segs_slice=segments,
             win_start=ep_start_sec,
@@ -571,30 +684,19 @@ def generate_movie_recap_episode_script(
             cancelled=cancelled,
         )
     else:
-        # 2-Half Long-Episode Synthesis (e.g. 12-22 min recap = 50-88 beats -> never hits output token cap!)
-        mid_sec = round(0.5 * (ep_start_sec + ep_end_sec), 2)
-        segs_h1 = [s for s in segments if float(s["start"]) < mid_sec]
-        segs_h2 = [s for s in segments if float(s["end"]) >= mid_sec]
-        if not segs_h1:
-            segs_h1 = segments[: len(segments) // 2]
-        if not segs_h2:
-            segs_h2 = segments[len(segments) // 2 :]
-
-        beats_1 = n_beats // 2
-        beats_2 = n_beats - beats_1
+        # 2-Tier Master Story Bible -> Multi-Act Script Synthesis (~22-25 beats per Act, 100% unified pronouns & arc!)
+        n_acts = 2 if n_beats <= 48 else (3 if n_beats <= 72 else 4)
         if log:
-            log(f"  ✍️ Tập dài ({n_beats} phân cảnh): AI đang biên kịch Nửa đầu ({beats_1} cảnh) + Nửa cuối ({beats_2} cảnh)...")
-
-        ch1, gl1, sum1, cliff1 = _generate_recap_pass(
-            segs_slice=segs_h1,
-            win_start=ep_start_sec,
-            win_end=mid_sec,
-            n_beats=beats_1,
-            words_per_beat=words_per_beat,
+            log(f"  🗺 [Tầng 1/2] AI đang đọc trọn mạch phim để khóa Bảng tên nhân vật, Đại từ & Đề cương {n_acts} Hồi...")
+        bible = _build_master_story_bible(
+            segments=segments,
+            ep_start_sec=ep_start_sec,
+            ep_end_sec=ep_end_sec,
+            n_beats=n_beats,
+            n_acts=n_acts,
             narrate_lang_name=narrate_lang_name,
             ep_index=ep_index,
             ep_total=ep_total,
-            part_role="first_half",
             series_memory=mem,
             genre_hint=eff_genre,
             ai_mode=ai_mode,
@@ -603,35 +705,71 @@ def generate_movie_recap_episode_script(
             log=log,
             cancelled=cancelled,
         )
-        mid_mem = dict(mem)
-        if gl1:
-            mid_mem["character_glossary"] = gl1
-        prev_s = str(mem.get("story_so_far") or "").strip()
-        mid_mem["story_so_far"] = f"{prev_s}\n[Nửa đầu Tập {ep_index}]: {sum1}".strip()[-3500:]
-        mid_mem["last_episode_cliffhanger"] = cliff1 or (ch1[-1]["narration"] if ch1 else "")
+        acts_plan = list(bible.get("acts") or [])
+        chapters = []
+        act_summaries: List[str] = []
+        rolling_mem = dict(mem)
+        if bible.get("character_bible"):
+            rolling_mem["character_glossary"] = str(bible["character_bible"])
+        trailing_tail = ""
+        rem_beats = n_beats
+        tot_span = max(1.0, ep_end_sec - ep_start_sec)
 
-        ch2, gl2, sum2, cliff2 = _generate_recap_pass(
-            segs_slice=segs_h2,
-            win_start=mid_sec,
-            win_end=ep_end_sec,
-            n_beats=beats_2,
-            words_per_beat=words_per_beat,
-            narrate_lang_name=narrate_lang_name,
-            ep_index=ep_index,
-            ep_total=ep_total,
-            part_role="second_half",
-            series_memory=mid_mem,
-            genre_hint=eff_genre,
-            ai_mode=ai_mode,
-            offline_model_key=offline_model_key,
-            task_profile=task_prof,
-            log=log,
-            cancelled=cancelled,
-        )
-        chapters = ch1 + ch2
-        glossary = gl2 or gl1
-        ep_sum = f"{sum1} {sum2}".strip()
-        cliff = cliff2 or (chapters[-1]["narration"] if chapters else "")
+        for a_i, act in enumerate(acts_plan):
+            is_last_act = (a_i == len(acts_plan) - 1)
+            a_st = float(act["act_start"])
+            a_en = float(act["act_end"])
+            if is_last_act:
+                act_beats = max(4, rem_beats)
+            else:
+                prop = (a_en - a_st) / tot_span
+                act_beats = max(6, min(rem_beats - 6 * (len(acts_plan) - 1 - a_i), int(round(n_beats * prop))))
+                rem_beats -= act_beats
+
+            role = "act_first" if a_i == 0 else ("act_last" if is_last_act else "act_mid")
+            act_segs = [s for s in segments if float(s["end"]) > a_st and float(s["start"]) < a_en]
+            if not act_segs:
+                i0 = int(round(len(segments) * (a_i / float(len(acts_plan)))))
+                i1 = int(round(len(segments) * ((a_i + 1) / float(len(acts_plan)))))
+                act_segs = segments[i0 : max(i0 + 1, i1)]
+
+            if log:
+                log(f"  ✍️ [Tầng 2/2] Đang viết lời bình Hồi {a_i + 1}/{len(acts_plan)} ({act_beats} phân cảnh · bám sát Đề cương tổng)...")
+
+            ch_a, gl_a, sum_a, cliff_a = _generate_recap_pass(
+                segs_slice=act_segs,
+                win_start=a_st,
+                win_end=a_en,
+                n_beats=act_beats,
+                words_per_beat=words_per_beat,
+                narrate_lang_name=narrate_lang_name,
+                ep_index=ep_index,
+                ep_total=ep_total,
+                part_role=role,
+                series_memory=rolling_mem,
+                genre_hint=eff_genre,
+                ai_mode=ai_mode,
+                offline_model_key=offline_model_key,
+                task_profile=task_prof,
+                master_bible=bible,
+                act_summary_hint=str(act.get("summary") or ""),
+                trailing_narration_tail=trailing_tail,
+                log=log,
+                cancelled=cancelled,
+            )
+            chapters.extend(ch_a)
+            if sum_a:
+                act_summaries.append(sum_a)
+                prev_s = str(rolling_mem.get("story_so_far") or "").strip()
+                rolling_mem["story_so_far"] = f"{prev_s}\n[Hồi {a_i + 1}]: {sum_a}".strip()[-3800:]
+            if ch_a:
+                tail_sents = [x["narration"] for x in ch_a[-2:]]
+                trailing_tail = " ".join(tail_sents)[-360:]
+            cliff = cliff_a or (chapters[-1]["narration"] if chapters else "")
+
+        glossary = str(bible.get("character_bible") or rolling_mem.get("character_glossary") or "")
+        ep_sum = " ".join(act_summaries).strip() or str(bible.get("overall_synopsis") or "").strip()
+        cliff = cliff if chapters else ""
 
     updated_mem = dict(mem)
     if eff_genre:

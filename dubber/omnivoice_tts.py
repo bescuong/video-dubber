@@ -597,20 +597,14 @@ def synthesize_preview_wav_omnivoice(
             instruct = _apply_locale_accent(raw_inst, target_lang)
         prompt = _get_or_build_native_anchor_prompt(model, target_lang, instruct, log=log)
 
-    # Split long multi-sentence previews cleanly so OmniVoice never rushes or truncates endings
-    if len(cleaned) > 140:
-        raw_parts = [p.strip() for p in re.split(r"(?<=[.!?。！？।])\s+", cleaned) if p.strip()]
-        chunks: list[str] = []
-        for p in raw_parts:
-            if chunks and len(chunks[-1]) + len(p) + 1 <= 150:
-                chunks[-1] = f"{chunks[-1]} {p}"
-            else:
-                chunks.append(p)
-    else:
+    # Split long multi-sentence/multi-clause paragraphs cleanly (<=112 chars) so OmniVoice NEVER rushes or truncates endings!
+    from .tts import normalize_narrator_loudness, split_narration_into_breath_clauses
+    chunks = split_narration_into_breath_clauses(cleaned, max_chars=112)
+    if not chunks:
         chunks = [cleaned]
 
     parts_audio: list[np.ndarray] = []
-    pause = np.zeros(int(round(0.22 * SR)), dtype=np.float32)
+    pause = np.zeros(int(round(0.18 * SR)), dtype=np.float32)
     import torch as _torch
     _on_dml = bool(getattr(model, "_is_directml_gpu", False))
     _on_cuda = bool(use_gpu and _torch.cuda.is_available() and not _on_dml)
@@ -621,18 +615,27 @@ def synthesize_preview_wav_omnivoice(
     else:
         eff_step = 8
     for ch_txt in chunks:
-        audios = model.generate(
-            text=ch_txt,
-            language=lang_code,
-            voice_clone_prompt=prompt,
-            instruct=instruct if prompt is None else None,
-            speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
-            num_step=eff_step,
-            denoise=True,
-            postprocess_output=True,
-        )
-        seg_y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
+        seg_y = np.zeros(0, dtype=np.float32)
+        for _try_i in range(3):
+            try:
+                audios = model.generate(
+                    text=ch_txt,
+                    language=lang_code,
+                    voice_clone_prompt=prompt,
+                    instruct=instruct if prompt is None else None,
+                    speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
+                    num_step=eff_step,
+                    denoise=True,
+                    postprocess_output=True,
+                )
+                seg_y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
+                if len(seg_y) >= 80:
+                    break
+            except Exception:
+                if _try_i == 2:
+                    raise
         if len(seg_y) > 0:
+            seg_y = normalize_narrator_loudness(seg_y, target_rms=0.195)
             if parts_audio:
                 parts_audio.append(pause)
             parts_audio.append(seg_y)
@@ -642,9 +645,7 @@ def synthesize_preview_wav_omnivoice(
         raise RuntimeError("OmniVoice không tạo được âm thanh mẫu.")
     if int(pitch_hz or 0) != 0:
         y = apply_pitch_shift(y, int(pitch_hz))
-    peak = float(np.max(np.abs(y)))
-    if peak > 0.01:
-        y = y * (0.88 / peak)
+    y = normalize_narrator_loudness(y, target_rms=0.195)
     save_wav(out_wav, y[None, :], SR)
     return out_wav
 
