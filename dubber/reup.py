@@ -180,7 +180,7 @@ def render_standalone_reup(
 ) -> str:
     """Create a standalone `_reup.mp4` from any local video with GPU acceleration."""
     src_p = Path(video_path).resolve()
-    dest_p = Path(out_path).resolve() if out_path else src_p.with_name(f"{src_p.stem}_reup.mp4")
+    dest_p = Path(out_path).resolve() if out_path else src_p.with_name(f"{media.sanitize_safe_stem(src_p.stem)}_reup.mp4")
     info = media.probe(str(src_p))
     W, H = info["width"], info["height"]
 
@@ -220,6 +220,7 @@ def render_standalone_reup(
     if pre_chain:
         f_complex = pre_chain + f_complex.replace("[0:v]", f"[{src_label}]", 1)
 
+    stage_p = Path(media.make_atomic_mp4_stage(dest_p))
     enc_flags = _enc_args(enc, 20, out_w, out_h, info["fps"])
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src_p)]
     if has_logo:
@@ -227,11 +228,15 @@ def render_standalone_reup(
     cmd += ["-filter_complex", f_complex, "-map", out_v_lbl]
     if info["has_audio"]:
         cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"]
-    cmd += enc_flags + ["-movflags", "+faststart", str(dest_p)]
+    cmd += enc_flags + ["-f", "mp4", "-movflags", "+faststart", str(stage_p)]
 
     if log:
         log(f"🎬 Đang xuất Video Re-up ({aspect_code}, {layout_code}) bằng {enc}...")
-    media.run(cmd)
+    try:
+        media.run(cmd)
+        dest_p = Path(media.commit_atomic_mp4_stage(stage_p, dest_p))
+    finally:
+        stage_p.unlink(missing_ok=True)
     record_reup_done(str(src_p), str(dest_p))
     return str(dest_p)
 

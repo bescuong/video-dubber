@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -3037,10 +3037,20 @@ class SocialEcosystemTab(QWidget):
         b_dub.clicked.connect(lambda: self.send_to_dubber.emit(self._lib_cache[self.tbl_lib.currentRow()]["file_path"], False) if self.tbl_lib.currentRow() >= 0 else None)
         b_loc = QPushButton("📂 Mở thư mục chứa")
         b_loc.clicked.connect(lambda: _open_file_or_folder(self._lib_cache[self.tbl_lib.currentRow()]["file_path"]) if self.tbl_lib.currentRow() >= 0 else None)
+        b_del = QPushButton("🗑 Mở khóa & Xóa video (Del)")
+        b_del.setStyleSheet("background:#dc2626; color:white; font-weight:bold; padding:6px 12px; border-radius:6px;")
+        b_del.setToolTip("Tự động gỡ khóa Windows Thumbnail / trình phát và xóa tệp video khỏi máy (hoặc chỉ gỡ khỏi danh sách)")
+        b_del.clicked.connect(self._delete_lib_item)
+        b_prune = QPushButton("🧹 Dọn mục đã mất tệp")
+        b_prune.setToolTip("Dọn sạch các dòng trong Thư viện mà tệp gốc trên ổ đĩa đã bị xóa")
+        b_prune.clicked.connect(self._prune_missing_lib_items)
+        QShortcut(QKeySequence(Qt.Key_Delete), self.tbl_lib, self._delete_lib_item)
         lr2.addWidget(b_play)
         lr2.addWidget(b_ren)
         lr2.addWidget(b_dub)
         lr2.addWidget(b_loc)
+        lr2.addWidget(b_del)
+        lr2.addWidget(b_prune)
         lr2.addStretch(1)
         lv.addLayout(lr2)
         split.addWidget(lib_box)
@@ -3105,6 +3115,45 @@ class SocialEcosystemTab(QWidget):
                 self._refresh_posted_table()
             except Exception as e:
                 QMessageBox.warning(self, "Đổi tên", str(e))
+
+    def _delete_lib_item(self):
+        r = self.tbl_lib.currentRow()
+        if not (0 <= r < len(getattr(self, "_lib_cache", []))):
+            return
+        it = self._lib_cache[r]
+        fp = str(it.get("file_path", "") or "")
+        title = str(it.get("title", "") or Path(fp).name)
+        if not os.path.isfile(fp):
+            social_hub.delete_library_item(fp, delete_on_disk=False)
+            self._refresh_library()
+            self._refresh_posted_table()
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Mở khóa & Xóa video")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"Bạn muốn xóa video '{title}' theo cách nào?")
+        box.setInformativeText(f"Đường dẫn: {fp}\n\n• Nếu tệp bị kẹt khóa Thumbnail của Windows Explorer, ứng dụng sẽ tự động gỡ khóa và xóa sạch.")
+        btn_disk = box.addButton("🗑 Xóa hẳn tệp trên máy (kèm phụ đề/.post.txt)", QMessageBox.DestructiveRole)
+        btn_list = box.addButton("📋 Chỉ gỡ khỏi danh sách Thư viện", QMessageBox.ActionRole)
+        btn_cancel = box.addButton("Hủy", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_disk)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_cancel or clicked is None:
+            return
+        del_disk = (clicked == btn_disk)
+        ok, msg = social_hub.delete_library_item(fp, delete_on_disk=del_disk, delete_companions=del_disk)
+        self._refresh_library()
+        self._refresh_posted_table()
+        if not ok:
+            QMessageBox.warning(self, "Không thể xóa tệp", msg)
+
+    def _prune_missing_lib_items(self):
+        n = social_hub.prune_missing_library_items()
+        self._refresh_library()
+        QMessageBox.information(self, "Dọn danh sách Thư viện", f"Đã dọn sạch {n} mục không còn tệp trên ổ đĩa.")
 
     def _update_analytics(self):
         days = int(self.cb_st_days.currentData() or 28)

@@ -1271,9 +1271,10 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
     suffix = "sub" if mode == "ocr_sub_only" else "dub"
     if reup_on:
         suffix += "_reup"
-    final_out = Path(output) if output else Path(video).with_name(f"{Path(video).stem}_{settings.target_lang}_{suffix}.mp4")
+    safe_vid_stem = media.sanitize_safe_stem(Path(video).stem, max_len=100)
+    final_out = Path(output) if output else Path(video).with_name(f"{safe_vid_stem}_{settings.target_lang}_{suffix}.mp4")
     final_out = final_out.resolve()
-    out = (wd / "_pre_reup_stage.mp4") if reup_on else final_out
+    out = (wd / "_pre_reup_stage.vdpart") if reup_on else Path(media.make_atomic_mp4_stage(final_out))
     encoder = _pick_encoder(settings.use_gpu, W, H)
     enc_flags = _enc_args(encoder, settings.video_crf, W, H, info["fps"])
     hwaccel = prof.ffmpeg_hwaccel if settings.use_gpu else ""
@@ -1323,15 +1324,15 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                     cmd += ["-vf", vf_joined]
             if audio_p is not None:
                 cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
-                    "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                    "-c:a", "aac", "-b:a", "192k", "-shortest", "-f", "mp4", "-movflags", "+faststart", str(out)
                 ]
             elif info["has_audio"]:
                 cmd += ["-map", "0:v:0", "-map", "0:a:0"] + enc_flags + [
-                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)
+                    "-c:a", "aac", "-b:a", "192k", "-f", "mp4", "-movflags", "+faststart", str(out)
                 ]
             else:
                 cmd += ["-map", "0:v:0", "-an"] + enc_flags + [
-                    "-movflags", "+faststart", str(out)
+                    "-f", "mp4", "-movflags", "+faststart", str(out)
                 ]
 
             proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
@@ -1391,15 +1392,15 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 cmd += ["-filter_complex", fc]
                 if audio_p is not None:
                     cmd += ["-map", "[vout]", "-map", "2:a:0"] + enc_flags + [
-                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
                 elif info["has_audio"]:
                     cmd += ["-map", "[vout]", "-map", "0:a:0"] + enc_flags + [
-                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
                 else:
                     cmd += ["-map", "[vout]", "-an"] + enc_flags + [
-                        "-movflags", "+faststart", str(out)
+                        "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
 
                 proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
@@ -1494,15 +1495,15 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                     cmd += ["-vf", ",".join(vf)]
                 if audio_p is not None:
                     cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
-                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
                 elif info["has_audio"]:
                     cmd += ["-map", "0:v:0", "-map", "1:a:0"] + enc_flags + [
-                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
                 else:
                     cmd += ["-map", "0:v:0", "-an"] + enc_flags + [
-                        "-movflags", "+faststart", str(out)
+                        "-f", "mp4", "-movflags", "+faststart", str(out)
                     ]
 
                 proc_flags = media._worker_creationflags() if hasattr(media, "_worker_creationflags") else CREATE_NO_WINDOW
@@ -1566,14 +1567,15 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         log_f.close()
 
     if proc.returncode != 0:
+        out.unlink(missing_ok=True)
         tail = (wd / "ffmpeg_render.log").read_text("utf-8", "ignore")[-2000:]
         raise RuntimeError("FFmpeg lỗi khi xuất video:\n" + tail)
 
-    # Optional Re-up Framing + Logo Watermark pass
+    # Optional Re-up Framing + Logo Watermark pass (or commit direct .vdpart atomically!)
     if reup_on:
         from . import reup
         cb.log(f"🖼 Đang đóng khung Video Re-up ({settings.reup_aspect}, {settings.reup_layout})...")
-        reup.render_standalone_reup(
+        final_out = Path(reup.render_standalone_reup(
             video_path=str(out),
             out_path=str(final_out),
             aspect_code=getattr(settings, "reup_aspect", "9:16"),
@@ -1583,17 +1585,19 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             logo_scale_pct=int(getattr(settings, "reup_logo_scale", 14)),
             use_gpu=settings.use_gpu,
             log=cb.log,
-        )
+        ))
         reup.record_reup_done(video, str(final_out))
         try:
             out.unlink(missing_ok=True)
         except Exception:
             pass
         out = final_out
+    else:
+        out = Path(media.commit_atomic_mp4_stage(out, final_out))
 
     # Optional Dual-Audio Track (Keep Original Audio as Track 2)
     if getattr(settings, "keep_orig_audio_track", False) and info.get("has_audio") and need_tts:
-        dual_tmp = out.with_name(out.stem + "._dual_tmp.mp4")
+        dual_tmp = Path(media.make_atomic_mp4_stage(out))
         try:
             media.run([
                 "ffmpeg", "-y", "-v", "error", "-i", str(out), "-i", video,
@@ -1601,10 +1605,10 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
                 "-c:v", "copy", "-c:a:0", "copy", "-c:a:1", "aac", "-b:a:1", "160k",
                 "-metadata:s:a:0", f"title=Dubbed ({settings.target_lang})",
                 "-metadata:s:a:1", "title=Original Audio",
-                "-movflags", "+faststart", str(dual_tmp)
+                "-f", "mp4", "-movflags", "+faststart", str(dual_tmp)
             ])
             if dual_tmp.is_file() and dual_tmp.stat().st_size > 1024:
-                dual_tmp.replace(out)
+                out = Path(media.commit_atomic_mp4_stage(dual_tmp, out))
                 cb.log("🎧 Đã giữ nguyên âm thanh gốc làm Luồng âm thanh thứ 2 trong tệp MP4.")
         except Exception:
             dual_tmp.unlink(missing_ok=True)

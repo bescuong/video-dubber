@@ -362,7 +362,7 @@ def export_viral_clips(
         en = min(float(info["duration"]), float(cl["end"]))
         dur = max(1.0, en - st)
         safe_title = re.sub(r'[<>:"/\\|?*]+', "_", str(cl.get("title") or f"Clip {idx}")).strip()[:65]
-        out_file = clips_dir / f"{src_p.stem} - clip {idx} - {safe_title}.mp4"
+        out_file = clips_dir / f"{media.sanitize_safe_stem(src_p.stem, 72)} - clip {idx} - {media.sanitize_safe_stem(safe_title, 48)}.mp4"
 
         if log:
             log(f"✂️ Đang xuất Clip {idx}/{len(selected_clips)}: {safe_title} ({dur:.1f}s)...")
@@ -429,7 +429,15 @@ def export_viral_clips(
                     )
                     cur_video = subbed_p
 
-            shutil.copy2(cur_video, out_file)
+            stage_clip = Path(media.make_atomic_mp4_stage(out_file))
+            try:
+                media.run([
+                    "ffmpeg", "-y", "-v", "error", "-i", str(cur_video),
+                    "-c", "copy", "-f", "mp4", "-movflags", "+faststart", str(stage_clip)
+                ])
+                out_file = Path(media.commit_atomic_mp4_stage(stage_clip, out_file))
+            finally:
+                stage_clip.unlink(missing_ok=True)
             exported.append(str(out_file))
             try:
                 from . import social_hub
@@ -1079,29 +1087,40 @@ def create_movie_recap_episode(
             cwd=str(tmp_dir), check=True, creationflags=flags,
         )
 
-        safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", title).strip() or src_p.stem
+        safe_stem = media.sanitize_safe_stem(title or src_p.stem, max_len=96)
         if is_series and out_folder is not None:
             width_digits = max(2, len(str(ep_total)))
             out_recap = out_folder / f"{safe_stem} - Review Tap {ep_index:0{width_digits}d}.mp4"
         else:
             out_recap = src_p.with_name(f"{safe_stem} - recap.mp4")
 
-        if burn_subs and recap_subs:
-            cfg_s = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
-            (tmp_dir / "recap.ass").write_text(
-                subtitles.build_ass(recap_subs, [], 4.0, W, H, lang_obj.font, cfg_s),
-                encoding="utf-8-sig",
-            )
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
-                    "-vf", "subtitles=recap.ass", *enc_flags, "-c:a", "copy",
-                    "-movflags", "+faststart", str(out_recap)
-                ],
-                cwd=str(tmp_dir), check=True, creationflags=flags,
-            )
-        else:
-            shutil.copy2(merged_mp4, out_recap)
+        stage_recap = Path(media.make_atomic_mp4_stage(out_recap))
+        try:
+            if burn_subs and recap_subs:
+                cfg_s = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
+                (tmp_dir / "recap.ass").write_text(
+                    subtitles.build_ass(recap_subs, [], 4.0, W, H, lang_obj.font, cfg_s),
+                    encoding="utf-8-sig",
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
+                        "-vf", "subtitles=recap.ass", *enc_flags, "-c:a", "copy",
+                        "-f", "mp4", "-movflags", "+faststart", str(stage_recap)
+                    ],
+                    cwd=str(tmp_dir), check=True, creationflags=flags,
+                )
+            else:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
+                        "-c", "copy", "-f", "mp4", "-movflags", "+faststart", str(stage_recap)
+                    ],
+                    cwd=str(tmp_dir), check=True, creationflags=flags,
+                )
+            out_recap = Path(media.commit_atomic_mp4_stage(stage_recap, out_recap))
+        finally:
+            stage_recap.unlink(missing_ok=True)
 
         # Auto-generate ready-to-upload SEO Post Pack (.post.txt) using High-Quota Gemini 3.5 Flash Lite / Gemma 4!
         if gen_seo_post:
@@ -1315,10 +1334,11 @@ def render_text_edited_video(
         raise RuntimeError("Ổ đĩa không đủ dung lượng trống để xuất video mới!")
 
     # Unique non-overwriting output name (`Name - edited.mp4`, `Name - edited (2).mp4`...)
-    out_p = src_p.with_name(f"{src_p.stem} - edited.mp4")
+    safe_edit_stem = media.sanitize_safe_stem(src_p.stem, max_len=96)
+    out_p = src_p.with_name(f"{safe_edit_stem} - edited.mp4")
     idx_dup = 2
     while out_p.exists():
-        out_p = src_p.with_name(f"{src_p.stem} - edited ({idx_dup}).mp4")
+        out_p = src_p.with_name(f"{safe_edit_stem} - edited ({idx_dup}).mp4")
         idx_dup += 1
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="vd_txtedit_"))
@@ -1387,7 +1407,15 @@ def render_text_edited_video(
             )
             cur_v = subbed
 
-        shutil.copy2(cur_v, out_p)
+        stage_ed = Path(media.make_atomic_mp4_stage(out_p))
+        try:
+            media.run([
+                "ffmpeg", "-y", "-v", "error", "-i", str(cur_v),
+                "-c", "copy", "-f", "mp4", "-movflags", "+faststart", str(stage_ed)
+            ])
+            out_p = Path(media.commit_atomic_mp4_stage(stage_ed, out_p))
+        finally:
+            stage_ed.unlink(missing_ok=True)
         if save_srt:
             out_p.with_suffix(".srt").write_text(subtitles.build_srt(new_subs), encoding="utf-8")
 

@@ -1021,9 +1021,37 @@ class EncoderQueueTab(QWidget):
         if w is not None and job.status in ("running", "paused"):
             w.cancel_worker()
             return
+        if job.output_target:
+            video_player.release_file_locks(job.output_target)
         self.jobs = [j for j in self.jobs if j.job_id != job_id]
         self._refresh_table()
         self._sync_transport_ui()
+
+    def _delete_job_output_file(self, job_id: str):
+        job = self._find_job(job_id)
+        if job is None or not job.output_target:
+            return
+        fp = job.output_target
+        ans = QMessageBox.question(
+            self,
+            "Mở khóa & Xóa tệp kết quả",
+            f"Bạn có chắc muốn tự động gỡ khóa và xóa vĩnh viễn tệp kết quả này khỏi ổ đĩa không?\n\n{fp}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        video_player.release_file_locks(fp)
+        try:
+            from . import social_hub
+            ok, msg = social_hub.delete_library_item(fp, delete_on_disk=True, delete_companions=True)
+        except Exception:
+            from . import media
+            ok, msg = media.force_unlock_and_delete_file(fp, delete_companions=True)
+        if ok:
+            self._refresh_table()
+        else:
+            QMessageBox.warning(self, "Không thể xóa tệp", msg)
 
     def _show_job_log_dialog(self, job_id: str):
         job = self._find_job(job_id)
@@ -1277,6 +1305,11 @@ class EncoderQueueTab(QWidget):
             b_open.setToolTip(f"Mở vị trí lưu: {job.output_target}")
             b_open.clicked.connect(lambda _=False, p=job.output_target: self._reveal_path(p))
             h.addWidget(b_open)
+            if job.status in ("done", "error", "cancelled") and os.path.isfile(job.output_target):
+                b_burn = QPushButton("🗑")
+                b_burn.setToolTip("Tự động gỡ khóa & xóa vĩnh viễn tệp kết quả này khỏi ổ đĩa")
+                b_burn.clicked.connect(lambda _=False, x=jid: self._delete_job_output_file(x))
+                h.addWidget(b_burn)
 
         b_log = QPushButton("📜")
         b_log.setToolTip("Xem nhật ký chi tiết của tác vụ")

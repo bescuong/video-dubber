@@ -1162,16 +1162,79 @@ def list_library_items(only_reup: bool = False) -> List[dict]:
         items = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
         if not isinstance(items, list):
             return []
+        kept: List[dict] = []
+        pruned_temp = False
+        temp_root = os.path.normcase(tempfile.gettempdir()) if "tempfile" in sys.modules else os.path.normcase(os.environ.get("TEMP", ""))
         for it in items:
-            fp = it.get("file_path", "")
-            it["exists"] = os.path.isfile(fp)
+            fp = str(it.get("file_path", "") or "")
+            exists = os.path.isfile(fp)
+            # Auto-prune deleted temporary test scratch paths (`%TEMP%/vd_*`)
+            if not exists and temp_root and os.path.normcase(fp).startswith(temp_root):
+                pruned_temp = True
+                continue
+            it["exists"] = exists
             reup_cand = str(Path(fp).with_name(f"{Path(fp).stem}_reup.mp4")) if fp else ""
             it["reup_companion"] = reup_cand if (reup_cand and os.path.isfile(reup_cand)) else ""
+            kept.append(it)
+        if pruned_temp:
+            try:
+                LIBRARY_FILE.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         if only_reup:
-            return [x for x in items if x.get("kind") == "reup" or x["file_path"].lower().endswith("_reup.mp4") or x["reup_companion"]]
-        return items
+            return [x for x in kept if x.get("kind") == "reup" or x["file_path"].lower().endswith("_reup.mp4") or x["reup_companion"]]
+        return kept
     except Exception:
         return []
+
+
+def delete_library_item(
+    file_path: str,
+    delete_on_disk: bool = True,
+    delete_companions: bool = True,
+) -> Tuple[bool, str]:
+    """Unlock and delete a video file on disk (optional) and remove its entry from `media_library.json`."""
+    from . import media
+    raw_fp = str(file_path or "").strip()
+    if not raw_fp:
+        return False, "Chưa chọn tệp video."
+    norm_target = os.path.normcase(os.path.abspath(raw_fp))
+
+    msg = "Đã gỡ mục khỏi danh sách Thư viện."
+    if delete_on_disk:
+        ok, msg = media.force_unlock_and_delete_file(raw_fp, delete_companions=delete_companions)
+        if not ok:
+            return False, msg
+
+    if LIBRARY_FILE.is_file():
+        try:
+            raw_items = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw_items, list):
+                filtered = [
+                    x for x in raw_items
+                    if os.path.normcase(os.path.abspath(str(x.get("file_path", "") or "x"))) != norm_target
+                ]
+                LIBRARY_FILE.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return True, msg
+
+
+def prune_missing_library_items() -> int:
+    """Remove entries from `media_library.json` whose video files no longer exist on disk."""
+    if not LIBRARY_FILE.is_file():
+        return 0
+    try:
+        raw_items = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw_items, list):
+            return 0
+        kept = [x for x in raw_items if os.path.isfile(str(x.get("file_path", "") or ""))]
+        removed = len(raw_items) - len(kept)
+        if removed > 0:
+            LIBRARY_FILE.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+        return removed
+    except Exception:
+        return 0
 
 
 def register_library_item(

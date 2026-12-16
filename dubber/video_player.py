@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
@@ -14,13 +15,39 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSlider,
     QVBoxLayout,
 )
 
-from . import ui_theme
+from . import media, ui_theme
+
+
+_ACTIVE_PLAYERS: "weakref.WeakSet[VideoPlayerDialog]" = weakref.WeakSet()
+
+
+def release_file_locks(target_path: str | None = None) -> int:
+    """Force-release Windows Media Foundation `QMediaPlayer` file locks held by open/hidden in-app players."""
+    norm_t = os.path.normcase(os.path.abspath(target_path)) if target_path else None
+    released = 0
+    for dlg in list(_ACTIVE_PLAYERS):
+        try:
+            vp = getattr(dlg, "_video_path", "") or ""
+            if norm_t is None or (vp and os.path.normcase(os.path.abspath(vp)) == norm_t):
+                dlg._release_media_handle()
+                dlg.close()
+                released += 1
+        except Exception:
+            pass
+    try:
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+    except Exception:
+        pass
+    return released
 
 
 def _fmt_ms(ms: int) -> str:
@@ -82,6 +109,8 @@ class VideoPlayerDialog(QDialog):
         self.resize(940, 620)
         self.setMinimumSize(680, 440)
         self.setModal(False)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        _ACTIVE_PLAYERS.add(self)
 
         t = ui_theme.get_tokens(self._mode)
         self.setStyleSheet(
@@ -212,7 +241,16 @@ class VideoPlayerDialog(QDialog):
         btn_ext = QPushButton("↗ Trình phát ngoài")
         btn_ext.setCursor(Qt.PointingHandCursor)
         btn_ext.setStyleSheet(ui_theme.btn_tonal_css(self._mode, font_px=12, pad="6px 12px"))
-        btn_ext.clicked.connect(lambda: open_external_player(self._video_path))
+        btn_ext.clicked.connect(self._open_external_and_release)
+
+        btn_del = QPushButton("🗑 Xóa tệp")
+        btn_del.setCursor(Qt.PointingHandCursor)
+        btn_del.setToolTip("Nhả khóa trình phát và xóa hẳn tệp video này khỏi ổ đĩa")
+        btn_del.setStyleSheet(
+            "QPushButton { background: #dc2626; color: white; font-weight: 700; font-size: 12px; padding: 6px 12px; border-radius: 7px; border: none; }"
+            "QPushButton:hover { background: #b91c1c; }"
+        )
+        btn_del.clicked.connect(self._delete_current_file)
 
         bl.addWidget(self.btn_play)
         bl.addWidget(self.slider_seek, 1)
@@ -221,6 +259,7 @@ class VideoPlayerDialog(QDialog):
         bl.addWidget(self.slider_vol)
         bl.addWidget(btn_folder)
         bl.addWidget(btn_ext)
+        bl.addWidget(btn_del)
         root.addWidget(bar)
 
         self.lbl_err = QLabel("")
@@ -291,7 +330,36 @@ class VideoPlayerDialog(QDialog):
         self.lbl_err.setText(f"⚠ Trình phát tích hợp không giải mã được codec ({err_str}). Bấm '↗ Trình phát ngoài' để mở ngay.")
         self.lbl_err.setVisible(True)
 
-    def closeEvent(self, event):
+    def _open_external_and_release(self):
+        vp = self._video_path
+        self._release_media_handle()
+        open_external_player(vp)
+
+    def _delete_current_file(self):
+        vp = self._video_path
+        if not vp:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Xác nhận xóa tệp video",
+            f"Bạn có chắc muốn xóa vĩnh viễn tệp video này khỏi máy không?\n\n{vp}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        self._release_media_handle()
+        try:
+            from . import social_hub
+            ok, msg = social_hub.delete_library_item(vp, delete_on_disk=True, delete_companions=True)
+        except Exception:
+            ok, msg = media.force_unlock_and_delete_file(vp, delete_companions=True)
+        if ok:
+            self.close()
+        else:
+            QMessageBox.warning(self, "Không thể xóa tệp", msg)
+
+    def _release_media_handle(self):
         if self._player is not None:
             try:
                 self._player.stop()
@@ -300,6 +368,20 @@ class VideoPlayerDialog(QDialog):
                 self._player.setAudioOutput(None)
             except Exception:
                 pass
+            self._player = None
+            self._audio_out = None
+
+    def done(self, r: int):
+        self._release_media_handle()
+        super().done(r)
+
+    def hideEvent(self, event):
+        if not self.isMinimized():
+            self._release_media_handle()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._release_media_handle()
         super().closeEvent(event)
 
 
