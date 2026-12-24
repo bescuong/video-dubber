@@ -1286,7 +1286,11 @@ def build_ass(segments, samples, ocr_fps, W, H, font, settings):
             if abs(roi_cx - W * 0.5) >= 0.08 * W:
                 global_cx = int(np.clip(round(roi_cx), W * 0.14, W * 0.86))
 
-    margin_v = int(H * 0.065)
+    extra_mv = max(0, int(getattr(settings, "sub_extra_margin_v", 0) or 0))
+    margin_v = int(H * 0.065) + extra_mv
+    if extra_mv > 0 and global_cy is not None:
+        max_safe_cy = H - margin_v - max(16, int(global_fs * 0.8))
+        global_cy = min(global_cy, max_safe_cy)
     margin_l = max(int(W * 0.05), int(W * left))
     margin_r = max(int(W * 0.05), int(W * (1.0 - right)))
     outline = max(2.4, H / 260.0)

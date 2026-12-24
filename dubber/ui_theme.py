@@ -128,17 +128,33 @@ PALETTES: Dict[str, Dict[str, str]] = {
 _ACTIVE_THEME = "light"
 
 
-def load_theme_mode() -> str:
-    global _ACTIVE_THEME
+def load_ui_prefs() -> dict:
     try:
         if _PREFS_PATH.is_file():
             data = json.loads(_PREFS_PATH.read_text(encoding="utf-8"))
-            m = str(data.get("theme", "light")).strip().lower()
-            if m in PALETTES:
-                _ACTIVE_THEME = m
-                return m
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
+    return {}
+
+
+def save_ui_pref(key: str, value) -> None:
+    try:
+        _PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        cur = load_ui_prefs()
+        cur[key] = value
+        _PREFS_PATH.write_text(json.dumps(cur, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_theme_mode() -> str:
+    global _ACTIVE_THEME
+    data = load_ui_prefs()
+    m = str(data.get("theme", "light")).strip().lower()
+    if m in PALETTES:
+        _ACTIVE_THEME = m
     return _ACTIVE_THEME
 
 
@@ -147,18 +163,7 @@ def save_theme_mode(mode: str) -> None:
     if mode not in PALETTES:
         return
     _ACTIVE_THEME = mode
-    try:
-        _PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        cur = {}
-        if _PREFS_PATH.is_file():
-            try:
-                cur = json.loads(_PREFS_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                cur = {}
-        cur["theme"] = mode
-        _PREFS_PATH.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    save_ui_pref("theme", mode)
 
 
 def get_tokens(mode: str | None = None) -> Dict[str, str]:
@@ -244,6 +249,24 @@ def btn_subtle_css(mode: str | None = None, font_px: int = 11.5, pad: str = "3px
     )
 
 
+def info_banner_css(mode: str | None = None, font_px: float = 12.0, pad: str = "8px 12px") -> str:
+    """Dual-mode semantic callout banner replacing legacy light-only `#eff6ff` / `#f3f4f6` boxes."""
+    t = get_tokens(mode)
+    return (
+        f"background-color: {t['accent_tint']}; color: {t['accent_tint_text']}; "
+        f"border: 1px solid {t['accent_tint_border']}; border-radius: 8px; "
+        f"padding: {pad}; font-size: {font_px}px; font-weight: 600;"
+    )
+
+
+def subtle_card_css(mode: str | None = None, pad: str = "10px 12px") -> str:
+    t = get_tokens(mode)
+    return (
+        f"background-color: {t['bg_subtle']}; color: {t['text_primary']}; "
+        f"border: 1px solid {t['border_subtle']}; border-radius: 9px; padding: {pad};"
+    )
+
+
 def build_app_stylesheet(mode: str = "light") -> str:
     """Compile the full Stitch Semantic Design System QSS for Video Dubber Studio."""
     t = get_tokens(mode)
@@ -317,6 +340,48 @@ def build_app_stylesheet(mode: str = "light") -> str:
         background-color: {t['bg_pill_rail']};
         border: 1px solid {t['border_subtle']};
         border-radius: 9px;
+    }}
+    QFrame#SubtleDrawer, QFrame#ExportStrip {{
+        background-color: {t['bg_subtle']};
+        border: 1px solid {t['border_subtle']};
+        border-radius: 10px;
+    }}
+    QToolTip {{
+        background-color: {t['console_bg']};
+        color: {t['console_fg']};
+        border: 1px solid {t['accent']};
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 12px;
+    }}
+    QTabWidget::pane {{
+        background-color: {t['bg_surface']};
+        border: 1px solid {t['border_subtle']};
+        border-radius: 10px;
+        top: -1px;
+    }}
+    QTabBar::tab {{
+        background-color: {t['bg_subtle']};
+        color: {t['text_secondary']};
+        border: 1px solid {t['border_subtle']};
+        border-bottom: none;
+        border-top-left-radius: 8px;
+        border-top-right-radius: 8px;
+        padding: 7px 14px;
+        margin-right: 4px;
+        font-weight: 600;
+        font-size: 12.5px;
+    }}
+    QTabBar::tab:hover {{
+        color: {t['text_primary']};
+        background-color: {t['bg_hover']};
+    }}
+    QTabBar::tab:selected {{
+        background-color: {t['bg_surface']};
+        color: {t['accent_tint_text']};
+        border-color: {t['border_subtle']};
+        border-top: 2px solid {t['accent']};
+        font-weight: 700;
     }}
     QFrame#ToolLauncherCard {{
         background-color: {t['bg_surface']};

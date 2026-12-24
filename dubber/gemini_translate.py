@@ -458,6 +458,13 @@ def _extract_json_payload(raw_text: str) -> Tuple[str, Dict[int, str]]:
                     continue
 
     if parsed is None:
+        try:
+            from . import llm_engine
+            parsed = llm_engine.repair_and_parse_json(cleaned, allow_list=True)
+        except Exception:
+            parsed = None
+
+    if parsed is None:
         raise ValueError("Dữ liệu trả về không đúng chuẩn JSON")
 
     memo = ""

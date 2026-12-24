@@ -36,6 +36,7 @@ TRACKED_FILES = [
     "Day_code_len_GitHub.bat",
     "HD_CAU_HINH_FIREBASE.md",
     "firebase_config.json.example",
+    "requirements.txt",
     "version.json",
     "icon.ico",
     "tools/push_to_github.py",
@@ -178,6 +179,8 @@ def build_hotpatch_zip(version: str) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(ROOT / "app.py", "app.py")
         zf.write(ROOT / "cli.py", "cli.py")
+        if (ROOT / "version.json").is_file():
+            zf.write(ROOT / "version.json", "version.json")
         for py_f in sorted((ROOT / "dubber").glob("*.py")):
             zf.write(py_f, f"dubber/{py_f.name}")
         ext_dir = ROOT / "browser_extension"

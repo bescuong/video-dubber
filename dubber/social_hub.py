@@ -1068,6 +1068,13 @@ def record_posted_video(job: UploadJob, post_url: str = ""):
     items.insert(0, entry)
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     POSTED_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        from . import channel_tracker
+        channel_tracker.record_action_for_source(
+            job.file_path, "posted", post_url=entry["post_url"], title=job.title
+        )
+    except Exception:
+        pass
 
 
 def delete_posted_records(record_ids: List[str]):

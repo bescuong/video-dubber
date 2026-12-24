@@ -32,7 +32,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStream()
 
-EMBEDDED_APP_VERSION = "4.1.1"
+EMBEDDED_APP_VERSION = "4.8.6"
 
 
 def _boot_hotpatch_if_newer():
@@ -49,7 +49,7 @@ def _boot_hotpatch_if_newer():
         hp_app_p = hp_dir / "app.py"
         if not (manifest_p.is_file() and hp_app_p.is_file()):
             return
-        mdata = _json.loads(manifest_p.read_text(encoding="utf-8"))
+        mdata = _json.loads(manifest_p.read_text(encoding="utf-8-sig"))
         v_hp = tuple(int(x) for x in _re.findall(r"\d+", str(mdata.get("version", "0")))[:4])
         v_em = tuple(int(x) for x in _re.findall(r"\d+", EMBEDDED_APP_VERSION)[:4])
         if v_hp <= v_em:
@@ -90,6 +90,7 @@ from dubber import (
     hw_profile,
     llm_engine,
     media,
+    native_jk_tts,
     omnivoice_tts,
     pipeline,
     reup,
@@ -97,6 +98,7 @@ from dubber import (
     ui_theme,
     updater,
     video_player,
+    vieneu_tts,
     voice_recorder,
 )
 from dubber.config import (
@@ -113,7 +115,7 @@ from dubber.login_dialog import LoginDialog
 import cv2
 import numpy as np
 from PySide6.QtCore import QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -244,6 +246,34 @@ class VoicePreviewWorker(QThread):
                     pitch_hz=self.pitch_hz,
                     out_wav_path=out_wav,
                 )
+            elif self.engine == "vieneu_vi":
+                spec = self.voice_or_preset or "vn:Thiện Minh"
+                if spec.lower() == "vn:auto_roles":
+                    spec = "vn:Thiện Minh"
+                vieneu_tts.synthesize_vieneu_wav(
+                    voice_spec=spec,
+                    text=self.text,
+                    out_wav=out_wav,
+                    ref_audio_path=self.ref_audio_path,
+                    speech_speed=self.speech_speed,
+                    pitch_hz=self.pitch_hz,
+                    emotion="auto",
+                    use_gpu=self.use_gpu,
+                )
+            elif self.engine in ("voicevox", "supertonic_ko"):
+                spec = self.voice_or_preset
+                if spec.lower() == "vv:auto_roles":
+                    spec = "vv:13"
+                elif spec.lower() == "st2:auto_roles":
+                    spec = "st2:M1"
+                native_jk_tts.synthesize_native_jk_wav(
+                    voice_spec=spec,
+                    text=self.text,
+                    out_wav=out_wav,
+                    speech_speed=self.speech_speed,
+                    pitch_hz=self.pitch_hz,
+                    use_gpu=self.use_gpu,
+                )
             else:
                 from dubber.tts import synthesize_preview_wav
                 synthesize_preview_wav(
@@ -267,11 +297,28 @@ class _GeminiTestWorker(QThread):
 
     def __init__(self, raw_keys: str):
         super().__init__()
+        studio_tabs.keep_qthread_alive(self)
         self.raw_keys = raw_keys
 
     def run(self):
         ok, msg, models = gemini_translate.test_gemini_api_key(self.raw_keys)
         self.done_sig.emit(ok, msg, models)
+
+
+class _GeminiSaveWorker(QThread):
+    done_sig = Signal(bool, str)
+
+    def __init__(self, raw_keys: str):
+        super().__init__()
+        studio_tabs.keep_qthread_alive(self)
+        self.raw_keys = raw_keys
+
+    def run(self):
+        try:
+            ok, msg = auth.save_account_gemini_key(self.raw_keys)
+            self.done_sig.emit(bool(ok), str(msg))
+        except Exception as e:
+            self.done_sig.emit(False, str(e))
 
 
 class GeminiKeyDialog(QDialog):
@@ -280,12 +327,16 @@ class GeminiKeyDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._test_worker: _GeminiTestWorker | None = None
+        self._save_worker: _GeminiSaveWorker | None = None
+        self._mode = getattr(parent, "_theme_mode", None) or ui_theme.load_theme_mode()
         self.setWindowTitle("Cấu hình khóa Gemini API (Lưu theo Tài khoản)")
-        self.setFixedSize(560, 470)
+        self.setFixedSize(570, 480)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.setStyleSheet(ui_theme.build_app_stylesheet(self._mode))
         self._build_ui()
 
     def _build_ui(self):
+        t = ui_theme.get_tokens(self._mode)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
         lay.setSpacing(10)
@@ -295,11 +346,11 @@ class GeminiKeyDialog(QDialog):
 
         hdr = QLabel("🔑 Khóa Google Gemini API — Dịch Kịch Bản Chuẩn Văn Phong")
         hdr.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        hdr.setStyleSheet("color: #111827;")
+        hdr.setStyleSheet(f"color: {t['text_primary']}; background: transparent;")
         lay.addWidget(hdr)
 
         acc_lbl = QLabel(f"👤 Đang lưu riêng cho tài khoản: {email_str} (tự đồng bộ theo tài khoản của bạn)")
-        acc_lbl.setStyleSheet("color: #1d4ed8; font-weight: 600; font-size: 12px;")
+        acc_lbl.setStyleSheet(f"color: {t['accent_tint_text']}; font-weight: 700; font-size: 12px; background: transparent;")
         lay.addWidget(acc_lbl)
 
         cascade_info = QLabel(
@@ -309,14 +360,11 @@ class GeminiKeyDialog(QDialog):
             "• Giọng đọc & Nhận dạng Cloud: Gemini 4/3.8 Live TTS (Không giới hạn lượt!) + Gemini Transcribe 1 (300+ lượt)"
         )
         cascade_info.setWordWrap(True)
-        cascade_info.setStyleSheet(
-            "background: #f3f4f6; color: #374151; border: 1px solid #e5e7eb; "
-            "border-radius: 6px; padding: 8px 10px; font-size: 11px;"
-        )
+        cascade_info.setStyleSheet(ui_theme.info_banner_css(self._mode, font_px=11.2, pad="8px 10px"))
         lay.addWidget(cascade_info)
 
         lbl_input = QLabel("Nhập khóa Gemini API (có thể nhập nhiều khóa, mỗi khóa 1 dòng để tăng hạn mức):")
-        lbl_input.setStyleSheet("font-weight: bold; font-size: 12px;")
+        lbl_input.setStyleSheet(f"color: {t['text_primary']}; font-weight: 700; font-size: 12px; background: transparent;")
         lay.addWidget(lbl_input)
 
         self.txt_keys = QPlainTextEdit()
@@ -329,27 +377,30 @@ class GeminiKeyDialog(QDialog):
         self.txt_status = QPlainTextEdit()
         self.txt_status.setReadOnly(True)
         self.txt_status.setPlaceholderText("Bấm '🧪 Kiểm tra kết nối' để xác nhận khóa API và danh sách Model khả dụng...")
-        self.txt_status.setStyleSheet("background: #f9fafb; font-family: Consolas; font-size: 11px;")
+        self.txt_status.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {t['bg_subtle']}; color: {t['text_primary']}; "
+            f"border: 1px solid {t['border_subtle']}; border-radius: 8px; font-family: Consolas; font-size: 11px; }}"
+        )
         lay.addWidget(self.txt_status, 1)
 
         btn_row = QHBoxLayout()
         btn_get_key = QPushButton("🌐 Lấy khóa API miễn phí")
         btn_get_key.setCursor(Qt.PointingHandCursor)
+        btn_get_key.setStyleSheet(ui_theme.btn_subtle_css(self._mode, font_px=12, pad="7px 12px"))
         btn_get_key.clicked.connect(self._open_ai_studio)
 
         self.btn_test = QPushButton("🧪 Kiểm tra kết nối")
         self.btn_test.setCursor(Qt.PointingHandCursor)
+        self.btn_test.setStyleSheet(ui_theme.btn_tonal_css(self._mode, font_px=12, pad="7px 12px"))
         self.btn_test.clicked.connect(self._run_test)
 
         self.btn_save = QPushButton("💾 Lưu khóa theo tài khoản")
         self.btn_save.setCursor(Qt.PointingHandCursor)
-        self.btn_save.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; padding: 7px 16px; border-radius: 6px; }"
-            "QPushButton:hover { background-color: #15803d; }"
-        )
+        self.btn_save.setStyleSheet(ui_theme.btn_primary_css(self._mode, font_px=12.5, pad="7px 16px"))
         self.btn_save.clicked.connect(self._save_key)
 
         btn_close = QPushButton("Đóng")
+        btn_close.setCursor(Qt.PointingHandCursor)
         btn_close.clicked.connect(self.reject)
 
         btn_row.addWidget(btn_get_key)
@@ -392,8 +443,14 @@ class GeminiKeyDialog(QDialog):
             QMessageBox.warning(self, "Khóa không hợp lệ", "Định dạng khóa API quá ngắn hoặc không hợp lệ.")
             return
         self.btn_save.setEnabled(False)
-        ok, msg = auth.save_account_gemini_key(raw)
+        self.btn_save.setText("⏳ Đang lưu...")
+        self._save_worker = _GeminiSaveWorker(raw)
+        self._save_worker.done_sig.connect(self._on_save_done)
+        self._save_worker.start()
+
+    def _on_save_done(self, ok: bool, msg: str):
         self.btn_save.setEnabled(True)
+        self.btn_save.setText("💾 Lưu khóa theo tài khoản")
         if ok:
             QMessageBox.information(self, "Đã lưu khóa API", msg)
             self.accept()
@@ -1226,16 +1283,19 @@ class BatchTableWidget(QTableWidget):
             ev.acceptProposedAction()
 
     def dropEvent(self, ev: QDropEvent):
+        from dubber import storage_optimizer
         paths = []
         for u in ev.mimeData().urls():
             p = u.toLocalFile()
-            if Path(p).suffix.lower() in VIDEO_EXTS:
+            if os.path.isfile(p) and storage_optimizer.is_valid_scannable_video(p):
                 paths.append(p)
             elif os.path.isdir(p):
-                for root, _, files in os.walk(p):
+                for root, dirs, files in os.walk(p):
+                    dirs[:] = [d for d in dirs if not storage_optimizer.is_ignored_walk_dir(d)]
                     for f in files:
-                        if Path(f).suffix.lower() in VIDEO_EXTS:
-                            paths.append(str(Path(root) / f))
+                        fp = str(Path(root) / f)
+                        if storage_optimizer.is_valid_scannable_video(fp):
+                            paths.append(fp)
         if paths:
             self.files_dropped.emit(paths)
 
@@ -1252,8 +1312,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Video Dubber Studio v{APP_VERSION} — Dịch & Lồng tiếng Video AI")
         self.setWindowIcon(_app_icon())
-        self.resize(1420, 900)
+        saved_prefs = ui_theme.load_ui_prefs()
+        init_w = max(1080, int(saved_prefs.get("win_w", 1420) or 1420))
+        init_h = max(730, int(saved_prefs.get("win_h", 900) or 900))
+        self.resize(init_w, init_h)
         self.setMinimumSize(1060, 720)
+        if bool(saved_prefs.get("win_max", False)):
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
 
         self.video_path: str = ""
         self.video_info: dict = {}
@@ -1261,9 +1326,10 @@ class MainWindow(QMainWindow):
         self.worker: PipelineWorker | None = None
         self.batch_worker: BatchWorker | None = None
         self._global_logs: list[str] = []
+        self._pending_log_lines: list[str] = []
         self._logs_dialog: video_player.SystemLogsDialog | None = None
         self._open_players: list[video_player.VideoPlayerDialog] = []
-        self._sidebar_collapsed: bool = False
+        self._sidebar_collapsed: bool = bool(saved_prefs.get("sidebar_collapsed", False))
         self._preview_worker: VoicePreviewWorker | None = None
         self._upd_worker: updater.UpdateCheckWorker | None = None
         self._verify_worker: SessionVerifyWorker | None = None
@@ -1276,7 +1342,22 @@ class MainWindow(QMainWindow):
         self._active_ws_idx = 0
         self._active_right_idx = 0
 
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(45)
+        self._log_flush_timer.timeout.connect(self._flush_pending_logs)
+
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.setInterval(20)
+        self._scrub_timer.timeout.connect(self._flush_scrub_frame)
+
         self._build_ui()
+        if hasattr(self, "txt_log"):
+            self.txt_log.setMaximumBlockCount(2500)
+        if self._sidebar_collapsed:
+            self._sidebar_collapsed = False
+            self._toggle_sidebar_collapsed()
         self._apply_theme()
         self._setup_tray()
         self._refresh_voice_combo()
@@ -1286,6 +1367,10 @@ class MainWindow(QMainWindow):
         self._refresh_gemini_badge()
         prof_init = hw_profile.get_fast_ui_profile()
         self._log(f"🖥 Cấu hình tăng tốc: {prof_init.badge_text}")
+
+        for ws_i in range(6):
+            sc_ws = QShortcut(QKeySequence(f"Alt+{ws_i + 1}"), self)
+            sc_ws.activated.connect(lambda idx=ws_i: self._switch_workspace(idx))
 
         # Warm up full PyTorch CUDA / DirectML / NVIDIA Driver verification in daemon thread AFTER window shows!
         self.hw_warmup_sig.connect(self._on_hw_warmup_done)
@@ -1297,20 +1382,18 @@ class MainWindow(QMainWindow):
         self._auth_timer.timeout.connect(self._run_heartbeat_check)
         self._auth_timer.start()
 
-        # Silent startup update check after 2 seconds + silent yt-dlp auto-update + Chrome/Edge Extension Bridge
+        # Silent startup update check + silent yt-dlp auto-update + non-destructive disk hygiene
         QTimer.singleShot(2200, lambda: self._check_updates(silent=True))
         self._ytdlp_upd_w = studio_tabs.GenericTaskWorker(
             lambda log, progress, cancelled: ext_tools.update_ytdlp_async_safe(log=log)
         )
         self._ytdlp_upd_w.log_sig.connect(self._log)
         QTimer.singleShot(4500, self._ytdlp_upd_w.start)
+        QTimer.singleShot(6000, self._start_silent_storage_hygiene)
 
-        # If clipboard link watcher was enabled by user, pre-mount DownloaderTab gently after 1.8s
-        try:
-            if downloader.DownloaderSettings.load().clipboard_watch:
-                QTimer.singleShot(1800, lambda: self._ensure_workspace_tab(1))
-        except Exception:
-            pass
+        # Gentle staggered idle pre-warming so clicking ANY of the 6 workspaces switches in <2ms!
+        for delay_ms, tab_idx in ((1300, 1), (2100, 2), (2900, 4), (3700, 3)):
+            QTimer.singleShot(delay_ms, lambda i=tab_idx: (not self._signing_out) and self._ensure_workspace_tab(i))
 
         self.ext_url_sig.connect(self._on_extension_url_received)
         self._ext_bridge = downloader.ExtensionBridgeServer(
@@ -1418,20 +1501,32 @@ class MainWindow(QMainWindow):
         self.tab_queue.job_enqueued_toast.connect(self._on_job_enqueued_toast)
 
         self._nav_specs = [
-            ("🎬", "🎬   Dịch && Lồng Tiếng", "Dịch & Lồng Tiếng", self.tab_single),
-            ("⬇", "⬇   Tải Video && Nhạc", "Tải Video & Nhạc", self._lazy_tab_hosts[1]),
-            ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI", self._lazy_tab_hosts[2]),
-            ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng", self._lazy_tab_hosts[3]),
-            ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh & Lồng Tiếng Hàng Loạt", self._lazy_tab_hosts[4]),
-            ("🎞", "🎞   Hàng Chờ (0)", "Hàng Chờ Xử Lý Trung Tâm — Tạm dừng / Tiếp tục / Quản lý tác vụ (Media Encoder)", self.tab_queue),
+            ("🎬", "🎬   Dịch && Lồng Tiếng", "Dịch & Lồng Tiếng (Alt+1)", self.tab_single),
+            ("⬇", "⬇   Tải Video && Nhạc", "Tải Video & Nhạc Đa Nền Tảng (Alt+2)", self._lazy_tab_hosts[1]),
+            ("✨", "✨   Kho Công Cụ AI", "Kho Công Cụ AI — Tóm Tắt Phim, Xưởng Review, Shorts (Alt+3)", self._lazy_tab_hosts[2]),
+            ("🌐", "🌐   Đa Kênh && Xu Hướng", "Đa Kênh & Xu Hướng (Alt+4)", self._lazy_tab_hosts[3]),
+            ("📺", "📺   Quét Kênh && Hàng Loạt", "Quét Kênh Theo Dõi & Xử Lý Hàng Loạt (Alt+5)", self._lazy_tab_hosts[4]),
+            ("🎞", "🎞   Hàng Chờ (0)", "Hàng Chờ Xử Lý Trung Tâm — Tạm dừng / Tiếp tục / Quản lý tác vụ (Alt+6)", self.tab_queue),
         ]
         self._nav_buttons: list[QPushButton] = []
+        self._nav_sec_lbls: list[QLabel] = []
+        section_headers = {0: "SẢN XUẤT & AI", 3: "KÊNH & HÀNG CHỜ"}
         for idx, (_icon, nav_title, nav_tip, page_w) in enumerate(self._nav_specs):
+            if idx in section_headers:
+                if idx > 0:
+                    sb.addSpacing(4)
+                sec_l = QLabel(section_headers[idx])
+                sec_l.setStyleSheet(
+                    "color: #52525b; font-size: 10px; font-weight: 800; letter-spacing: 0.8px; "
+                    "padding: 2px 6px 1px 6px; background: transparent; border: none;"
+                )
+                sb.addWidget(sec_l)
+                self._nav_sec_lbls.append(sec_l)
             self.workspace_stack.addWidget(page_w)
             btn = QPushButton(nav_title)
             btn.setToolTip(nav_tip)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setMinimumHeight(42)
+            btn.setMinimumHeight(40)
             btn.clicked.connect(lambda _=False, i=idx: self._switch_workspace(i))
             sb.addWidget(btn)
             self._nav_buttons.append(btn)
@@ -1480,6 +1575,19 @@ class MainWindow(QMainWindow):
         self.btn_gemini_key.setToolTip("Nhập hoặc quản lý khóa Gemini API lưu riêng theo tài khoản")
         self.btn_gemini_key.clicked.connect(self._open_gemini_key_dialog)
         sb.addWidget(self.btn_gemini_key)
+
+        self.btn_clean_disk = QPushButton("🧹 Dọn rác & Tối ưu ổ")
+        self.btn_clean_disk.setCursor(Qt.PointingHandCursor)
+        self.btn_clean_disk.setMinimumHeight(34)
+        self.btn_clean_disk.setToolTip(
+            "Dọn sạch tệp rác tạm, tệp tải dở (.part), thư mục rỗng, bản tải trùng và cô lập thư mục nháp giúp ổ đĩa nhẹ & mở siêu mượt"
+        )
+        self.btn_clean_disk.setStyleSheet(
+            "QPushButton { background: #18181b; color: #5eead4; border: 1px solid #115e59; padding: 5px 10px; border-radius: 7px; font-weight: 700; font-size: 12px; }"
+            "QPushButton:hover { background: #134e4a; color: #ffffff; }"
+        )
+        self.btn_clean_disk.clicked.connect(self._open_storage_optimizer_dialog)
+        sb.addWidget(self.btn_clean_disk)
 
         self.btn_check_upd = QPushButton("🔄 Kiểm tra cập nhật")
         self.btn_check_upd.setCursor(Qt.PointingHandCursor)
@@ -1593,40 +1701,64 @@ class MainWindow(QMainWindow):
         self._switch_workspace(0)
 
     def _ensure_workspace_tab(self, idx: int):
-        """Mount secondary Studio tabs on-demand in <70ms so initial MainWindow launch is instantaneous!"""
+        """Mount secondary Studio tabs cleanly with suppressed intermediate repaints so tab switching is instant!"""
         mode = getattr(self, "_theme_mode", "light")
         if idx == 1 and self.tab_downloader is None:
             host = self._lazy_tab_hosts[1]
-            self.tab_downloader = studio_tabs.DownloaderTab(self)
-            self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
-            self.tab_downloader.apply_theme(mode)
-            host.layout().addWidget(self.tab_downloader)
+            host.setUpdatesEnabled(False)
+            try:
+                self.tab_downloader = studio_tabs.DownloaderTab(self)
+                self.tab_downloader.send_to_dubber.connect(self._receive_video_from_other_tab)
+                self.tab_downloader.apply_theme(mode)
+                host.layout().addWidget(self.tab_downloader)
+            finally:
+                host.setUpdatesEnabled(True)
         elif idx == 2 and self.tab_content is None:
             host = self._lazy_tab_hosts[2]
-            self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
-            self.tab_content.apply_theme(mode)
-            host.layout().addWidget(self.tab_content)
+            host.setUpdatesEnabled(False)
+            try:
+                self.tab_content = studio_tabs.ContentStudioTab(self._get_current_ai_prefs, self)
+                self.tab_content.apply_theme(mode)
+                host.layout().addWidget(self.tab_content)
+            finally:
+                host.setUpdatesEnabled(True)
         elif idx == 3 and self.tab_social is None:
             host = self._lazy_tab_hosts[3]
-            self.tab_social = studio_tabs.SocialEcosystemTab(self)
-            self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
-            self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
-            self.tab_social.apply_theme(mode)
-            host.layout().addWidget(self.tab_social)
+            host.setUpdatesEnabled(False)
+            try:
+                self.tab_social = studio_tabs.SocialEcosystemTab(self)
+                self.tab_social.send_to_dubber.connect(self._receive_video_from_other_tab)
+                self.tab_social.enqueue_download_urls.connect(self._enqueue_urls_from_trending)
+                self.tab_social.apply_theme(mode)
+                host.layout().addWidget(self.tab_social)
+            finally:
+                host.setUpdatesEnabled(True)
         elif idx == 4 and self.tab_batch is None:
             from dubber import batch_studio
             host = self._lazy_tab_hosts[4]
-            self.tab_batch = batch_studio.BatchStudioTab(
-                get_settings_fn=self._collect_settings,
-                append_global_log_fn=self._log,
-                open_logs_dialog_fn=self._open_system_logs_dialog,
-                parent=self,
-            )
-            self.batch_studio = self.tab_batch
-            self.ed_batch_out = self.batch_studio.ed_batch_out
-            self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
-            self.batch_studio.apply_theme(mode)
-            host.layout().addWidget(self.tab_batch)
+            host.setUpdatesEnabled(False)
+            try:
+                self.tab_batch = batch_studio.BatchStudioTab(
+                    get_settings_fn=self._collect_settings,
+                    append_global_log_fn=self._log,
+                    open_logs_dialog_fn=self._open_system_logs_dialog,
+                    parent=self,
+                )
+                self.batch_studio = self.tab_batch
+                self.ed_batch_out = self.batch_studio.ed_batch_out
+                self.tab_batch.send_to_dubber.connect(self._receive_video_from_other_tab)
+                if hasattr(self.tab_batch, "send_to_recap"):
+                    self.tab_batch.send_to_recap.connect(self._receive_video_for_recap)
+                self.batch_studio.apply_theme(mode)
+                host.layout().addWidget(self.tab_batch)
+            finally:
+                host.setUpdatesEnabled(True)
+
+    def _receive_video_for_recap(self, path_or_url: str):
+        self._switch_workspace(2)
+        if self.tab_content is not None:
+            self.tab_content._open_tool_page(2, "🎞  Tóm Tắt Phim & Chia Tập AI")
+            self.tab_content.ed_rc_src.setText(str(path_or_url))
 
     def _switch_workspace(self, idx: int):
         self._ensure_workspace_tab(idx)
@@ -1657,9 +1789,13 @@ class MainWindow(QMainWindow):
         self._lbl_brand.setVisible(not c)
         self._lbl_ver.setVisible(not c)
         self._lbl_tag.setVisible(not c)
+        for sec_l in getattr(self, "_nav_sec_lbls", []):
+            sec_l.setVisible(not c)
         self._lbl_gpu.setVisible(not c)
         self.btn_sys_logs.setVisible(not c)
         self.btn_gemini_key.setVisible(not c)
+        if hasattr(self, "btn_clean_disk"):
+            self.btn_clean_disk.setVisible(not c)
         self.btn_check_upd.setVisible(not c)
         self._acc_card.setVisible(not c)
         self.btn_toggle_sidebar.setText("◨" if c else "◧")
@@ -1745,6 +1881,10 @@ class MainWindow(QMainWindow):
         a_save = m_file.addAction("💾 Lưu bản dịch hiện tại")
         a_save.setShortcut("Ctrl+S")
         a_save.triggered.connect(self._save_edits)
+
+        a_clean = m_file.addAction("🧹 Dọn Rác Hệ Thống & Tối Ưu Thư Mục Dự Án...")
+        a_clean.setShortcut("Ctrl+Shift+D")
+        a_clean.triggered.connect(self._open_storage_optimizer_dialog)
 
         m_file.addSeparator()
         a_quit = m_file.addAction("Thoát ứng dụng")
@@ -2189,12 +2329,17 @@ class MainWindow(QMainWindow):
         self.cb_tts_engine.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cb_tts_engine.setMinimumContentsLength(10)
         self.cb_tts_engine.addItem("🔥 Giọng OmniVoice AI (Clone / Bản xứ)", "omnivoice")
+        self.cb_tts_engine.addItem("🇻🇳 Giọng Việt VieNeu v3.8 (3 Miền Bắc/Trung/Nam · 48kHz Cảm xúc)", "vieneu_vi")
         self.cb_tts_engine.addItem("✨ Giọng Gemini 4 Live AI (0% CPU/GPU · Không giới hạn)", "gemini_live")
+        self.cb_tts_engine.addItem("🇯🇵 Giọng Nhật VOICEVOX (Chuẩn Review Nhật · Tự đổi cảm xúc ONNX)", "voicevox")
+        self.cb_tts_engine.addItem("🇰🇷 Giọng Hàn Supertonic-2 (Chuẩn Hàn Quốc · Đa cảm xúc ONNX)", "supertonic_ko")
         self.cb_tts_engine.addItem("☁️ Giọng Edge Neural (Online siêu nhanh)", "edge")
         _hw_p = hw_profile.get_fast_ui_profile()
         _has_any_gpu = _hw_p.cuda_available or (_hw_p.vendor in ("amd", "intel") and _hw_p.vram_gb >= 2.5)
         if not omnivoice_tts.is_omnivoice_available() or not _has_any_gpu:
-            self.cb_tts_engine.setCurrentIndex(2)
+            idx_ed = self.cb_tts_engine.findData("edge")
+            if idx_ed >= 0:
+                self.cb_tts_engine.setCurrentIndex(idx_ed)
         self.cb_tts_engine.currentIndexChanged.connect(self._sync_tts_engine_ui)
 
         self.cb_diarize_mode = QComboBox()
@@ -2268,8 +2413,54 @@ class MainWindow(QMainWindow):
         self.cb_gemini_voice.currentIndexChanged.connect(self._sync_tts_engine_ui)
         gem_v_h.addWidget(self.cb_gemini_voice, 1)
 
+        self.w_voicevox_box = QWidget()
+        vv_v_h = QHBoxLayout(self.w_voicevox_box)
+        vv_v_h.setContentsMargins(0, 0, 0, 0)
+        vv_v_h.setSpacing(6)
+        self.cb_voicevox_voice = QComboBox()
+        self.cb_voicevox_voice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_voicevox_voice.setMinimumContentsLength(14)
+        self.cb_voicevox_voice.setMinimumWidth(240)
+        for vv_id, vv_lbl, _vv_g in native_jk_tts.VOICEVOX_PRESETS:
+            self.cb_voicevox_voice.addItem(vv_lbl, vv_id)
+        self.cb_voicevox_voice.currentIndexChanged.connect(self._sync_tts_engine_ui)
+        vv_v_h.addWidget(self.cb_voicevox_voice, 1)
+
+        self.w_supertonic_box = QWidget()
+        st_v_h = QHBoxLayout(self.w_supertonic_box)
+        st_v_h.setContentsMargins(0, 0, 0, 0)
+        st_v_h.setSpacing(6)
+        self.cb_supertonic_voice = QComboBox()
+        self.cb_supertonic_voice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_supertonic_voice.setMinimumContentsLength(14)
+        self.cb_supertonic_voice.setMinimumWidth(240)
+        for st_id, st_lbl, _st_g in native_jk_tts.SUPERTONIC_KO_PRESETS:
+            self.cb_supertonic_voice.addItem(st_lbl, st_id)
+        self.cb_supertonic_voice.currentIndexChanged.connect(self._sync_tts_engine_ui)
+        st_v_h.addWidget(self.cb_supertonic_voice, 1)
+
+        self.w_vieneu_box = QWidget()
+        vn_v_h = QHBoxLayout(self.w_vieneu_box)
+        vn_v_h.setContentsMargins(0, 0, 0, 0)
+        vn_v_h.setSpacing(6)
+        self.cb_vieneu_voice = QComboBox()
+        self.cb_vieneu_voice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_vieneu_voice.setMinimumContentsLength(14)
+        self.cb_vieneu_voice.setMinimumWidth(230)
+        self._refresh_vieneu_presets_combo()
+        self.cb_vieneu_voice.currentIndexChanged.connect(self._sync_tts_engine_ui)
+        btn_rec_vn = QPushButton("🎙 Thu giọng")
+        btn_rec_vn.setCursor(Qt.PointingHandCursor)
+        btn_rec_vn.setToolTip("Thu giọng thật của bạn qua Micro để VieNeu-TTS v3.8 nhân bản giọng Tiếng Việt chuẩn 48kHz")
+        btn_rec_vn.clicked.connect(self._open_voice_recorder_dialog)
+        vn_v_h.addWidget(self.cb_vieneu_voice, 1)
+        vn_v_h.addWidget(btn_rec_vn)
+
         r_voice_main.addWidget(self.w_omni_box, 1)
+        r_voice_main.addWidget(self.w_vieneu_box, 1)
         r_voice_main.addWidget(self.w_gemini_box, 1)
+        r_voice_main.addWidget(self.w_voicevox_box, 1)
+        r_voice_main.addWidget(self.w_supertonic_box, 1)
         r_voice_main.addWidget(self.w_edge_box, 1)
         tts_sec_v.addLayout(r_voice_main)
 
@@ -2853,16 +3044,34 @@ class MainWindow(QMainWindow):
     def _sync_tts_engine_ui(self):
         eng = self.cb_tts_engine.currentData() or "omnivoice"
         is_omni = eng == "omnivoice"
+        is_vn = eng == "vieneu_vi"
         is_gem_live = eng == "gemini_live"
+        is_vv = eng == "voicevox"
+        is_st = eng == "supertonic_ko"
         self.w_omni_box.setVisible(is_omni)
+        if hasattr(self, "w_vieneu_box"):
+            self.w_vieneu_box.setVisible(is_vn)
         if hasattr(self, "w_gemini_box"):
             self.w_gemini_box.setVisible(is_gem_live)
-        self.w_edge_box.setVisible(not is_omni and not is_gem_live)
+        if hasattr(self, "w_voicevox_box"):
+            self.w_voicevox_box.setVisible(is_vv)
+        if hasattr(self, "w_supertonic_box"):
+            self.w_supertonic_box.setVisible(is_st)
+        self.w_edge_box.setVisible(not (is_omni or is_vn or is_gem_live or is_vv or is_st))
         preset = self.cb_omni_preset.currentData() or "design_auto"
         self.w_omni_ref_row.setVisible(is_omni and preset == "clone_file")
-        if is_gem_live:
+        if is_vn:
+            vn_p = self.cb_vieneu_voice.currentData() or "vn:auto_roles"
+            self.cb_diarize_mode.setEnabled(vn_p == "vn:auto_roles")
+        elif is_gem_live:
             gv = self.cb_gemini_voice.currentData() or "auto_roles"
             self.cb_diarize_mode.setEnabled(gv == "auto_roles")
+        elif is_vv:
+            vv_p = self.cb_voicevox_voice.currentData() or "vv:auto_roles"
+            self.cb_diarize_mode.setEnabled(vv_p == "vv:auto_roles")
+        elif is_st:
+            st_p = self.cb_supertonic_voice.currentData() or "st2:auto_roles"
+            self.cb_diarize_mode.setEnabled(st_p == "st2:auto_roles")
         else:
             self.cb_diarize_mode.setEnabled((not is_omni) or (preset in ("design_auto", "clone_auto")))
 
@@ -2937,6 +3146,39 @@ class MainWindow(QMainWindow):
                 voice_or_preset=gv_preset,
                 text=sample_txt,
                 target_lang=lang_code,
+                speech_speed=sp_val,
+                pitch_hz=pitch_val,
+            )
+        elif eng == "vieneu_vi":
+            vn_sample = SAMPLE_PREVIEW_TEXT["vi"]
+            vn_preset = self.cb_vieneu_voice.currentData() or "vn:Thiện Minh"
+            self.btn_preview_omni.setEnabled(False)
+            self.btn_preview_omni.setText("⏳ Đang tải/tạo...")
+            self._preview_worker = VoicePreviewWorker(
+                engine="vieneu_vi",
+                voice_or_preset=vn_preset,
+                text=vn_sample,
+                target_lang="vi",
+                use_gpu=self.chk_gpu.isChecked(),
+                speech_speed=sp_val,
+                pitch_hz=pitch_val,
+            )
+        elif eng in ("voicevox", "supertonic_ko"):
+            jk_lang = "ja" if eng == "voicevox" else "ko"
+            jk_sample = SAMPLE_PREVIEW_TEXT.get(jk_lang, sample_txt)
+            jk_preset = (
+                (self.cb_voicevox_voice.currentData() or "vv:13")
+                if eng == "voicevox"
+                else (self.cb_supertonic_voice.currentData() or "st2:M1")
+            )
+            self.btn_preview_omni.setEnabled(False)
+            self.btn_preview_omni.setText("⏳ Đang tải/tạo...")
+            self._preview_worker = VoicePreviewWorker(
+                engine=eng,
+                voice_or_preset=jk_preset,
+                text=jk_sample,
+                target_lang=jk_lang,
+                use_gpu=self.chk_gpu.isChecked(),
                 speech_speed=sp_val,
                 pitch_hz=pitch_val,
             )
@@ -3128,9 +3370,45 @@ class MainWindow(QMainWindow):
                 )
 
     # ------------------------------------------------------------------ Video & Preview
+    def _collect_active_project_dirs(self) -> list[str]:
+        dirs: list[str] = []
+        if self.video_path:
+            dirs.append(str(Path(self.video_path).parent))
+        if hasattr(self, "ed_output") and self.ed_output.text().strip():
+            dirs.append(str(Path(self.ed_output.text().strip()).parent))
+        if getattr(self, "batch_studio", None) is not None:
+            b_out = self.batch_studio.ed_batch_out.text().strip()
+            if b_out:
+                dirs.append(b_out)
+        return dirs
+
+    def _start_silent_storage_hygiene(self):
+        if self._signing_out:
+            return
+        extra_d = self._collect_active_project_dirs()
+
+        def _bg_clean():
+            try:
+                from dubber import storage_optimizer
+                storage_optimizer.run_silent_startup_hygiene(extra_dirs=extra_d)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_clean, name="VD-DiskHygiene", daemon=True).start()
+
+    def _open_storage_optimizer_dialog(self):
+        from dubber import storage_optimizer
+        storage_optimizer.open_storage_optimizer_dialog(
+            parent=self,
+            extra_dirs=self._collect_active_project_dirs(),
+            log_fn=self._log,
+            theme_mode=getattr(self, "_theme_mode", "light"),
+        )
+
     def _browse_video(self):
+        start_dir = str(Path(self.video_path).parent) if (self.video_path and os.path.exists(self.video_path)) else ""
         p, _ = QFileDialog.getOpenFileName(
-            self, "Chọn video đầu vào", "",
+            self, "Chọn video đầu vào", start_dir,
             "Video (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts);;Tất cả (*.*)"
         )
         if p:
@@ -3144,7 +3422,7 @@ class MainWindow(QMainWindow):
 
     def _load_video(self, path: str):
         try:
-            info = media.probe(path)
+            info = media.get_cached_probe(path) or media.probe(path)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi đọc video", str(e))
             return
@@ -3236,8 +3514,14 @@ class MainWindow(QMainWindow):
         return frame, t
 
     def _on_scrub(self, _val):
+        dur = float((self.video_info or {}).get("duration", 0.0) or 0.0)
+        t = (self.slider_time.value() / 1000.0) * max(0.01, dur)
+        self.lbl_time.setText(f"{_fmt_mmss(t)} / {_fmt_mmss(dur)}")
+        self._scrub_timer.start(20)
+
+    def _flush_scrub_frame(self):
         frame, t = self._read_current_frame()
-        dur = self.video_info.get("duration", 0.0)
+        dur = float((self.video_info or {}).get("duration", 0.0) or 0.0)
         self.lbl_time.setText(f"{_fmt_mmss(t)} / {_fmt_mmss(dur)}")
         if frame is not None:
             self._draw_scan_region_and_show(frame)
@@ -3400,9 +3684,15 @@ class MainWindow(QMainWindow):
         self.btn_view_script.setText(f"📝 Kịch bản && Phân vai ({n})" if n > 0 else "📝 Kịch bản && Phân vai")
 
     def _populate_table(self, segments: list[dict]):
-        self.table.setRowCount(0)
-        for seg in segments:
-            self._insert_row(seg)
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(0)
+            for seg in segments:
+                self._insert_row(seg)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
         self._refresh_script_count_badge()
 
     def _insert_row(self, seg: dict):
@@ -3570,7 +3860,10 @@ class MainWindow(QMainWindow):
             min_gap_ms=int(self.sp_gap_ms.value()),
             keep_orig_audio_track=self.chk_keep_track2.isChecked(),
             tts_engine=self.cb_tts_engine.currentData() or "omnivoice",
+            vieneu_preset=(self.cb_vieneu_voice.currentData() or "vn:auto_roles") if hasattr(self, "cb_vieneu_voice") else "vn:auto_roles",
             gemini_voice_preset=(self.cb_gemini_voice.currentData() or "auto_roles") if hasattr(self, "cb_gemini_voice") else "auto_roles",
+            voicevox_preset=(self.cb_voicevox_voice.currentData() or "vv:auto_roles") if hasattr(self, "cb_voicevox_voice") else "vv:auto_roles",
+            supertonic_ko_preset=(self.cb_supertonic_voice.currentData() or "st2:auto_roles") if hasattr(self, "cb_supertonic_voice") else "st2:auto_roles",
             omnivoice_preset=self.cb_omni_preset.currentData() or "design_auto",
             omnivoice_ref_audio=self.ed_omni_ref.text().strip(),
             omnivoice_steps=int(self.cb_omni_steps.currentData() or 16),
@@ -3620,9 +3913,28 @@ class MainWindow(QMainWindow):
             self.cb_omni_preset.setCurrentIndex(idx)
         self.cb_omni_preset.blockSignals(False)
 
+    def _refresh_vieneu_presets_combo(self):
+        if not hasattr(self, "cb_vieneu_voice"):
+            return
+        cur = self.cb_vieneu_voice.currentData() if self.cb_vieneu_voice.count() else "vn:auto_roles"
+        self.cb_vieneu_voice.blockSignals(True)
+        self.cb_vieneu_voice.clear()
+        for vn_id, vn_lbl, _vn_g in vieneu_tts.VIENEU_PRESETS:
+            self.cb_vieneu_voice.addItem(vn_lbl, vn_id)
+        for sv in voice_recorder.list_saved_voices():
+            self.cb_vieneu_voice.addItem(
+                f"🎙 Giọng của tôi (VieNeu 48kHz Clone): {sv['name']} ({sv.get('duration', 0):.1f}s)",
+                f"vn:myvoice:{sv['id']}",
+            )
+        idx = self.cb_vieneu_voice.findData(cur)
+        if idx >= 0:
+            self.cb_vieneu_voice.setCurrentIndex(idx)
+        self.cb_vieneu_voice.blockSignals(False)
+
     def _open_voice_recorder_dialog(self):
         dlg = studio_tabs.VoiceRecorderDialog(self)
         dlg.voices_changed.connect(self._refresh_omni_presets_combo)
+        dlg.voices_changed.connect(self._refresh_vieneu_presets_combo)
         if self.tab_content is not None:
             dlg.voices_changed.connect(self.tab_content._populate_recap_voices)
         dlg.exec()
@@ -3842,12 +4154,22 @@ class MainWindow(QMainWindow):
         self._switch_workspace(getattr(self, "_queue_ws_idx", 5))
 
     def _log(self, msg: str):
-        self.txt_log.appendPlainText(msg)
-        self._global_logs.append(str(msg))
+        s = str(msg)
+        self._global_logs.append(s)
         if len(self._global_logs) > 4000:
             self._global_logs = self._global_logs[-2500:]
+        self._pending_log_lines.append(s)
+        if not self._log_flush_timer.isActive():
+            self._log_flush_timer.start(45)
+
+    def _flush_pending_logs(self):
+        if not self._pending_log_lines:
+            return
+        chunk = "\n".join(self._pending_log_lines)
+        self._pending_log_lines.clear()
+        self.txt_log.appendPlainText(chunk)
         if self._logs_dialog is not None and self._logs_dialog.isVisible():
-            self._logs_dialog.append_line(str(msg))
+            self._logs_dialog.append_line(chunk)
 
     def _on_analyzed(self, segments: list, _src_lang: str):
         self._populate_table(segments)
@@ -3895,8 +4217,9 @@ class MainWindow(QMainWindow):
 
             dur_str = "..."
             try:
-                info = media.probe(p_str)
-                dur_str = _fmt_mmss(info.get("duration", 0.0))
+                cached = media.get_cached_probe(p_str)
+                if cached is not None:
+                    dur_str = _fmt_mmss(cached.get("duration", 0.0))
             except Exception:
                 pass
 
@@ -3924,13 +4247,16 @@ class MainWindow(QMainWindow):
             self.batch_studio.add_local_files_dialog()
 
     def _batch_add_folder(self):
+        from dubber import storage_optimizer
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa video")
         if folder:
             paths = []
-            for root, _, files in os.walk(folder):
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = [d for d in dirs if not storage_optimizer.is_ignored_walk_dir(d)]
                 for f in files:
-                    if Path(f).suffix.lower() in VIDEO_EXTS:
-                        paths.append(str(Path(root) / f))
+                    fp = str(Path(root) / f)
+                    if storage_optimizer.is_valid_scannable_video(fp):
+                        paths.append(fp)
             if paths:
                 self._batch_add_paths(paths)
 
@@ -4115,6 +4441,15 @@ class MainWindow(QMainWindow):
                     self.batch_studio._run_worker.cancel()
                     self.batch_studio._run_worker.wait(1500)
 
+        try:
+            is_max = bool(self.isMaximized())
+            ui_theme.save_ui_pref("win_max", is_max)
+            if not is_max:
+                ui_theme.save_ui_pref("win_w", int(self.width()))
+                ui_theme.save_ui_pref("win_h", int(self.height()))
+            ui_theme.save_ui_pref("sidebar_collapsed", bool(getattr(self, "_sidebar_collapsed", False)))
+        except Exception:
+            pass
         if hasattr(self, "tab_queue"):
             self.tab_queue.shutdown_all()
 

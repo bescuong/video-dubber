@@ -609,6 +609,10 @@ def resolve_voice_for_segment(seg: dict, settings) -> str:
         return settings.custom_voice
 
     voices = get_voices_for_lang(settings.target_lang)
+    if getattr(settings, "tts_engine", "edge") == "edge":
+        cloud_only = [v for v in voices if not v.voice_id.lower().startswith(("vn:", "vv:", "st2:"))]
+        if cloud_only:
+            voices = cloud_only
     males = [v for v in voices if v.gender == "male"]
     females = [v for v in voices if v.gender == "female"]
     children = [v for v in voices if v.gender == "child"]

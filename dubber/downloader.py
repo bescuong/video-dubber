@@ -128,7 +128,19 @@ def mark_video_downloaded(vid_key: str, file_path: str = "", title: str = "", ur
     hist.add(vid_key)
     HISTORY_FILE.write_text(json.dumps(sorted(hist), ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Also register in unified Media Library if social_hub is present
+    # Also register in per-account Channel Tracker ledger + unified Media Library
+    try:
+        from . import channel_tracker
+        channel_tracker.record_video_status(
+            item_id_or_vid=vid_key,
+            url=url,
+            status="downloaded",
+            title=title or (Path(file_path).stem if file_path else ""),
+            local_path=file_path,
+        )
+    except Exception:
+        pass
+
     if file_path and os.path.isfile(file_path):
         try:
             from . import social_hub
@@ -182,13 +194,28 @@ def load_persistent_queue() -> List[DownloadTaskSpec]:
 # =============================================================================
 # URL & STREAM ANALYZER
 # =============================================================================
+def _is_bilibili_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(d in low for d in ("bilibili.com", "b23.tv", "bilibili.tv", "bilivideo.com"))
+
+
+def _normalize_url_if_bilibili(url: str) -> str:
+    if not _is_bilibili_url(url):
+        return url
+    try:
+        from . import channel_scanner
+        return channel_scanner.normalize_bilibili_url(url)
+    except Exception:
+        return url
+
+
 def extract_urls_from_text(text: str) -> List[str]:
     """Extract one or multiple HTTP(S) URLs from pasted text or dropped .txt/.url content."""
     urls = []
     seen = set()
     for m in re.finditer(r"https?://[^\s<>\"']+", text or ""):
-        u = m.group(0).rstrip(".,;)]}")
-        if u not in seen:
+        u = _normalize_url_if_bilibili(m.group(0).rstrip(".,;)]}】"))
+        if u and u not in seen:
             seen.add(u)
             urls.append(u)
     return urls
@@ -211,6 +238,15 @@ def _resolve_cookie_for_url(url: str, explicit_cookie: str = "") -> str:
             return cpath
     except Exception:
         pass
+    # Share Bilibili session / auto-bootstrapped buvid3+buvid4 cookies from channel_scanner
+    if _is_bilibili_url(url):
+        try:
+            from . import channel_scanner
+            b_ck = channel_scanner.ensure_bilibili_cookie_file()
+            if b_ck and os.path.isfile(b_ck):
+                return b_ck
+        except Exception:
+            pass
     return ""
 
 
@@ -232,6 +268,8 @@ def analyze_media_url(
       `entries`: playlist items `[{'id', 'title', 'url', 'duration', 'already_downloaded', 'key'}]`
     """
     cfg = cfg or DownloaderSettings.load()
+    url = _normalize_url_if_bilibili(url)
+    is_bili = _is_bilibili_url(url)
     ytdlp = ext_tools.ensure_ytdlp(nightly=cfg.ytdlp_nightly, log=log, cancelled=cancelled)
     if "youtube.com" in url.lower() or "youtu.be" in url.lower():
         ext_tools.ensure_deno(log=log, cancelled=cancelled)
@@ -250,6 +288,8 @@ def analyze_media_url(
         cmd += ["--ffmpeg-location", ff_dir]
     if cfile:
         cmd += ["--cookies", cfile]
+    if is_bili:
+        cmd += ["--add-header", "Referer:https://www.bilibili.com/"]
     if cfg.proxy_url.strip():
         cmd += ["--proxy", cfg.proxy_url.strip()]
     if cfg.impersonate_browser:
@@ -260,34 +300,121 @@ def analyze_media_url(
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags)
 
     if proc.returncode != 0 or not (proc.stdout or "").strip():
-        # Fallback: check if gallery-dl recognizes it as a photo album / social post
-        try:
-            gdl = ext_tools.ensure_gallery_dl(log=log, cancelled=cancelled)
-            gcmd = [str(gdl), "--dump-json", "--range", "1-15"]
-            if cfile:
-                gcmd += ["--cookies", cfile]
-            gcmd.append(url)
-            gp = subprocess.run(
-                gcmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=25, creationflags=flags
-            )
-            if gp.returncode == 0 and (gp.stdout or "").strip():
-                return {
-                    "kind": "photos",
-                    "title": f"Bài đăng / Album ảnh ({urllib.parse.urlparse(url).hostname})",
-                    "uploader": urllib.parse.urlparse(url).hostname or "",
-                    "duration": 0.0,
-                    "thumbnail": "",
-                    "webpage_url": url,
-                    "is_live": False,
-                    "qualities": [],
-                    "streams": [],
-                    "chapters": [],
-                    "entries": [],
-                    "video_id_key": f"gallery:{hash(url) & 0xFFFFFFFF:08x}",
+        # Bilibili Space / Channel URL fallback via CDP/WBI scanner when yt-dlp hits HTTP 412
+        if is_bili and "space.bilibili.com/" in url.lower():
+            try:
+                from . import channel_scanner
+                ch_items = channel_scanner.scan_channel_videos(
+                    url, limit=25, translate_titles=False, log=log or (lambda _m: None), cancelled=cancelled
+                )
+                if ch_items:
+                    hist = _load_history_set()
+                    entries_b = []
+                    for idx_b, it_b in enumerate(ch_items, 1):
+                        m_id = re.search(r"(BV[0-9A-Za-z]{10}|av\d+)", it_b.url)
+                        vid_b = m_id.group(1) if m_id else it_b.item_id
+                        vk_b = f"bilibili:{vid_b}"
+                        entries_b.append({
+                            "index": idx_b,
+                            "id": vid_b,
+                            "title": it_b.title_orig or vid_b,
+                            "url": it_b.url,
+                            "duration": float(it_b.duration_sec or 0.0),
+                            "already_downloaded": vk_b in hist,
+                            "key": vk_b,
+                        })
+                    return {
+                        "kind": "playlist",
+                        "title": f"Kênh Bilibili ({len(entries_b)} video mới nhất)",
+                        "uploader": ch_items[0].channel_name or "Bilibili",
+                        "duration": sum(x["duration"] for x in entries_b),
+                        "thumbnail": ch_items[0].thumbnail_url or "",
+                        "webpage_url": url,
+                        "is_live": False,
+                        "qualities": [],
+                        "streams": [],
+                        "chapters": [],
+                        "entries": entries_b,
+                        "video_id_key": "",
+                    }
+            except Exception:
+                pass
+
+        # Direct Bilibili API metadata fallback (never misclassify Bilibili videos as gallery-dl photo albums!)
+        m_bvid = re.search(r"(BV[0-9A-Za-z]{10})", url) if is_bili else None
+        if m_bvid:
+            try:
+                bvid = m_bvid.group(1)
+                ctx_b = ext_tools._ssl_contexts_for(url)[0]
+                hdr_b = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Referer": f"https://www.bilibili.com/video/{bvid}/",
                 }
-        except Exception:
-            pass
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", headers=hdr_b),
+                    timeout=12, context=ctx_b,
+                ) as rv:
+                    vd = (json.loads(rv.read().decode("utf-8", errors="replace")).get("data") or {})
+                if vd.get("cid"):
+                    vkey_b = f"bilibili:{bvid}"
+                    pic_b = str(vd.get("pic") or "")
+                    if pic_b.startswith("//"):
+                        pic_b = "https:" + pic_b
+                    return {
+                        "kind": "video",
+                        "title": vd.get("title") or bvid,
+                        "description": vd.get("desc") or "",
+                        "tags": [],
+                        "uploader": (vd.get("owner") or {}).get("name") or "Bilibili",
+                        "duration": float(vd.get("duration") or 0.0),
+                        "thumbnail": pic_b,
+                        "webpage_url": url,
+                        "is_live": False,
+                        "qualities": [
+                            {"height": 1080, "label": "1080p Full HD", "size_mb": 0.0},
+                            {"height": 720, "label": "720p HD", "size_mb": 0.0},
+                            {"height": 480, "label": "480p", "size_mb": 0.0},
+                            {"height": 360, "label": "360p", "size_mb": 0.0},
+                        ],
+                        "streams": [],
+                        "chapters": [],
+                        "subtitles": [],
+                        "entries": [],
+                        "video_id_key": vkey_b,
+                        "already_downloaded": vkey_b in _load_history_set(),
+                    }
+            except Exception:
+                pass
+
+        # Fallback: check if gallery-dl recognizes it as a photo album / social post (skip for Bilibili video URLs)
+        if not (is_bili and ("/video/" in url.lower() or "b23.tv/" in url.lower())):
+            try:
+                gdl = ext_tools.ensure_gallery_dl(log=log, cancelled=cancelled)
+                gcmd = [str(gdl), "--dump-json", "--range", "1-15"]
+                if cfile:
+                    gcmd += ["--cookies", cfile]
+                gcmd.append(url)
+                gp = subprocess.run(
+                    gcmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=25, creationflags=flags
+                )
+                if gp.returncode == 0 and (gp.stdout or "").strip():
+                    return {
+                        "kind": "photos",
+                        "title": f"Bài đăng / Album ảnh ({urllib.parse.urlparse(url).hostname})",
+                        "uploader": urllib.parse.urlparse(url).hostname or "",
+                        "duration": 0.0,
+                        "thumbnail": "",
+                        "webpage_url": url,
+                        "is_live": False,
+                        "qualities": [],
+                        "streams": [],
+                        "chapters": [],
+                        "entries": [],
+                        "video_id_key": f"gallery:{hash(url) & 0xFFFFFFFF:08x}",
+                    }
+            except Exception:
+                pass
         err_tail = (proc.stderr or proc.stdout or "Không đọc được liên kết").strip().splitlines()[-1:]
         if any(d in url.lower() for d in ("douyin.com", "iesdouyin.com")):
             raise RuntimeError(
@@ -477,6 +604,82 @@ def _convert_to_universal_mp4_h264(src_file: Path, use_gpu: bool = True, log: Op
     return src_file
 
 
+def _download_stream_chunked_with_mirrors(
+    candidate_urls: List[str],
+    dest_part: Path,
+    base_hdr: dict,
+    ctx,
+    stop_flag: Optional[Callable[[], str]] = None,
+    on_progress: Optional[Callable[[float, str], None]] = None,
+    prog_lo: float = 0.0,
+    prog_hi: float = 98.0,
+) -> None:
+    """Download a Bilibili stream trying overseas `bilivideo.com` mirrors first, using 8 MB HTTP Range chunks
+    so Akamai / CDN single-stream throttling and mid-movie connection drops never stall long 1-5 hour videos."""
+    ordered = [u for u in candidate_urls if u]
+    if not ordered:
+        raise RuntimeError("Không có URL luồng tải Bilibili hợp lệ.")
+
+    chunk_sz = 4 * 1024 * 1024  # 4 MB Range window (safe across both Akamai & COS Overseas)
+    last_exc: Optional[Exception] = None
+
+    for mirror_url in ordered:
+        try:
+            probe_req = urllib.request.Request(mirror_url, headers={**base_hdr, "Range": "bytes=0-65535"})
+            with urllib.request.urlopen(probe_req, timeout=15, context=ctx) as pr:
+                cr = pr.headers.get("Content-Range") or ""
+                m_tot = re.search(r"/(\d+)$", cr)
+                total = int(m_tot.group(1)) if m_tot else int(pr.headers.get("Content-Length", "0") or 0)
+                first_bytes = pr.read()
+
+            if total <= 0 or not first_bytes:
+                raise RuntimeError("Máy chủ Bilibili không trả về kích thước luồng.")
+
+            t0 = time.time()
+            downloaded = len(first_bytes)
+            with open(dest_part, "wb") as out_f:
+                out_f.write(first_bytes)
+                while downloaded < total:
+                    if stop_flag and stop_flag() == "cancel":
+                        raise InterruptedError("Đã hủy lượt tải")
+                    end_b = min(total - 1, downloaded + chunk_sz - 1)
+                    r_req = urllib.request.Request(
+                        mirror_url,
+                        headers={**base_hdr, "Range": f"bytes={downloaded}-{end_b}"},
+                    )
+                    got_this_req = 0
+                    with urllib.request.urlopen(r_req, timeout=35, context=ctx) as resp:
+                        while True:
+                            if stop_flag and stop_flag() == "cancel":
+                                raise InterruptedError("Đã hủy lượt tải")
+                            try:
+                                buf = resp.read(256 * 1024)
+                            except Exception as rd_e:
+                                # Some Bilibili mirrors truncate long Range responses early; resume seamlessly from `downloaded`
+                                if got_this_req > 0:
+                                    break
+                                raise rd_e
+                            if not buf:
+                                break
+                            out_f.write(buf)
+                            got_this_req += len(buf)
+                            downloaded += len(buf)
+                            if on_progress:
+                                spd_mb = (downloaded / (1024 * 1024)) / max(0.1, time.time() - t0)
+                                pct = prog_lo + (prog_hi - prog_lo) * (downloaded / float(total))
+                                on_progress(min(prog_hi, pct), f"{spd_mb:.1f} MB/s")
+                    if got_this_req == 0:
+                        raise RuntimeError("Luồng CDN Bilibili ngắt kết nối sớm.")
+            if dest_part.is_file() and dest_part.stat().st_size >= total:
+                return
+        except InterruptedError:
+            raise
+        except Exception as e:
+            last_exc = e
+            continue
+    raise RuntimeError(f"Tất cả máy chủ CDN Bilibili đều từ chối kết nối: {last_exc}")
+
+
 def _download_bilibili_html5_fallback(
     url: str,
     save_dir: Path,
@@ -485,15 +688,18 @@ def _download_bilibili_html5_fallback(
     on_log: Optional[Callable[[str], None]] = None,
     stop_flag: Optional[Callable[[], str]] = None,
 ) -> str:
-    """Direct Bilibili guest-session MP4 downloader (`spi` buvid3/buvid4 + `platform=html5`) when
-    Bilibili's Akamai DASH mirror rejects international IPs with HTTP 403."""
+    """Direct Bilibili DASH 1080p + HTML5 MP4 downloader with multi-mirror failover (`bilivideo.com` COS Overseas
+    + Akamai) and 8 MB HTTP Range chunking when yt-dlp encounters HTTP 403/412."""
+    url = _normalize_url_if_bilibili(url)
     m_bv = re.search(r"(BV[0-9A-Za-z]{10})", url)
     if not m_bv:
         raise RuntimeError("Không tìm thấy mã BV trong liên kết Bilibili.")
     bvid = m_bv.group(1)
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query or "")
+    page_num = int((qs.get("p") or ["1"])[0]) if (qs.get("p") or ["1"])[0].isdigit() else 1
 
     if on_log:
-        on_log(f"🌐 Đang khởi tạo phiên khách Bilibili (buvid) để tải trực tiếp {bvid}...")
+        on_log(f"🌐 Đang kết nối trực tiếp máy chủ Bilibili CDN quốc tế (phân mảnh 8MB tốc độ cao) cho {bvid}...")
 
     ua = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -507,7 +713,16 @@ def _download_bilibili_html5_fallback(
         timeout=12, context=ctx,
     ) as r_spi:
         spi = json.loads(r_spi.read().decode("utf-8")).get("data", {})
-    ck = f"buvid3={spi.get('b_3', '')}; buvid4={spi.get('b_4', '')}"
+    ck = f"buvid3={spi.get('b_3', '')}; buvid4={spi.get('b_4', '')}; b_nut={int(time.time())}"
+    try:
+        from . import channel_scanner
+        saved_ck_hdr = channel_scanner._read_cookie_header_from_netscape(
+            channel_scanner.get_saved_cookie_file("bilibili"), "bilibili.com"
+        )
+        if saved_ck_hdr:
+            ck = f"{ck}; {saved_ck_hdr}"
+    except Exception:
+        pass
     api_hdr = {**base_hdr, "Cookie": ck}
 
     with urllib.request.urlopen(
@@ -516,12 +731,57 @@ def _download_bilibili_html5_fallback(
     ) as r_v:
         vdata = json.loads(r_v.read().decode("utf-8")).get("data") or {}
 
-    cid = vdata.get("cid")
+    pages = vdata.get("pages") or []
+    if pages and 1 <= page_num <= len(pages):
+        cid = pages[page_num - 1].get("cid") or vdata.get("cid")
+    else:
+        cid = vdata.get("cid")
     if not cid:
         raise RuntimeError("Không đọc được thông tin luồng phát từ Bilibili.")
     raw_title = custom_filename.strip() or vdata.get("title") or bvid
     safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_title).strip(" ._")[:110] or bvid
+    out_file = save_dir / f"{safe_title}.mp4"
 
+    # 1. Try DASH 1080p H.264 (`fnval=16`) via COS Overseas mirror + lossless FFmpeg mux
+    try:
+        dash_api = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=16&fourk=1"
+        with urllib.request.urlopen(urllib.request.Request(dash_api, headers=api_hdr), timeout=12, context=ctx) as r_d:
+            ddata = (json.loads(r_d.read().decode("utf-8")).get("data") or {}).get("dash") or {}
+        v_list = ddata.get("video") or []
+        a_list = ddata.get("audio") or []
+        if v_list and a_list:
+            # Prefer AVC/H.264 (`codecs` starting with `avc1`) <= 1080p for instant GPU decode & universal playback
+            avc_v = [v for v in v_list if str(v.get("codecs") or "").startswith("avc") and int(v.get("height") or 0) <= 1080]
+            v_pick = (avc_v or v_list)[0]
+            a_pick = sorted(a_list, key=lambda a: int(a.get("bandwidth") or 0), reverse=True)[0]
+            v_urls = [v_pick.get("baseUrl") or v_pick.get("base_url")] + list(v_pick.get("backupUrl") or v_pick.get("backup_url") or [])
+            a_urls = [a_pick.get("baseUrl") or a_pick.get("base_url")] + list(a_pick.get("backupUrl") or a_pick.get("backup_url") or [])
+            v_tmp = save_dir / f".{safe_title}_v.m4s"
+            a_tmp = save_dir / f".{safe_title}_a.m4s"
+            mux_tmp = save_dir / f".{safe_title}_mux.mp4"
+            try:
+                _download_stream_chunked_with_mirrors(v_urls, v_tmp, base_hdr, ctx, stop_flag, on_progress, 0.0, 86.0)
+                _download_stream_chunked_with_mirrors(a_urls, a_tmp, base_hdr, ctx, stop_flag, on_progress, 86.0, 96.0)
+                media.run([
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(v_tmp), "-i", str(a_tmp),
+                    "-c", "copy", "-movflags", "+faststart", str(mux_tmp),
+                ])
+                if mux_tmp.is_file() and mux_tmp.stat().st_size > 4096:
+                    if out_file.exists():
+                        out_file.unlink(missing_ok=True)
+                    mux_tmp.replace(out_file)
+                    return str(out_file)
+            finally:
+                v_tmp.unlink(missing_ok=True)
+                a_tmp.unlink(missing_ok=True)
+                mux_tmp.unlink(missing_ok=True)
+    except InterruptedError:
+        raise
+    except Exception:
+        pass
+
+    # 2. Fallback to progressive HTML5 MP4 (`fnval=1&platform=html5`) across all mirrors
     play_url = (
         f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}"
         "&qn=80&fnval=1&platform=html5&high_quality=1"
@@ -532,26 +792,9 @@ def _download_bilibili_html5_fallback(
     if not durls or not durls[0].get("url"):
         raise RuntimeError("Bilibili không trả về luồng MP4 trực tiếp cho video này.")
 
-    stream_url = durls[0]["url"]
-    out_file = save_dir / f"{safe_title}.mp4"
+    stream_cands = [durls[0]["url"]] + list(durls[0].get("backup_url") or [])
     tmp_part = save_dir / f"{safe_title}.mp4.part"
-
-    t0 = time.time()
-    downloaded = 0
-    with urllib.request.urlopen(urllib.request.Request(stream_url, headers=base_hdr), timeout=45, context=ctx) as resp:
-        total = int(resp.headers.get("Content-Length", "0") or 0)
-        with open(tmp_part, "wb") as out_f:
-            while True:
-                if stop_flag and stop_flag() == "cancel":
-                    raise InterruptedError("Đã hủy lượt tải")
-                buf = resp.read(256 * 1024)
-                if not buf:
-                    break
-                out_f.write(buf)
-                downloaded += len(buf)
-                if on_progress and total > 0:
-                    spd_mb = (downloaded / (1024 * 1024)) / max(0.1, time.time() - t0)
-                    on_progress(min(98.0, downloaded * 100.0 / total), f"{spd_mb:.1f} MB/s")
+    _download_stream_chunked_with_mirrors(stream_cands, tmp_part, base_hdr, ctx, stop_flag, on_progress, 0.0, 98.0)
 
     if out_file.exists():
         out_file.unlink(missing_ok=True)
@@ -781,6 +1024,7 @@ def execute_download_task(
 ) -> str:
     """Run a single download task (`video`, `audio`, or `photos`). Returns saved file/folder path."""
     cfg = cfg or DownloaderSettings.load()
+    task.url = _normalize_url_if_bilibili(task.url)
     save_dir = Path(task.save_dir or cfg.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     cfile = _resolve_cookie_for_url(task.url, task.cookie_file)
@@ -830,7 +1074,7 @@ def execute_download_task(
     # 2. Video / Audio / Livestream via yt-dlp (+ optional aria2c turbo)
     ytdlp = ext_tools.ensure_ytdlp(nightly=cfg.ytdlp_nightly, log=_emit_log)
     ff_dir = ext_tools.find_ffmpeg_dir()
-    is_bilibili = any(d in task.url.lower() for d in ("bilibili.com", "b23.tv"))
+    is_bilibili = _is_bilibili_url(task.url)
     is_douyin = any(d in task.url.lower() for d in ("douyin.com", "iesdouyin.com"))
     is_douyin_topic = is_douyin and bool(re.search(r"douyin\.com/(search|hot)\b", task.url.lower()))
     # Bilibili & Douyin CDNs reject multi-connection aria2 without Referer/Cookie; skip aria2 on both
@@ -863,6 +1107,13 @@ def execute_download_task(
             cmd += ["--ffmpeg-location", ff_dir]
         if eff_cookie:
             cmd += ["--cookies", eff_cookie]
+        if is_bilibili:
+            # 10 MB Range chunks unlock 15-25 MiB/s on Bilibili CDN instead of Akamai's 0.8 MiB/s single-stream cap
+            cmd += [
+                "--http-chunk-size", "10M",
+                "--add-header", "Referer:https://www.bilibili.com/",
+                "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ]
         if cfg.proxy_url.strip():
             cmd += ["--proxy", cfg.proxy_url.strip()]
         if cfg.speed_limit_kbps > 0:

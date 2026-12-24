@@ -20,9 +20,115 @@ if sys.stderr is None:
     sys.stderr = _SafeStream()
 
 
+class _NoopDllHandle:
+    """Stand-in returned when a DLL directory cannot be registered (never crashes third-party imports)."""
+
+    def __init__(self, path=""):
+        self.path = path
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+_DLL_DIR_REGISTRY = {}
+_PATH_MAX_CHARS = 12000
+
+
+def _sanitize_path_env():
+    """Deduplicate PATH (case-insensitive), drop missing folders and cap its length so long-running
+    sessions (hundreds of jobs) can never overflow the 32,767-char Windows environment limit
+    (`WinError 206: The filename or extension is too long`)."""
+    if sys.platform != "win32":
+        return
+    try:
+        parts = os.environ.get("PATH", "").split(os.pathsep)
+        seen_p = set()
+        clean = []
+        total = 0
+        for p in parts:
+            p = p.strip().strip('"')
+            if not p:
+                continue
+            key = os.path.normcase(os.path.normpath(p))
+            if key in seen_p:
+                continue
+            seen_p.add(key)
+            if not os.path.isdir(p):
+                continue
+            if total + len(p) + 1 > _PATH_MAX_CHARS:
+                continue
+            clean.append(p)
+            total += len(p) + 1
+        os.environ["PATH"] = os.pathsep.join(clean)
+    except Exception:
+        pass
+
+
+def register_dll_dir(path, prepend_path=True):
+    """Idempotently register a DLL folder (AddDllDirectory + PATH) exactly once per process."""
+    if sys.platform != "win32" or not path:
+        return None
+    try:
+        path = os.path.abspath(str(path))
+        if not os.path.isdir(path):
+            return None
+        handle = os.add_dll_directory(path) if hasattr(os, "add_dll_directory") else None
+        if prepend_path:
+            key = os.path.normcase(os.path.normpath(path))
+            cur = [os.path.normcase(os.path.normpath(x)) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
+            if key not in cur:
+                os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+                _sanitize_path_env()
+        return handle
+    except Exception:
+        return None
+
+
+def _install_safe_add_dll_directory():
+    """Wrap `os.add_dll_directory` so repeated calls for the same folder reuse ONE handle (no leaked
+    AddDllDirectory entries) and failures (e.g. WinError 206 inside `shapely`/`delvewheel` patches)
+    never crash an import."""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    orig = getattr(os, "_vd_orig_add_dll_directory", None) or os.add_dll_directory
+    if getattr(os.add_dll_directory, "_vd_safe", False):
+        return
+    os._vd_orig_add_dll_directory = orig
+
+    def _safe_add_dll_directory(path):
+        try:
+            key = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(path))))
+        except Exception:
+            key = str(path)
+        cached = _DLL_DIR_REGISTRY.get(key)
+        if cached is not None:
+            return cached
+        try:
+            h = orig(path)
+        except OSError:
+            _sanitize_path_env()
+            try:
+                h = orig(path)
+            except OSError:
+                h = _NoopDllHandle(str(path))
+        _DLL_DIR_REGISTRY[key] = h
+        return h
+
+    _safe_add_dll_directory._vd_safe = True
+    os.add_dll_directory = _safe_add_dll_directory
+
+
 def _setup_windows_dlls():
     if sys.platform != "win32":
         return
+    _install_safe_add_dll_directory()
+    _sanitize_path_env()
     py_dir = os.path.dirname(sys.executable)
     exe_dir = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv else sys.executable))
 
@@ -45,6 +151,14 @@ def _setup_windows_dlls():
             os.path.join(sys._MEIPASS, "torch", "lib"),
             os.path.join(sys._MEIPASS, "ctranslate2"),
         ])
+        # Pre-register every delvewheel `*.libs` folder (Shapely.libs, numpy.libs, scipy.libs, av.libs...)
+        # so their wheels' own `add_dll_directory` patches are instant no-ops.
+        try:
+            for nm in os.listdir(sys._MEIPASS):
+                if nm.lower().endswith(".libs"):
+                    dirs.append(os.path.join(sys._MEIPASS, nm))
+        except Exception:
+            pass
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     venv_sp = os.path.join(repo_root, ".venv", "Lib", "site-packages")

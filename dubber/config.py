@@ -47,8 +47,16 @@ LANGUAGES: Dict[str, Language] = {
 # 100% Live Server-Verified Neural Voices per language (multi-character ready)
 VOICE_CATALOG: Dict[str, List[VoiceOption]] = {
     "vi": [
-        VoiceOption("vi-VN-HoaiMyNeural", "Hoài My — Nữ trẻ chuẩn, tự nhiên & truyền cảm", "female", "Việt Nam", "+0Hz"),
-        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh — Nam trẻ chuẩn, ấm áp & rõ ràng", "male", "Việt Nam", "+0Hz"),
+        VoiceOption("vn:Thiện Minh", "🇻🇳 VieNeu v3.8 (48kHz): Thiện Minh — Nam Miền Bắc kể chuyện điện ảnh (Đề xuất)", "male", "Việt Nam"),
+        VoiceOption("vn:Thái Sơn", "🇻🇳 VieNeu v3.8 (48kHz): Thái Sơn — Nam Miền Nam kể chuyện cuốn hút (Đề xuất)", "male", "Việt Nam"),
+        VoiceOption("vn:Ngọc Linh", "🇻🇳 VieNeu v3.8 (48kHz): Ngọc Linh — Nữ Miền Bắc truyền cảm, sâu lắng (Đề xuất)", "female", "Việt Nam"),
+        VoiceOption("vn:Thục Đoan", "🇻🇳 VieNeu v3.8 (48kHz): Thục Đoan — Nữ Miền Nam mềm mại, tự nhiên (Đề xuất)", "female", "Việt Nam"),
+        VoiceOption("vn:Thanh Bình", "🇻🇳 VieNeu v3.8 (48kHz): Thanh Bình — Nam Miền Bắc trầm đĩnh đạc", "male", "Việt Nam"),
+        VoiceOption("vn:Đức Trí", "🇻🇳 VieNeu v3.8 (48kHz): Đức Trí — Nam Miền Nam phân tích sâu sắc", "male", "Việt Nam"),
+        VoiceOption("vn:Quang Sơn", "🇻🇳 VieNeu v3.8 (48kHz): Quang Sơn — Nam Miền Trung mộc mạc truyền cảm", "male", "Việt Nam"),
+        VoiceOption("vn:Ngọc Trân", "🇻🇳 VieNeu v3.8 (48kHz): Ngọc Trân — Nữ Miền Trung dịu dàng cảm xúc", "female", "Việt Nam"),
+        VoiceOption("vi-VN-HoaiMyNeural", "Hoài My — Nữ trẻ chuẩn, tự nhiên & truyền cảm (Edge Neural)", "female", "Việt Nam", "+0Hz"),
+        VoiceOption("vi-VN-NamMinhNeural", "Nam Minh — Nam trẻ chuẩn, ấm áp & rõ ràng (Edge Neural)", "male", "Việt Nam", "+0Hz"),
         VoiceOption("vi-VN-NamMinhNeural", "Chú Hùng — Nam trung niên trầm ấm, thuyết minh", "male", "Việt Nam", "-8Hz"),
         VoiceOption("vi-VN-HoaiMyNeural", "Cô Lan — Nữ trung niên đằm thắm, chín chắn", "female", "Việt Nam", "-7Hz"),
         VoiceOption("vi-VN-NamMinhNeural", "Ông An — Ông lão điềm đạm, trầm ấm (Người già)", "male", "Việt Nam", "-15Hz"),
@@ -81,8 +89,14 @@ VOICE_CATALOG: Dict[str, List[VoiceOption]] = {
         VoiceOption("en-GB-MaisieNeural", "Maisie — Giọng bé gái Anh Quốc (Thiếu nhi)", "child", "Anh (UK)"),
     ],
     "ko": [
-        VoiceOption("ko-KR-SunHiNeural", "Sun-Hi (선희) — Nữ Hàn chuẩn, trong trẻo (Đề xuất)", "female", "Hàn Quốc"),
-        VoiceOption("ko-KR-InJoonNeural", "In-Joon (인준) — Nam Hàn ấm áp, tự nhiên (Đề xuất)", "male", "Hàn Quốc"),
+        VoiceOption("st2:M1", "🇰🇷 Supertone M1 — Nam Hàn trầm ấm điện ảnh #1 영화 리뷰 (Supertonic ONNX)", "male", "Hàn Quốc"),
+        VoiceOption("st2:F1", "🇰🇷 Supertone F1 — Nữ Hàn chuẩn Seoul, sắc nét & tự nhiên (Supertonic ONNX)", "female", "Hàn Quốc"),
+        VoiceOption("st2:M3", "🇰🇷 Supertone M3 — Nam Hàn chững chạc, phân tích & phê bình (Supertonic ONNX)", "male", "Hàn Quốc"),
+        VoiceOption("st2:F2", "🇰🇷 Supertone F2 — Nữ Hàn dịu dàng, kể chuyện cảm xúc (Supertonic ONNX)", "female", "Hàn Quốc"),
+        VoiceOption("st2:M2", "🇰🇷 Supertone M2 — Nam Hàn trẻ năng động, Shorts / Hành động (Supertonic ONNX)", "male", "Hàn Quốc"),
+        VoiceOption("st2:M5", "🇰🇷 Supertone M5 — Nam Hàn dày trầm, giật gân / lịch sử (Supertonic ONNX)", "male", "Hàn Quốc"),
+        VoiceOption("ko-KR-SunHiNeural", "Sun-Hi (선희) — Nữ Hàn chuẩn, trong trẻo (Edge Neural)", "female", "Hàn Quốc"),
+        VoiceOption("ko-KR-InJoonNeural", "In-Joon (인준) — Nam Hàn ấm áp, tự nhiên (Edge Neural)", "male", "Hàn Quốc"),
         VoiceOption("ko-KR-HyunsuMultilingualNeural", "Hyun-Su HD (현수) — Nam Hàn hiện đại, truyền cảm cao", "male", "Hàn Quốc"),
         VoiceOption("en-US-AvaMultilingualNeural", "Ji-woo HD — Nữ Hàn trẻ trung, tự nhiên đa cảm xúc", "female", "Hàn Quốc"),
         VoiceOption("en-US-EmmaMultilingualNeural", "Soo-jin HD — Nữ Hàn dịu dàng, kể chuyện phim", "female", "Hàn Quốc"),
@@ -90,8 +104,16 @@ VOICE_CATALOG: Dict[str, List[VoiceOption]] = {
         VoiceOption("ko-KR-SunHiNeural", "Seo-yeon — Giọng thiếu nữ / Trẻ em Hàn Quốc", "child", "Hàn Quốc", "+13Hz"),
     ],
     "ja": [
-        VoiceOption("ja-JP-NanamiNeural", "Nanami (七海) — Nữ Nhật chuẩn, trong sáng (Đề xuất)", "female", "Nhật Bản"),
-        VoiceOption("ja-JP-KeitaNeural", "Keita (圭太) — Nam Nhật trẻ trung, rõ ràng (Đề xuất)", "male", "Nhật Bản"),
+        VoiceOption("vv:13", "🇯🇵 VOICEVOX: 青山龍星 (Aoyama Ryusei) — Nam trầm điện ảnh #1 Review Nhật", "male", "Nhật Bản"),
+        VoiceOption("vv:84", "🇯🇵 VOICEVOX: 青山龍星 (しっとり) — Nam trầm sâu lắng, giải mã phim", "male", "Nhật Bản"),
+        VoiceOption("vv:21", "🇯🇵 VOICEVOX: 剣崎雌雄 (Kenzaki) — Nam trưởng thành, đĩnh đạc", "male", "Nhật Bản"),
+        VoiceOption("vv:30", "🇯🇵 VOICEVOX: No.7 (アナウンス) — Nữ phát thanh viên truyền hình Nhật", "female", "Nhật Bản"),
+        VoiceOption("vv:2", "🇯🇵 VOICEVOX: 四国めたん (Metan) — Nữ bình luận sắc sảo, rõ âm", "female", "Nhật Bản"),
+        VoiceOption("vv:14", "🇯🇵 VOICEVOX: 冥鳴ひまり (Himari) — Nữ trầm dịu, tâm lý sâu sắc", "female", "Nhật Bản"),
+        VoiceOption("vv:8", "🇯🇵 VOICEVOX: 春日部つむぎ (Tsumugi) — Nữ trẻ tự nhiên, gần gũi", "female", "Nhật Bản"),
+        VoiceOption("vv:3", "🇯🇵 VOICEVOX: ずんだもん (Zundamon) — Giọng quốc dân Shorts / Giải thích Nhật", "child", "Nhật Bản"),
+        VoiceOption("ja-JP-NanamiNeural", "Nanami (七海) — Nữ Nhật chuẩn, trong sáng (Edge Neural)", "female", "Nhật Bản"),
+        VoiceOption("ja-JP-KeitaNeural", "Keita (圭太) — Nam Nhật trẻ trung, rõ ràng (Edge Neural)", "male", "Nhật Bản"),
         VoiceOption("en-US-AndrewMultilingualNeural", "Kenji HD — Nam Nhật trầm ấm, tự nhiên", "male", "Nhật Bản"),
         VoiceOption("en-US-AvaMultilingualNeural", "Yuki HD — Nữ Nhật hiện đại, truyền cảm", "female", "Nhật Bản"),
         VoiceOption("en-US-BrianMultilingualNeural", "Haruto HD — Nam Nhật năng động, đời thường", "male", "Nhật Bản"),
@@ -301,8 +323,11 @@ class Settings:
     max_speedup: float = 1.28            # crisp anti-slur TTS speed ceiling (<=1.28x keeps every syllable clear)
     min_gap_ms: int = 240                # natural 240ms breath pause between consecutive sentences
     diarization_mode: str = "auto_multi" # "auto_multi" | "single_auto" | "force_male" | "force_female"
-    tts_engine: str = "omnivoice"        # "omnivoice" | "edge" | "gemini_live"
+    tts_engine: str = "omnivoice"        # "omnivoice" | "vieneu_vi" | "edge" | "gemini_live" | "voicevox" | "supertonic_ko"
+    vieneu_preset: str = "vn:auto_roles"     # key in vieneu_tts.VIENEU_PRESETS (or "vn:myvoice:<id>")
     gemini_voice_preset: str = "auto_roles"  # key in gemini_hub.GEMINI_VOICE_PRESETS
+    voicevox_preset: str = "vv:auto_roles"   # key in native_jk_tts.VOICEVOX_PRESETS
+    supertonic_ko_preset: str = "st2:auto_roles"  # key in native_jk_tts.SUPERTONIC_KO_PRESETS
     omnivoice_preset: str = "design_auto" # default native clear voice design, or "myvoice:<id>" from Voice Recorder!
     omnivoice_ref_audio: str = ""        # custom .wav/.mp3 path when omnivoice_preset == "clone_file"
     omnivoice_steps: int = 16            # OmniVoice diffusion steps: 16 (fast crisp) | 24 (high) | 32 (ultra)
@@ -322,6 +347,7 @@ class Settings:
     sub_font_size: int = 0               # 0 = auto consistent size
     sub_place_on_old: bool = True        # align unified subtitle Y-band with old subs
     sub_bg_box: bool = False             # semi-transparent dark backdrop behind new subtitle text
+    sub_extra_margin_v: int = 0          # extra bottom margin (px) to elevate subs above Copyright Shield banner
     # Logo & Watermark Removal (Static multi-box + Moving/Bouncing tracker + Delogo/Telea/AI LaMa Patch)
     remove_watermarks: bool = False
     wm_boxes: List[List[float]] = field(default_factory=list)  # normalized [x1, y1, x2, y2] static boxes

@@ -426,6 +426,13 @@ def _check_and_lock_firestore(
     cloud_gemini_key = fields.get("gemini_api_key", {}).get("stringValue", "").strip()
     if cloud_gemini_key:
         _write_local_account_key(uid, cloud_gemini_key)
+    cloud_tracker_blob = fields.get("channel_tracker_blob", {}).get("stringValue", "").strip()
+    if cloud_tracker_blob:
+        try:
+            from . import channel_tracker
+            channel_tracker.merge_cloud_blob_for_uid(uid, cloud_tracker_blob)
+        except Exception:
+            pass
 
     if not is_active:
         return False, "⛔ Tài khoản này đã bị Quản trị viên khóa quyền sử dụng!"
@@ -594,3 +601,46 @@ def auto_login() -> Tuple[bool, str, str]:
 def logout():
     """Completely sign out and purge both disk & memory sessions."""
     clear_token()
+
+
+def patch_account_firestore_field(field_name: str, string_val: str, uid_expected: str = "") -> bool:
+    """Background helper to PATCH a string field (e.g. `channel_tracker_blob`) on `users/{uid}` in Firestore."""
+    if not field_name or not re.match(r"^[A-Za-z0-9_]+$", field_name) if "re" in sys.modules else False:
+        pass
+    tok = _load_token()
+    if not tok:
+        return False
+    uid = str(tok.get("uid") or "").strip()
+    if not uid or uid == "admin" or (uid_expected and uid != uid_expected):
+        return False
+    cfg = get_firebase_config()
+    api_key = cfg.get("apiKey", "")
+    project_id = cfg.get("projectId", "")
+    if not api_key or not project_id:
+        return False
+    id_token = str(tok.get("id_token") or "")
+    refresh_tok = str(tok.get("refresh_token") or "")
+    if refresh_tok:
+        fresh_id, fresh_ref, err = _refresh_id_token(refresh_tok, api_key)
+        if not err and fresh_id:
+            id_token = fresh_id
+            _save_token(uid, tok.get("email", ""), fresh_id, fresh_ref)
+    if not id_token:
+        return False
+    doc_url = (
+        f"https://firestore.googleapis.com/v1/projects/{project_id}"
+        f"/databases/(default)/documents/users/{uid}?updateMask.fieldPaths={field_name}"
+    )
+    payload = json.dumps({"fields": {field_name: {"stringValue": str(string_val)}}}).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {id_token}",
+        "Content-Type": "application/json",
+        "User-Agent": "VideoDubber-Desktop",
+    }
+    try:
+        req = urllib.request.Request(doc_url, data=payload, headers=headers, method="PATCH")
+        with urllib.request.urlopen(req, timeout=12):
+            pass
+        return True
+    except Exception:
+        return False

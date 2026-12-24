@@ -1,0 +1,17 @@
+# Cài đặt với Python 3.11 (khuyến nghị dùng uv):
+#   uv venv --python 3.11 .venv
+#   uv pip install --python .venv\Scripts\python.exe torch torchaudio --index-url https://download.pytorch.org/whl/cu126
+#   uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+
+msvc-runtime
+faster-whisper
+demucs
+transformers
+sentencepiece
+edge-tts
+rapidocr-onnxruntime
+opencv-python
+numpy
+soundfile
+librosa
+PySide6

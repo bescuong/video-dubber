@@ -493,17 +493,29 @@ def _short_anchor_sentence(full_text: str) -> str:
     return txt[:95].rsplit(" ", 1)[0].strip() + "."
 
 
+def _is_omni_utterance_healthy(y_44k: np.ndarray, text: str) -> bool:
+    """Anti-Stutter & Anti-Truncation Acoustic Guard:
+    Rejects diffusion draws that looped/stuttered wildly or dropped half the sentence."""
+    if y_44k.size < int(0.16 * SR):
+        return False
+    dur = y_44k.size / float(SR)
+    words = [w for w in re.findall(r"\w+", text) if w]
+    n_w = len(words)
+    if n_w >= 4:
+        if dur < n_w * 0.105:
+            return False  # Truncated / swallowed words
+        if dur > max(3.2, n_w * 0.78):
+            return False  # Diffusion loop / stutter babble
+    return True
+
+
 def _get_or_build_native_anchor_prompt(
     model,
     target_lang: str,
     instruct: str,
     log: Callable[[str], None] = print,
 ):
-    """Return a crystal-clear, studio-grade Native VoiceClonePrompt (4-6s) spoken IN THE TARGET LANGUAGE.
-
-    Eliminates foreign-accent carryover & muffled Demucs vocal artifacts, while guaranteeing 100%
-    identical character voice across every sentence of the video (and cached permanently on disk!).
-    """
+    """Return a crystal-clear, expressive 24-step Studio Native VoiceClonePrompt spoken IN THE TARGET LANGUAGE."""
     import torch as _torch
     from omnivoice.models.omnivoice import VoiceClonePrompt
     from .config import SAMPLE_PREVIEW_TEXT
@@ -513,7 +525,8 @@ def _get_or_build_native_anchor_prompt(
     anchor_dir = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "VideoDubber" / "omni_anchors"
     anchor_dir.mkdir(parents=True, exist_ok=True)
 
-    sig = hashlib.md5(f"anchor_v3|{target_lang}|{lang_code}|{instruct}".encode("utf-8")).hexdigest()[:16]
+    # Bump to `anchor_v4` (24-step studio anchor) so any old 8-step muffled `.pt` caches are replaced cleanly
+    sig = hashlib.md5(f"anchor_v4|{target_lang}|{lang_code}|{instruct}".encode("utf-8")).hexdigest()[:16]
     pt_path = anchor_dir / f"{lang_code}_{sig}.pt"
 
     if pt_path.is_file() and pt_path.stat().st_size > 256:
@@ -522,29 +535,36 @@ def _get_or_build_native_anchor_prompt(
         except Exception:
             pass
 
-    raw_sample = SAMPLE_PREVIEW_TEXT.get(target_lang) or SAMPLE_PREVIEW_TEXT.get(lang_code) or SAMPLE_PREVIEW_TEXT["vi"]
-    anchor_txt = _short_anchor_sentence(raw_sample)
+    if lang_code == "vi":
+        anchor_txt = "Đôi khi những bí mật tưởng chừng đã ngủ yên lại chính là khởi đầu cho một biến cố không ai ngờ tới."
+    else:
+        raw_sample = SAMPLE_PREVIEW_TEXT.get(target_lang) or SAMPLE_PREVIEW_TEXT.get(lang_code) or SAMPLE_PREVIEW_TEXT["en"]
+        anchor_txt = _short_anchor_sentence(raw_sample)
+
     _is_dml = bool(getattr(model, "_is_directml_gpu", False))
     _is_cuda = bool(_torch.cuda.is_available() and not _is_dml and str(getattr(model, "device", "cpu")).startswith("cuda"))
-    anc_steps = 16 if _is_cuda else (12 if _is_dml else 8)
+    anc_steps = 24 if (_is_cuda or _is_dml) else 16
     try:
-        raw_list = model.generate(
-            text=anchor_txt,
-            language=lang_code,
-            instruct=instruct,
-            speed=1.0,
-            num_step=anc_steps,
-            denoise=True,
-            postprocess_output=True,
-        )
-        raw_24k = np.asarray(raw_list[0], dtype=np.float32).reshape(-1)
-        prompt = _make_prompt_safe(model, raw_24k, sr_out, anchor_txt)
-        if prompt is not None:
-            try:
-                prompt.save(str(pt_path))
-            except Exception:
-                pass
-            return prompt
+        for try_anc in range(2):
+            _torch.manual_seed(2026 + try_anc * 131)
+            raw_list = model.generate(
+                text=anchor_txt,
+                language=lang_code,
+                instruct=instruct,
+                speed=1.0,
+                num_step=anc_steps,
+                denoise=True,
+                postprocess_output=True,
+            )
+            raw_24k = np.asarray(raw_list[0], dtype=np.float32).reshape(-1)
+            if len(raw_24k) >= int(2.2 * sr_out):
+                prompt = _make_prompt_safe(model, raw_24k, sr_out, anchor_txt)
+                if prompt is not None:
+                    try:
+                        prompt.save(str(pt_path))
+                    except Exception:
+                        pass
+                    return prompt
     except Exception as e:
         log(f"  ℹ Không tạo được mẫu giọng chuẩn ({e}), chuyển sang sinh trực tiếp.")
     return None
@@ -569,6 +589,9 @@ def synthesize_preview_wav_omnivoice(
             "Vui lòng cài đặt bản Setup v2.2.0 mới nhất hoặc chuyển sang Edge Neural TTS."
         )
 
+    from . import emotion_director
+    if _lang_for_omnivoice(target_lang) == "vi":
+        text = emotion_director.normalize_vietnamese_for_tts(text, preserve_emotion_tags=False)
     cleaned = sanitize_tts_text(text)
     if not cleaned:
         raise RuntimeError("Văn bản mẫu trống.")
@@ -597,47 +620,54 @@ def synthesize_preview_wav_omnivoice(
             instruct = _apply_locale_accent(raw_inst, target_lang)
         prompt = _get_or_build_native_anchor_prompt(model, target_lang, instruct, log=log)
 
-    # Split long multi-sentence/multi-clause paragraphs cleanly (<=112 chars) so OmniVoice NEVER rushes or truncates endings!
+    # Split long multi-sentence/multi-clause paragraphs cleanly (<=98 chars) so OmniVoice NEVER rushes or truncates endings!
     from .tts import normalize_narrator_loudness, split_narration_into_breath_clauses
-    chunks = split_narration_into_breath_clauses(cleaned, max_chars=112)
+    chunks = split_narration_into_breath_clauses(cleaned, max_chars=98)
     if not chunks:
         chunks = [cleaned]
 
     parts_audio: list[np.ndarray] = []
-    pause = np.zeros(int(round(0.18 * SR)), dtype=np.float32)
     import torch as _torch
     _on_dml = bool(getattr(model, "_is_directml_gpu", False))
     _on_cuda = bool(use_gpu and _torch.cuda.is_available() and not _on_dml)
     if _on_cuda:
-        eff_step = max(8, min(32, int(num_step)))
+        eff_step = max(16, min(32, int(num_step)))
     elif _on_dml:
-        eff_step = 12 if int(num_step) == 16 else max(8, min(32, int(num_step)))
+        eff_step = max(16, min(32, int(num_step)))
     else:
-        eff_step = 8
-    for ch_txt in chunks:
+        eff_step = max(12, min(20, int(num_step)))
+
+    chunk_emos = [emotion_director.detect_line_emotion(c) for c in chunks]
+    for idx_c, (ch_txt, ch_emo) in enumerate(zip(chunks, chunk_emos)):
         seg_y = np.zeros(0, dtype=np.float32)
         for _try_i in range(3):
             try:
+                if _try_i > 0:
+                    _torch.manual_seed(4049 + _try_i * 733)
                 audios = model.generate(
                     text=ch_txt,
                     language=lang_code,
                     voice_clone_prompt=prompt,
                     instruct=instruct if prompt is None else None,
                     speed=base_sp if abs(base_sp - 1.0) > 0.025 else None,
-                    num_step=eff_step,
+                    num_step=eff_step + (_try_i * 4),
                     denoise=True,
                     postprocess_output=True,
                 )
-                seg_y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
-                if len(seg_y) >= 80:
-                    break
+                cand_y = _trim_silence(_resample_to_sr(audios[0], sr_out, SR))
+                if len(cand_y) >= 80:
+                    seg_y = cand_y
+                    if _is_omni_utterance_healthy(cand_y, ch_txt):
+                        break
             except Exception:
                 if _try_i == 2:
                     raise
         if len(seg_y) > 0:
-            seg_y = normalize_narrator_loudness(seg_y, target_rms=0.195)
+            seg_y = emotion_director.apply_studio_vocal_warmth(seg_y, emotion=ch_emo, sr=SR)
             if parts_audio:
-                parts_audio.append(pause)
+                parts_audio.append(
+                    emotion_director.compute_dynamic_pause_samples(chunks[idx_c - 1], next_emotion=ch_emo, sr=SR)
+                )
             parts_audio.append(seg_y)
 
     y = np.concatenate(parts_audio) if parts_audio else np.zeros(0, dtype=np.float32)
@@ -695,11 +725,11 @@ def synthesize_track_omnivoice(
     _on_dml = bool(getattr(model, "_is_directml_gpu", False))
     _on_cuda = bool(use_gpu and _torch.cuda.is_available() and not _on_dml)
     if _on_cuda:
-        steps = max(8, min(32, int(num_step)))
+        steps = max(16, min(32, int(num_step)))
     elif _on_dml:
-        steps = 12 if int(num_step) == 16 else max(8, min(32, int(num_step)))
+        steps = max(16, min(32, int(num_step)))
     else:
-        steps = min(8, max(6, int(num_step)))
+        steps = max(12, min(20, int(num_step)))
     sr_out = int(getattr(model, "sampling_rate", 24000) or 24000)
 
     try:
@@ -808,7 +838,11 @@ def synthesize_track_omnivoice(
                 progress(0.12 + 0.83 * min(1.0, done_count / max(1, n_segs)))
 
         def _resolve_seg_meta(i: int, s: dict):
-            txt = sanitize_tts_text(s.get("translation") or s.get("text") or "")
+            from . import emotion_director
+            raw_line = str(s.get("translation") or s.get("text") or "")
+            if lang_code == "vi":
+                raw_line = emotion_director.normalize_vietnamese_for_tts(raw_line, preserve_emotion_tags=False)
+            txt = sanitize_tts_text(raw_line)
             spk, eff_s = _effective_spk_and_seg(s)
             if global_prompt is not None:
                 spk_key = "GLOBAL_FILE"
@@ -840,7 +874,7 @@ def synthesize_track_omnivoice(
                 auto_fit = float(np.clip(need, 1.0, omni_speed_cap)) if need > 1.05 else 1.0
                 gen_speed = max(eff_base_sp, auto_fit)
             speeds[i] = gen_speed
-            cache_key = f"ov3|{ref_sig}|{spk_key}|{lang_code}|{steps}|{gen_speed:.2f}|{txt}"
+            cache_key = f"ov4|{ref_sig}|{spk_key}|{lang_code}|{steps}|{gen_speed:.2f}|{txt}"
             cache_p = _ov_cache_path(cache_dir, cache_key)
             return {
                 "idx": i,
@@ -869,93 +903,59 @@ def synthesize_track_omnivoice(
             pending_by_speaker.setdefault(it["spk_key"], []).append(it)
 
         def _synth_single_item(it: dict):
+            from . import emotion_director
             if cancelled and cancelled():
                 raise InterruptedError("Đã hủy")
             idx = it["idx"]
             prompt = it["prompt"]
             t_s = _time.perf_counter()
-            try:
-                raw_list = model.generate(
-                    text=it["txt"],
-                    language=lang_code,
-                    voice_clone_prompt=prompt,
-                    instruct=it["instruct"] if prompt is None else None,
-                    speed=it["gen_speed"] if abs(it["gen_speed"] - 1.0) > 0.03 else None,
-                    num_step=steps,
-                    denoise=True,
-                    postprocess_output=True,
-                )
-                raw_24k = np.asarray(raw_list[0], dtype=np.float32).reshape(-1)
-                y_44k = _trim_silence(_resample_to_sr(raw_24k, sr_out, SR))
-                if len(y_44k) < 80:
-                    raise RuntimeError("OmniVoice trả về mẫu âm quá ngắn")
-                save_wav(it["cache_p"], y_44k[None, :], SR)
-                audios[idx] = y_44k
+            emo = emotion_director.detect_line_emotion(it["txt"])
+            best_y = np.zeros(0, dtype=np.float32)
+            last_exc: Exception | None = None
+            for try_k in range(3):
+                try:
+                    if try_k > 0:
+                        torch.manual_seed(7919 + idx * 37 + try_k * 503)
+                    raw_list = model.generate(
+                        text=it["txt"],
+                        language=lang_code,
+                        voice_clone_prompt=prompt,
+                        instruct=it["instruct"] if prompt is None else None,
+                        speed=it["gen_speed"] if abs(it["gen_speed"] - 1.0) > 0.03 else None,
+                        num_step=min(32, steps + try_k * 4),
+                        denoise=True,
+                        postprocess_output=True,
+                    )
+                    raw_24k = np.asarray(raw_list[0], dtype=np.float32).reshape(-1)
+                    y_44k = _trim_silence(_resample_to_sr(raw_24k, sr_out, SR))
+                    if len(y_44k) >= 80:
+                        best_y = y_44k
+                        if _is_omni_utterance_healthy(y_44k, it["txt"]):
+                            break
+                except Exception as exc:
+                    last_exc = exc
+
+            if len(best_y) >= 80:
+                best_y = emotion_director.apply_studio_vocal_warmth(best_y, emotion=emo, sr=SR)
+                save_wav(it["cache_p"], best_y[None, :], SR)
+                audios[idx] = best_y
                 governor.record_step(1, float(it.get("est_dur", 2.0)), _time.perf_counter() - t_s)
-            except Exception as e:
+            else:
                 from .tts import _synth_one_edge_f32
                 v_fb = segs[idx].get("voice") or "vi-VN-HoaiMyNeural"
                 fb_y = _synth_one_edge_f32(it["txt"], voice_spec=v_fb, speech_speed=base_sp)
                 if len(fb_y) >= 80:
-                    log(f"  🛡 Câu {idx + 1} được cứu tự động bằng Edge Neural TTS (OmniVoice gặp lỗi: {e})")
+                    log(f"  🛡 Câu {idx + 1} được cứu tự động sau 3 lần thử OmniVoice ({last_exc})")
                     audios[idx] = fb_y
                 else:
-                    log(f"  ⚠ OmniVoice bỏ qua câu {idx + 1} ('{it['txt'][:40]}') do lỗi: {e}")
+                    log(f"  ⚠ OmniVoice bỏ qua câu {idx + 1} ('{it['txt'][:40]}') do lỗi: {last_exc}")
                     audios[idx] = np.zeros(0, np.float32)
             _bump_prog(1)
 
-        # Sort each speaker's sentences by duration so batched sentences have near-zero padding waste,
-        # while `AutoPacingGovernor` shifts batch size live based on real latency & free OS VRAM!
+        # Synthesize each utterance cleanly one-by-one (eliminates padded-batch attention tail groans & glitches!)
         for _spk_key, spk_items in pending_by_speaker.items():
-            if governor.max_gear <= 1 or any(x["prompt"] is None for x in spk_items):
-                for it in spk_items:
-                    _synth_single_item(it)
-                continue
-
-            spk_sorted = sorted(spk_items, key=lambda x: float(x.get("est_dur", 2.0)))
-            pos = 0
-            while pos < len(spk_sorted):
-                if cancelled and cancelled():
-                    raise InterruptedError("Đã hủy")
-                chunk = governor.pick_next_batch(spk_sorted, pos)
-                pos += len(chunk)
-                if len(chunk) == 1:
-                    _synth_single_item(chunk[0])
-                    continue
-                t_b = _time.perf_counter()
-                try:
-                    raw_list = model.generate(
-                        text=[x["txt"] for x in chunk],
-                        language=lang_code,
-                        voice_clone_prompt=[x["prompt"] for x in chunk],
-                        instruct=None,
-                        speed=[x["gen_speed"] for x in chunk],
-                        num_step=steps,
-                        denoise=True,
-                        postprocess_output=True,
-                    )
-                    for x, raw_item in zip(chunk, raw_list):
-                        raw_24k = np.asarray(raw_item, dtype=np.float32).reshape(-1)
-                        y_44k = _trim_silence(_resample_to_sr(raw_24k, sr_out, SR))
-                        if len(y_44k) > 0:
-                            save_wav(x["cache_p"], y_44k[None, :], SR)
-                        audios[x["idx"]] = y_44k
-                    governor.record_step(
-                        len(chunk),
-                        sum(float(x.get("est_dur", 2.0)) for x in chunk),
-                        _time.perf_counter() - t_b,
-                    )
-                    _bump_prog(len(chunk))
-                except InterruptedError:
-                    raise
-                except RuntimeError as oom_e:
-                    governor.on_oom()
-                    log(f"  ⚙ Hộp số tự động: hạ cỡ batch cho cụm câu dài ({oom_e.__class__.__name__})...")
-                    for x in chunk:
-                        _synth_single_item(x)
-                except Exception:
-                    for x in chunk:
-                        _synth_single_item(x)
+            for it in spk_items:
+                _synth_single_item(it)
 
         final_audios = []
         for k_idx, a in enumerate(audios):

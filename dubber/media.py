@@ -1,12 +1,90 @@
 """FFmpeg helpers with optional GPU hardware-accelerated frame decoding (`cuda` / `d3d11va`)."""
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 import numpy as np
 
 CREATE_NO_WINDOW = 0x08000000 if hasattr(subprocess, "STARTUPINFO") else 0
 BELOW_NORMAL_PRIORITY = 0x00004000 if sys.platform == "win32" else 0
+
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_LOADED = False
+_PROBE_CACHE: dict[str, dict] = {}
+_PROBE_CACHE_DIRTY = False
+_PROBE_CACHE_LAST_SAVE = 0.0
+_PROBE_CACHE_FILE = (
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    / "VideoDubber"
+    / "probe_cache.json"
+)
+
+
+def _ensure_probe_cache_loaded() -> None:
+    global _PROBE_CACHE_LOADED, _PROBE_CACHE
+    if _PROBE_CACHE_LOADED:
+        return
+    with _PROBE_CACHE_LOCK:
+        if _PROBE_CACHE_LOADED:
+            return
+        _PROBE_CACHE_LOADED = True
+        try:
+            if _PROBE_CACHE_FILE.is_file():
+                raw = json.loads(_PROBE_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    _PROBE_CACHE = raw
+        except Exception:
+            _PROBE_CACHE = {}
+
+
+def _probe_cache_key(path: str) -> str | None:
+    try:
+        ap = os.path.normcase(os.path.abspath(str(path)))
+        st = os.stat(ap)
+        if st.st_size <= 0:
+            return None
+        return f"{ap}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return None
+
+
+def flush_probe_cache(force: bool = False) -> None:
+    global _PROBE_CACHE_DIRTY, _PROBE_CACHE_LAST_SAVE, _PROBE_CACHE
+    if not _PROBE_CACHE_DIRTY:
+        return
+    now = time.time()
+    if not force and (now - _PROBE_CACHE_LAST_SAVE) < 1.5:
+        return
+    with _PROBE_CACHE_LOCK:
+        if not _PROBE_CACHE_DIRTY:
+            return
+        try:
+            if len(_PROBE_CACHE) > 3500:
+                keep_keys = list(_PROBE_CACHE.keys())[-2800:]
+                _PROBE_CACHE = {k: _PROBE_CACHE[k] for k in keep_keys}
+            _PROBE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _PROBE_CACHE_FILE.write_text(
+                json.dumps(_PROBE_CACHE, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            _PROBE_CACHE_DIRTY = False
+            _PROBE_CACHE_LAST_SAVE = now
+        except Exception:
+            pass
+
+
+def get_cached_probe(path: str) -> dict | None:
+    """Instant 0ms lookup of previously probed video metadata without spawning `ffprobe`."""
+    _ensure_probe_cache_loaded()
+    key = _probe_cache_key(str(path))
+    if not key:
+        return None
+    with _PROBE_CACHE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        return dict(hit) if isinstance(hit, dict) else None
 
 
 def _worker_creationflags() -> int:
@@ -33,6 +111,15 @@ def run(cmd, cwd=None):
 
 
 def probe(path):
+    global _PROBE_CACHE_DIRTY
+    _ensure_probe_cache_loaded()
+    ckey = _probe_cache_key(str(path))
+    if ckey:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(ckey)
+            if isinstance(cached, dict) and cached.get("width") and "duration" in cached:
+                return dict(cached)
+
     p = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams",
              "-show_format", str(path)])
     info = json.loads(p.stdout)
@@ -52,12 +139,44 @@ def probe(path):
             rot = int(sd["rotation"])
     if abs(rot) in (90, 270):
         w, h = h, w
-    return {
+    res = {
         "width": w, "height": h, "fps": fps,
         "fps_str": v.get("avg_frame_rate") if v.get("avg_frame_rate", "0/0") != "0/0" else v.get("r_frame_rate"),
         "duration": float(info["format"].get("duration", 0) or 0),
         "has_audio": a is not None,
+        "vcodec": str(v.get("codec_name") or "").lower(),
     }
+    if ckey:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[ckey] = dict(res)
+            _PROBE_CACHE_DIRTY = True
+        flush_probe_cache(force=False)
+    return res
+
+
+def hwaccel_input_args(info: dict | None, use_gpu: bool = True) -> list[str]:
+    """Return codec-safe FFmpeg input hardware decoding flags (`['-hwaccel', 'cuda'|'d3d11va']`).
+    Automatically avoids passing `-hwaccel` on AV1 streams when the GPU lacks native AV1 hardware decode
+    (e.g. Pascal GTX 10-series / Turing RTX 20-series), preventing FFmpeg seek stalls while lighting up
+    100% hardware NVDEC/VCN decoding on H.264, HEVC, VP9, and RTX 3000+ AV1."""
+    if not use_gpu:
+        return []
+    try:
+        from .hw_profile import get_hw_profile
+        prof = get_hw_profile()
+        hw = (prof.ffmpeg_hwaccel or "").strip()
+        if not hw:
+            return []
+        vc = str((info or {}).get("vcodec") or "").lower()
+        if vc == "av1":
+            # NVIDIA NVDEC AV1 requires Ampere+ (compute capability >= 8.0); older cards decode AV1 10x faster via dav1d
+            if prof.vendor == "nvidia" and int(getattr(prof, "compute_major", 0) or 0) < 8:
+                return []
+            if prof.vendor in ("amd", "intel"):
+                return []
+        return ["-hwaccel", hw]
+    except Exception:
+        return []
 
 
 def load_audio(path, sr=44100, channels=2):

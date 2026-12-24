@@ -44,8 +44,9 @@ def sanitize_tts_text(text: str) -> str:
 
 def _cache_name(cache_dir: str, text: str, voice_spec: str, rate: str) -> str:
     voice_id, _pitch = decode_voice_spec(voice_spec)
-    h = hashlib.md5(f"v4|{voice_id}|{rate}|{text}".encode("utf-8")).hexdigest()[:16]
-    return os.path.join(cache_dir, f"{h}.mp3")
+    h = hashlib.md5(f"v44|{voice_id}|{rate}|{text}".encode("utf-8")).hexdigest()[:16]
+    ext = ".wav" if voice_id.lower().startswith(("vv:", "st2:", "vn:")) else ".mp3"
+    return os.path.join(cache_dir, f"{h}{ext}")
 
 
 _drm_synced = False
@@ -199,6 +200,72 @@ async def _synth_one(sem, text: str, voice_spec: str, rate: str, path: str,
         return path
 
     voice_id, pitch = decode_voice_spec(voice_spec)
+    if voice_id.lower().startswith("vn:"):
+        from . import vieneu_tts
+        m_r = re.search(r"([+-]?\d+)", rate or "+0%")
+        sp_mul = 1.0 + (float(m_r.group(1)) / 100.0 if m_r else 0.0)
+        async with sem:
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy")
+            try:
+                await asyncio.to_thread(
+                    vieneu_tts.synthesize_vieneu_wav,
+                    voice_spec,
+                    text,
+                    path,
+                    "",
+                    sp_mul,
+                    0,
+                    "auto",
+                    log,
+                )
+                if on_done:
+                    on_done()
+                return path
+            except Exception as vn_e:
+                if allow_fail:
+                    if log:
+                        log(f"  ⚠ Giọng Việt VieNeu '{voice_id}' lỗi câu '{cleaned[:40]}' ({vn_e}) — chuyển sang giọng dự phòng.")
+                else:
+                    raise
+                voice_id = "vi-VN-HoaiMyNeural" if any(k in voice_id for k in ("Linh", "Đoan", "Anh", "Duyên", "Trân", "Dung", "Ly")) else "vi-VN-NamMinhNeural"
+
+    if voice_id.lower().startswith(("vv:", "st2:")):
+        from . import native_jk_tts
+        m_r = re.search(r"([+-]?\d+)", rate or "+0%")
+        sp_mul = 1.0 + (float(m_r.group(1)) / 100.0 if m_r else 0.0)
+        async with sem:
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy")
+            try:
+                await asyncio.to_thread(
+                    native_jk_tts.synthesize_native_jk_wav,
+                    voice_spec,
+                    cleaned,
+                    path,
+                    sp_mul,
+                    0,
+                    True,
+                    log,
+                )
+                if on_done:
+                    on_done()
+                return path
+            except Exception as jk_e:
+                if allow_fail:
+                    if log:
+                        log(f"  ⚠ Giọng bản xứ '{voice_id}' lỗi câu '{cleaned[:40]}' ({jk_e}) — chuyển sang giọng dự phòng.")
+                else:
+                    raise
+                # Fall back to standard ja/ko Edge Neural voice if native pack failed offline
+                voice_id = "ja-JP-KeitaNeural" if voice_id.lower().startswith("vv:") else "ko-KR-InJoonNeural"
+
+    if voice_id.lower().startswith("vi-"):
+        from . import emotion_director
+        norm_vi = emotion_director.normalize_vietnamese_for_tts(cleaned, preserve_emotion_tags=False)
+        if norm_vi:
+            cleaned = norm_vi
+
     last_err: Exception | None = None
 
     async with sem:
@@ -549,10 +616,60 @@ def _synth_one_edge_f32(
     return np.zeros(0, np.float32)
 
 
+_NATURAL_BREAK_WORDS = {
+    "nhưng", "mà", "khi", "để", "với", "trong", "và", "hay", "hoặc",
+    "thay", "bởi", "trước", "sau", "nếu", "vì", "rằng", "như", "khiến", "giúp",
+    "but", "and", "while", "when", "where", "because", "before", "after", "that", "which",
+}
+
+
+def _split_words_balanced(sc: str, max_chars: int) -> list[str]:
+    """Split an unpunctuated long clause into balanced halves/thirds (never leaving 1–3 orphan words at the end,
+    and preferring natural conjunction/preposition boundaries so compound words like 'sững sờ' or 'dân tộc' stay intact)."""
+    words = [w for w in sc.split(" ") if w]
+    if len(words) <= 3:
+        if len(sc) <= int(max_chars * 1.25):
+            return [sc]
+        return [sc[pos:pos + max_chars].strip() for pos in range(0, len(sc), max_chars) if sc[pos:pos + max_chars].strip()]
+
+    out: list[str] = []
+    rem_words = words
+    while rem_words:
+        rem_str = " ".join(rem_words)
+        if len(rem_str) <= max_chars:
+            out.append(rem_str)
+            break
+        n_parts = max(2, int(np.ceil(len(rem_str) / float(max_chars))))
+        ideal_chars = len(rem_str) / float(n_parts)
+
+        # Evaluate candidate split points `1 .. len(rem_words)-2` whose left side fits `<= max_chars`
+        best_idx = 1
+        best_cost = 1e9
+        acc_len = 0
+        for idx_w in range(1, len(rem_words)):
+            acc_len += len(rem_words[idx_w - 1]) + (1 if idx_w > 1 else 0)
+            if acc_len > max_chars:
+                break
+            right_words_left = len(rem_words) - idx_w
+            # Heavy penalty if leaving <= 2 orphan words on either side
+            orphan_pen = 45.0 if (idx_w <= 2 or right_words_left <= 2) else 0.0
+            dist_cost = abs(acc_len - ideal_chars)
+            next_w_low = rem_words[idx_w].lower().strip("\"'([{")
+            conj_bonus = -14.0 if next_w_low in _NATURAL_BREAK_WORDS else 0.0
+            cost = dist_cost + orphan_pen + conj_bonus
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = idx_w
+
+        out.append(" ".join(rem_words[:best_idx]).strip())
+        rem_words = rem_words[best_idx:]
+    return [x for x in out if x]
+
+
 def split_narration_into_breath_clauses(text: str, max_chars: int = 115) -> list[str]:
     """Split a long narration paragraph into natural breath-sized clauses (<= `max_chars` each)
-    at sentence or comma/semicolon boundaries while preserving 100.0% of words verbatim.
-    Prevents OmniVoice diffusion window overflow & Gemini Live WebSocket mid-sentence truncation!"""
+    at sentence, comma/semicolon, or balanced phrase boundaries while preserving 100.0% of words verbatim.
+    Guarantees ZERO 1–2 word orphan tails that cause neural TTS repetition/stalling or 0.4s subtitle flashes!"""
     cleaned = sanitize_tts_text(text)
     if not cleaned:
         return []
@@ -572,27 +689,10 @@ def split_narration_into_breath_clauses(text: str, max_chars: int = 115) -> list
             if len(sc) <= max_chars:
                 atomic.append(sc)
                 continue
-            # 3. Hard fallback: split cleanly at word boundaries near max_chars
-            words = sc.split(" ")
-            if len(words) <= 2:
-                for pos in range(0, len(sc), max_chars):
-                    if sc[pos:pos + max_chars].strip():
-                        atomic.append(sc[pos:pos + max_chars].strip())
-            else:
-                cur_w: list[str] = []
-                cur_l = 0
-                for w in words:
-                    if cur_w and cur_l + len(w) + 1 > max_chars:
-                        atomic.append(" ".join(cur_w))
-                        cur_w = [w]
-                        cur_l = len(w)
-                    else:
-                        cur_w.append(w)
-                        cur_l += len(w) + (1 if len(cur_w) > 1 else 0)
-                if cur_w:
-                    atomic.append(" ".join(cur_w))
+            # 3. Balanced phrase-aware split (never leaves 1-word orphans like 'Varric.' or 'sờ của vương triều!')
+            atomic.extend(_split_words_balanced(sc, max_chars=max_chars))
 
-    # Pack adjacent short clauses smoothly up to `max_chars` so speech flows naturally
+    # 4. Pack adjacent short clauses smoothly up to `max_chars` so speech flows naturally
     packed: list[str] = []
     is_cjk = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", cleaned)) and (" " not in cleaned)
     joiner = "" if is_cjk else " "
@@ -601,6 +701,23 @@ def split_narration_into_breath_clauses(text: str, max_chars: int = 115) -> list
             packed[-1] = f"{packed[-1]}{joiner}{cl}".strip()
         else:
             packed.append(cl)
+
+    # 5. Anti-orphan post-pass: if any trailing clause has <= 3 words (or < 18 chars), merge or rebalance with previous
+    if not is_cjk and len(packed) >= 2:
+        rebalanced: list[str] = [packed[0]]
+        for cur_cl in packed[1:]:
+            w_cnt = len(cur_cl.split())
+            if w_cnt <= 3 or len(cur_cl) < 18:
+                comb = f"{rebalanced[-1]} {cur_cl}".strip()
+                if len(comb) <= int(max_chars * 1.22):
+                    rebalanced[-1] = comb
+                else:
+                    rebalanced.pop()
+                    rebalanced.extend(_split_words_balanced(comb, max_chars=max_chars))
+            else:
+                rebalanced.append(cur_cl)
+        packed = rebalanced
+
     return packed or [cleaned]
 
 
@@ -633,24 +750,54 @@ def normalize_narrator_loudness(mono_44k: np.ndarray, target_rms: float = 0.195)
 
 
 def synthesize_preview_wav(voice_spec: str, text: str, out_wav: str, speech_speed: float = 1.0,
-                           pitch_hz: int = 0) -> str:
-    """Generate a WAV file for 'Nghe thử giọng' or Movie Recap narration (Edge TTS) with clause safety & loudness lock."""
+                           pitch_hz: int = 0, emotion: str = "auto") -> str:
+    """Generate a WAV file for 'Nghe thử giọng' or Movie Recap narration (VieNeu / Edge / VOICEVOX / Supertonic-2) with studio warmth & loudness lock."""
+    from . import emotion_director
+    vid_chk, _ = decode_voice_spec(voice_spec)
+    if vid_chk.lower().startswith("vn:"):
+        from . import vieneu_tts
+        return vieneu_tts.synthesize_vieneu_wav(
+            voice_spec=voice_spec,
+            text=text,
+            out_wav=out_wav,
+            speech_speed=speech_speed,
+            pitch_hz=pitch_hz,
+            emotion=emotion,
+        )
+    if vid_chk.lower().startswith(("vv:", "st2:")):
+        from . import native_jk_tts
+        return native_jk_tts.synthesize_native_jk_wav(
+            voice_spec=voice_spec,
+            text=text,
+            out_wav=out_wav,
+            speech_speed=speech_speed,
+            pitch_hz=pitch_hz,
+            use_gpu=True,
+            emotion=emotion,
+        )
+    work_txt = (
+        emotion_director.normalize_vietnamese_for_tts(text, preserve_emotion_tags=False)
+        if vid_chk.lower().startswith("vi-")
+        else text
+    )
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
     rate = _rate_str(base_sp)
-    clauses = split_narration_into_breath_clauses(text, max_chars=155)
+    clauses = split_narration_into_breath_clauses(work_txt, max_chars=155)
     if not clauses:
         raise RuntimeError("Không tạo được âm thanh mẫu (văn bản rỗng)")
     with tempfile.TemporaryDirectory() as td:
         jobs = [(cl, voice_spec, rate, os.path.join(td, f"cl_{i:02d}.mp3")) for i, cl in enumerate(clauses)]
         res = _synth_many(jobs, concurrency=1, allow_fail=False)
         parts: list[np.ndarray] = []
-        pause = np.zeros(int(round(0.16 * SR)), dtype=np.float32)
-        for p_mp3 in res:
+        for idx_c, p_mp3 in enumerate(res):
             seg_y = _load_tts(p_mp3, voice_spec=voice_spec, extra_pitch_hz=pitch_hz)
             if len(seg_y) > 0:
-                seg_y = normalize_narrator_loudness(seg_y, target_rms=0.195)
+                cl_txt = clauses[idx_c]
+                det_emo = emotion_director.detect_line_emotion(cl_txt, explicit_emotion=emotion)
+                seg_y = emotion_director.apply_studio_vocal_warmth(seg_y, emotion=det_emo, sr=SR)
                 if parts:
-                    parts.append(pause)
+                    prev_txt = clauses[idx_c - 1] if idx_c > 0 else cl_txt
+                    parts.append(emotion_director.compute_dynamic_pause_samples(prev_txt, next_emotion=det_emo, sr=SR))
                 parts.append(seg_y)
         y = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
         if len(y) == 0:

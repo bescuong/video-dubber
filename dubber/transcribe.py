@@ -17,16 +17,21 @@ SENT_END_PUNCT = tuple(".?!。？！…")
 CLAUSE_PUNCT = tuple(";；,，、:：—-")
 
 
+_CUDA_DLLS_READY = False
+
+
 def _add_cuda_dlls():
-    """Let CTranslate2 find cuBLAS/cuDNN DLLs shipped with the PyTorch wheel."""
-    if sys.platform != "win32":
+    """Let CTranslate2 find cuBLAS/cuDNN DLLs shipped with the PyTorch wheel (registered ONCE per process,
+    so long batch sessions never keep growing PATH until Windows raises WinError 206)."""
+    global _CUDA_DLLS_READY
+    if sys.platform != "win32" or _CUDA_DLLS_READY:
         return
+    _CUDA_DLLS_READY = True
     try:
         import torch
+        from . import register_dll_dir
         lib = os.path.join(os.path.dirname(torch.__file__), "lib")
-        if os.path.isdir(lib):
-            os.add_dll_directory(lib)
-            os.environ["PATH"] = lib + os.pathsep + os.environ.get("PATH", "")
+        register_dll_dir(lib)
     except Exception:
         pass
 

@@ -83,6 +83,11 @@ def record_reup_done(src_key: str, reup_path: str):
     k = str(p.resolve()).lower() if p.exists() else src_key.lower()
     reg[k] = {"reup_path": str(reup_path), "created_at": int(time.time())}
     REUP_REGISTRY_FILE.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        from . import channel_tracker
+        channel_tracker.record_action_for_source(str(src_key), "clipped", output_path=str(reup_path))
+    except Exception:
+        pass
 
 
 def build_reup_filter_complex(

@@ -165,15 +165,13 @@ class Callbacks:
             raise InterruptedError("Đã hủy")
 
 
-def work_dir(video):
-    v = Path(video).resolve()
-    d = v.parent / f"{v.stem}_dub"
-    d.mkdir(exist_ok=True)
-    return d
+def work_dir(video, create: bool = True):
+    from . import storage_optimizer
+    return storage_optimizer.dub_work_dir_for_video(str(video), create=create)
 
 
 def load_project(video):
-    p = work_dir(video) / "project.json"
+    p = work_dir(video, create=False) / "project.json"
     if p.exists():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
@@ -825,12 +823,8 @@ def _ensure_amd_amf_dll_path() -> None:
                     best_dll = cand
         if best_dll is not None:
             folder = str(best_dll.parent)
-            if folder not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
-            try:
-                os.add_dll_directory(folder)
-            except Exception:
-                pass
+            from . import register_dll_dir
+            register_dll_dir(folder)
     except Exception:
         pass
 
@@ -947,17 +941,31 @@ def _encoder_display_label(encoder: str) -> str:
 
 
 def _enc_args(encoder: str, crf: int, W: int = 1920, H: int = 1080, fps: float = 30.0) -> list[str]:
+    # Resolution-adaptive High-Efficiency Cinema VBR ceiling:
+    # Prevents uncapped GPU VBR spikes from bloating 16-min 1080p videos to 1.1+ GB while Spatial-AQ preserves razor-sharp text & textures!
+    px_ratio = max(0.35, (float(max(320, W)) * float(max(240, H))) / (1920.0 * 1080.0))
+    fps_ratio = min(1.55, max(0.85, float(fps or 30.0) / 30.0))
+    q_mult = 2.0 ** ((20.0 - float(crf)) / 6.0)
+    smart_max_kbps = int(np.clip(6800.0 * px_ratio * fps_ratio * q_mult, 2400, 32000))
+    smart_buf_kbps = smart_max_kbps * 2
+
     if encoder == "h264_nvenc":
         from .hw_profile import get_hw_profile
         nv_preset = "p4" if get_hw_profile().compute_major >= 7 else "p3"
+        nv_cq = int(np.clip(int(crf) + 2, 17, 29))
         return [
             "-c:v", "h264_nvenc", "-preset", nv_preset, "-profile:v", "high",
-            "-rc", "vbr", "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p",
+            "-rc", "vbr", "-cq", str(nv_cq), "-b:v", "0",
+            "-maxrate", f"{smart_max_kbps}k", "-bufsize", f"{smart_buf_kbps}k",
+            "-spatial-aq", "1", "-aq-strength", "8",
+            "-pix_fmt", "yuv420p",
         ]
     if encoder == "h264_amf":
         return [
             "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
-            "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-vbaq", "true", "-pix_fmt", "nv12",
+            "-rc", "vbr_peak", "-qvbr_quality_level", str(int(np.clip(int(crf) + 2, 18, 29))),
+            "-b:v", f"{int(smart_max_kbps * 0.72)}k", "-maxrate", f"{smart_max_kbps}k", "-bufsize", f"{smart_buf_kbps}k",
+            "-vbaq", "true", "-pix_fmt", "nv12",
         ]
     if encoder == "h264_amf_compat":
         return ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf + 1), "-pix_fmt", "nv12"]
@@ -1084,6 +1092,9 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             s["voice"] = resolve_voice_for_segment(s, settings)
 
         tts_eng = getattr(settings, "tts_engine", "omnivoice") or "omnivoice"
+        want_vieneu = tts_eng == "vieneu_vi"
+        want_voicevox = tts_eng == "voicevox"
+        want_supertonic_ko = tts_eng == "supertonic_ko"
         want_gemini_live = tts_eng == "gemini_live"
         want_omni = tts_eng == "omnivoice"
         gem_keys_tts = ""
@@ -1101,7 +1112,49 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
             )
             want_omni = False
 
-        if want_gemini_live:
+        if want_vieneu:
+            from . import vieneu_tts
+            dub, tinfo = vieneu_tts.synthesize_track_vieneu(
+                segments,
+                info["duration"],
+                cache_dir=str(wd / "tts_vieneu"),
+                preset_spec=getattr(settings, "vieneu_preset", "vn:auto_roles"),
+                ref_audio_path=getattr(settings, "omnivoice_ref_audio", ""),
+                diarization_mode=getattr(settings, "diarization_mode", "auto_multi"),
+                max_speedup=settings.max_speedup,
+                min_gap_ms=getattr(settings, "min_gap_ms", 240),
+                speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                pitch_hz=int(getattr(settings, "voice_pitch_hz", 0)),
+                use_gpu=settings.use_gpu,
+                log=cb.log,
+                progress=p,
+                cancelled=cb.cancelled,
+            )
+        elif want_voicevox or want_supertonic_ko:
+            from . import native_jk_tts
+            jk_mode = "voicevox" if want_voicevox else "supertonic_ko"
+            jk_preset = (
+                getattr(settings, "voicevox_preset", "vv:auto_roles")
+                if want_voicevox
+                else getattr(settings, "supertonic_ko_preset", "st2:auto_roles")
+            )
+            dub, tinfo = native_jk_tts.synthesize_native_jk_track(
+                segments,
+                info["duration"],
+                cache_dir=str(wd / f"tts_{jk_mode}"),
+                engine_mode=jk_mode,
+                preset_spec=jk_preset,
+                diarization_mode=getattr(settings, "diarization_mode", "auto_multi"),
+                max_speedup=settings.max_speedup,
+                min_gap_ms=getattr(settings, "min_gap_ms", 240),
+                speech_speed=float(getattr(settings, "speech_speed", 1.0)),
+                pitch_hz=int(getattr(settings, "voice_pitch_hz", 0)),
+                use_gpu=settings.use_gpu,
+                log=cb.log,
+                progress=p,
+                cancelled=cb.cancelled,
+            )
+        elif want_gemini_live:
             from . import gemini_hub
             dub, tinfo = gemini_hub.synthesize_track_gemini_live(
                 segments,
@@ -1632,15 +1685,27 @@ def render(video, settings: Settings, segments, cb: Callbacks = None, output=Non
         )
         cb.log(f"#️⃣ Đã tạo bài viết mô tả & hashtag đăng kênh: {Path(post_p).name}")
 
-    # Register output in unified Library
+    # Register output in unified Library & Per-Account Multi-Action Channel Tracker
     try:
-        from . import social_hub
+        from . import channel_tracker, social_hub
+        temp_root = os.path.normcase(tempfile.gettempdir())
+        if not os.path.normcase(str(video)).startswith(temp_root):
+            channel_tracker.record_action_for_source(str(video), "dubbed", output_path=str(out))
+            if reup_on:
+                channel_tracker.record_action_for_source(str(video), "clipped", output_path=str(out))
         social_hub.register_library_item(
             file_path=str(out),
             title=out.stem,
             source_url=video,
             kind="reup" if reup_on else "dubbed",
         )
+    except Exception:
+        pass
+
+    # Automatically purge heavy intermediate WAV stems (`audio.wav`, `vocals.wav`, `no_vocals.wav`) from cache once MP4 is finalized
+    try:
+        from . import storage_optimizer
+        storage_optimizer.prune_completed_dub_stems(wd)
     except Exception:
         pass
 

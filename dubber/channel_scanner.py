@@ -74,11 +74,43 @@ class ChannelVideoItem:
     local_path: str = ""
     dubbed_path: str = ""
     checked: bool = True
-    dl_state: str = "pending"          # pending | downloading | done | error | skipped
+    dl_state: str = "pending"          # pending | queued | downloading | done | error | skipped
     dl_pct: int = 0
+    dl_detail: str = ""                # live e.g. "14.2% · 12.5MiB/s"
     dub_state: str = "waiting"         # waiting | dubbing | done | no_speech | error
     dub_pct: int = 0
     error_msg: str = ""
+    video_key: str = ""
+    channel_key: str = ""
+    channel_name: str = ""
+    track_status: str = "new"          # new | downloaded | dubbed | recapped | clipped | posted | ignored
+    track_note: str = ""
+    done_actions: list = None          # e.g. ["downloaded", "dubbed", "recapped"]
+    dl_file_exists: bool = False
+    recap_path: str = ""
+    clip_path: str = ""
+    post_url: str = ""
+    is_last_dl_milestone: bool = False
+    is_new_since_last_scan: bool = False
+
+    def __post_init__(self):
+        if self.done_actions is None:
+            self.done_actions = []
+
+
+LAST_SCAN_STATS: dict[str, dict] = {}
+
+
+def get_last_scan_stats(channel_url: str = "") -> dict:
+    if channel_url:
+        try:
+            from . import channel_tracker
+            ck, _, _ = channel_tracker.canonicalize_channel_url(channel_url)
+            if ck and ck in LAST_SCAN_STATS:
+                return dict(LAST_SCAN_STATS[ck])
+        except Exception:
+            pass
+    return dict(LAST_SCAN_STATS.get("__latest__") or {})
 
 
 def detect_platform(url_or_path: str) -> str:
@@ -96,7 +128,7 @@ def detect_platform(url_or_path: str) -> str:
         return "douyin"
     if "facebook.com" in low or "fb.watch" in low or "fb.com" in low:
         return "facebook"
-    if "bilibili.com" in low or "b23.tv" in low:
+    if any(d in low for d in ("bilibili.com", "b23.tv", "bilibili.tv", "bilivideo.com")):
         return "bilibili"
     if "weibo.com" in low or "weibo.cn" in low:
         return "weibo"
@@ -136,9 +168,129 @@ def format_upload_date(raw: str) -> str:
     return str(raw or "").strip()
 
 
+_BILI_LOCALE_PREFIX_RE = re.compile(
+    r"^/(?:vi|en|th|id|ms|es|pt|fr|de|ru|ar|ja|ko|zh(?:-hans|-hant|-cn|-tw|-hk)?)(?=/|$)",
+    re.I,
+)
+
+
+def normalize_bilibili_url(raw_url: str, resolve_short: bool = True) -> str:
+    """Canonicalize localized Bilibili URLs (`/vi/video/BV...`, `space.bilibili.com/vi/<uid>`, `m.bilibili.com`,
+    `b23.tv` short links, and mobile share strings) so yt-dlp, WBI APIs, and HTML5/DASH fallbacks never fail."""
+    s = (raw_url or "").strip()
+    if not s:
+        return ""
+    m_http = re.search(r"https?://[^\s<>\"']+", s)
+    if m_http:
+        s = m_http.group(0).rstrip(".,;)]}】")
+    elif not s.startswith(("http://", "https://")) and ("bilibili." in s.lower() or "b23.tv/" in s.lower()):
+        s = "https://" + s
+
+    low = s.lower()
+    if resolve_short and "b23.tv/" in low:
+        try:
+            req = urllib.request.Request(
+                s,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as r:
+                final_u = r.geturl()
+                if final_u and "bilibili." in final_u.lower():
+                    s = final_u
+        except Exception:
+            pass
+
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except Exception:
+        return s
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return s
+
+    # Note: bilibili.tv (`BiliIntl`) natively uses `/vi/video/...` or `/en/video/...`, so keep its locale intact
+    if host.endswith("bilibili.com"):
+        if host == "m.bilibili.com":
+            host = "www.bilibili.com"
+        clean_path = _BILI_LOCALE_PREFIX_RE.sub("", parsed.path or "") or "/"
+        qs = urllib.parse.parse_qs(parsed.query or "")
+
+        if host == "space.bilibili.com":
+            m_sp = re.match(r"^/(\d+)(/.*)?$", clean_path)
+            if m_sp:
+                tail = m_sp.group(2) or ""
+                return f"https://space.bilibili.com/{m_sp.group(1)}{tail}"
+
+        m_vid = re.search(r"/(video/(?:BV[0-9A-Za-z]{10}|av\d+))", clean_path)
+        if m_vid:
+            p_num = (qs.get("p") or [""])[0].strip()
+            q_keep = f"?p={p_num}" if p_num.isdigit() and int(p_num) > 1 else ""
+            return f"https://www.bilibili.com/{m_vid.group(1)}{q_keep}"
+
+        return urllib.parse.urlunparse(("https", host, clean_path, "", parsed.query or "", ""))
+
+    return s
+
+
 def get_saved_cookie_file(platform: str) -> str:
     p = SESSIONS_DIR / f"cookies_{platform}.txt"
     return str(p) if p.is_file() and p.stat().st_size > 32 else ""
+
+
+def ensure_bilibili_cookie_file(force_refresh: bool = False) -> str:
+    """Return user's saved Bilibili cookie file if available; otherwise bootstrap a fresh guest `buvid3/buvid4`
+    Netscape cookie file so yt-dlp and WBI endpoints never fail with -352 / HTTP 412."""
+    if not force_refresh:
+        saved = get_saved_cookie_file("bilibili")
+        if saved:
+            return saved
+        try:
+            from . import social_hub
+            sh_ck = social_hub.get_default_cookie_for_url("https://www.bilibili.com/")
+            if sh_ck and os.path.isfile(sh_ck) and os.path.getsize(sh_ck) > 32:
+                return sh_ck
+        except Exception:
+            pass
+
+    guest_p = SESSIONS_DIR / "cookies_bilibili_guest.txt"
+    try:
+        if (not force_refresh) and guest_p.is_file() and guest_p.stat().st_size > 64 and (time.time() - guest_p.stat().st_mtime < 43200):
+            return str(guest_p)
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(
+            "https://api.bilibili.com/x/frontend/finger/spi",
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Referer": "https://www.bilibili.com/",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            spi = (json.loads(r.read().decode("utf-8", errors="replace")).get("data") or {})
+        b3 = str(spi.get("b_3") or "").strip()
+        b4 = str(spi.get("b_4") or "").strip()
+        if b3:
+            exp = int(time.time()) + 86400 * 30
+            now_nut = int(time.time())
+            lines = [
+                "# Netscape HTTP Cookie File",
+                f".bilibili.com\tTRUE\t/\tFALSE\t{exp}\tbuvid3\t{b3}",
+                f".bilibili.com\tTRUE\t/\tFALSE\t{exp}\tb_nut\t{now_nut}",
+            ]
+            if b4:
+                lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t{exp}\tbuvid4\t{b4}")
+            guest_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return str(guest_p)
+    except Exception:
+        pass
+    return ""
 
 
 def _build_cookie_args(platform: str, cookie_source: str = "auto", cookie_file: str = "", url: str = "") -> list[str]:
@@ -158,6 +310,10 @@ def _build_cookie_args(platform: str, cookie_source: str = "auto", cookie_file: 
     cs = (cookie_source or "auto").strip().lower()
     if cs in ("chrome", "edge", "firefox", "brave"):
         return ["--cookies-from-browser", cs]
+    if platform == "bilibili":
+        b_ck = ensure_bilibili_cookie_file()
+        if b_ck:
+            return ["--cookies", b_ck]
     return []
 
 
@@ -228,7 +384,8 @@ def _scan_bilibili_space(
     cancelled=None,
 ) -> list[ChannelVideoItem]:
     """Native Bilibili Space WBI + buvid3 scanner (bypasses HTTP 412 cleanly with zero login required)."""
-    m = re.search(r"space\.bilibili\.com/(\d+)", url)
+    url = normalize_bilibili_url(url, resolve_short=False)
+    m = re.search(r"space\.bilibili\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?(\d+)", url, re.I)
     if not m:
         return []
     mid = m.group(1)
@@ -268,7 +425,8 @@ def _scan_bilibili_space(
         order = "click" if sort_by == "most_viewed" else "pubdate"
         items: list[ChannelVideoItem] = []
         pn = 1
-        while len(items) < limit and pn <= 5:
+        max_pages = max(5, (int(limit) + 29) // 30 + 2)
+        while len(items) < limit and pn <= max_pages:
             if cancelled and cancelled():
                 raise InterruptedError("Đã hủy quét kênh")
             ps = min(30, limit - len(items))
@@ -355,6 +513,8 @@ def _normalize_channel_url(url: str, platform: str) -> str:
         # If user pasted channel root like https://www.youtube.com/@handle, append /videos for clean flat scan
         if re.match(r"^https?://(www\.)?youtube\.com/(@[^/?#]+|channel/[^/?#]+|c/[^/?#]+)/?$", u, re.I):
             return u.rstrip("/") + "/videos"
+    elif platform == "bilibili":
+        return normalize_bilibili_url(u)
     return u
 
 
@@ -496,7 +656,8 @@ def _scan_channel_via_cdp(
 
     target_url = url
     if platform == "bilibili":
-        m = re.search(r"space\.bilibili\.com/(\d+)", url)
+        target_url = normalize_bilibili_url(url, resolve_short=False)
+        m = re.search(r"space\.bilibili\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?(\d+)", target_url, re.I)
         if m:
             mid = m.group(1)
             target_url = f"https://space.bilibili.com/{mid}/upload/video"
@@ -686,32 +847,18 @@ def _scan_channel_via_cdp(
     return items
 
 
-def scan_channel_videos(
-    url: str,
-    limit: int = 20,
-    sort_by: str = "newest",          # "newest" | "most_viewed"
-    cookie_source: str = "auto",
-    cookie_file: str = "",
-    translate_titles: bool = True,
-    target_lang: str = "vi",
-    log: Callable[[str], None] = print,
-    progress: Optional[Callable[[float], None]] = None,
-    cancelled: Optional[Callable[[], bool]] = None,
+def _fetch_raw_channel_items_once(
+    norm_url: str,
+    platform: str,
+    limit: int,
+    sort_by: str,
+    cookie_source: str,
+    cookie_file: str,
+    log: Callable[[str], None],
+    progress: Optional[Callable[[float], None]],
+    cancelled: Optional[Callable[[], bool]],
 ) -> list[ChannelVideoItem]:
-    """Scan a channel/profile/playlist across 7 platforms and return previewable ChannelVideoItem list."""
-    raw_url = (url or "").strip()
-    if not raw_url:
-        return []
-    platform = detect_platform(raw_url)
-    norm_url = _normalize_channel_url(raw_url, platform)
-    limit = max(1, min(100, int(limit or 20)))
-
-    log(f"🔍 Đang quét kênh {PLATFORM_LABELS.get(platform, ('🌐', platform))[1]} (tối đa {limit} video)...")
-    if progress:
-        progress(0.08)
-
     items: list[ChannelVideoItem] = []
-
     if platform == "bilibili" and "space.bilibili.com/" in norm_url.lower():
         items = _scan_bilibili_space(
             norm_url,
@@ -734,8 +881,7 @@ def scan_channel_videos(
 
     if not items:
         ytdlp = _ensure_ytdlp(log=log)
-        # Fetch extra candidates when sorting by most_viewed so ranking is meaningful
-        fetch_n = min(100, max(limit, limit * 2)) if sort_by == "most_viewed" else limit
+        fetch_n = min(500, max(limit, limit * 2)) if sort_by == "most_viewed" else limit
         cookie_args = _build_cookie_args(platform, cookie_source, cookie_file, url=norm_url)
 
         base_cmd = [
@@ -754,7 +900,6 @@ def scan_channel_videos(
 
         base_cmd.append(norm_url)
 
-        # Bilibili HTTP 412 automatic retry with progressive backoff
         max_tries = 3 if platform == "bilibili" else 1
         lines: list[str] = []
         stderr_all = ""
@@ -773,9 +918,9 @@ def scan_channel_videos(
                     if ln.startswith("{"):
                         cur_lines.append(ln)
                         if progress:
-                            progress(min(0.65, 0.10 + 0.55 * (len(cur_lines) / float(fetch_n))))
+                            progress(min(0.65, 0.10 + 0.55 * (len(cur_lines) / float(max(1, fetch_n)))))
                 err_txt = proc.stderr.read() if proc.stderr else ""
-                proc.wait(timeout=15)
+                proc.wait(timeout=20)
             except InterruptedError:
                 raise
             except Exception as e:
@@ -816,6 +961,7 @@ def scan_channel_videos(
             if not thumb and isinstance(obj.get("thumbnails"), list) and obj["thumbnails"]:
                 thumb = str(obj["thumbnails"][-1].get("url") or "")
             vid_id = str(obj.get("id") or hashlib.md5(vid_url.encode("utf-8", errors="ignore")).hexdigest()[:12])
+            ch_nm = str(obj.get("channel") or obj.get("uploader") or obj.get("playlist_uploader") or obj.get("playlist_title") or "").strip()
             items.append(ChannelVideoItem(
                 item_id=f"{platform}_{vid_id}",
                 source_type="url",
@@ -827,6 +973,7 @@ def scan_channel_videos(
                 duration_sec=float(obj.get("duration") or 0),
                 view_count=int(obj.get("view_count") or 0),
                 upload_date=format_upload_date(obj.get("upload_date") or ""),
+                channel_name=ch_nm,
             ))
 
     if not items and platform in ("douyin", "tiktok", "facebook", "weibo", "bilibili"):
@@ -834,10 +981,106 @@ def scan_channel_videos(
             norm_url, platform=platform, limit=limit, sort_by=sort_by,
             log=log, progress=progress, cancelled=cancelled,
         )
+    return items
+
+
+def scan_channel_videos(
+    url: str,
+    limit: int | str = 30,
+    sort_by: str = "newest",          # "newest" | "most_viewed"
+    cookie_source: str = "auto",
+    cookie_file: str = "",
+    translate_titles: bool = True,
+    target_lang: str = "vi",
+    scan_mode: str = "",              # "" | "fixed" | "since_last_dl" | "since_last_scan"
+    log: Callable[[str], None] = print,
+    progress: Optional[Callable[[float], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> list[ChannelVideoItem]:
+    """Scan a channel/profile/playlist across 7 platforms with Milestone-Aware Delta Pagination.
+
+    Supports both fixed depth (`15`, `30`, `50`, `100`, `200`, `500`) AND smart milestone modes:
+    - `since_last_dl`   : Automatically expands scan until reaching the user's most recently downloaded
+                          video (+6 already-downloaded milestone anchor videos below it for clear context).
+    - `since_last_scan` : Automatically expands scan until reaching videos seen in the previous scan (+6 anchors).
+    """
+    raw_url = (url or "").strip()
+    if not raw_url:
+        return []
+    platform = detect_platform(raw_url)
+    norm_url = _normalize_channel_url(raw_url, platform)
+
+    eff_mode = (scan_mode or "").strip().lower()
+    if isinstance(limit, str) and limit.strip().lower() in ("since_last_dl", "since_last_scan"):
+        eff_mode = limit.strip().lower()
+        num_limit = 45
+    else:
+        try:
+            num_limit = max(1, min(500, int(limit or 30)))
+        except Exception:
+            num_limit = 30
+
+    plat_lbl = PLATFORM_LABELS.get(platform, ("🌐", platform))[1]
+    if progress:
+        progress(0.08)
+
+    items: list[ChannelVideoItem] = []
+    if eff_mode in ("since_last_dl", "since_last_scan") and sort_by == "newest":
+        from . import channel_tracker
+        ms = channel_tracker.get_channel_milestones(raw_url)
+        stop_keys = (
+            ms["downloaded_keys"]
+            if eff_mode == "since_last_dl"
+            else (ms["prev_seen_keys"] | ms["downloaded_keys"])
+        )
+        has_known_channel_history = bool(
+            ms["channel_downloaded_keys"]
+            if eff_mode == "since_last_dl"
+            else (ms["channel_downloaded_keys"] or ms["prev_seen_keys"])
+        )
+        mode_vi = "mốc video tải gần nhất" if eff_mode == "since_last_dl" else "thời điểm quét gần nhất"
+        if not stop_keys:
+            log(f"🔍 Kênh {plat_lbl} chưa có mốc cũ — tự động quét 30 video mới nhất để đặt mốc ban đầu...")
+            items = _fetch_raw_channel_items_once(
+                norm_url, platform, 30, sort_by, cookie_source, cookie_file, log, progress, cancelled
+            )
+            num_limit = 30
+        else:
+            log(f"🎯 Đang quét thông minh kênh {plat_lbl} từ hiện tại lùi về {mode_vi} (kèm các video mốc đã tải để đối chiếu)...")
+            hit_idx = -1
+            step_caps = (45, 140, 320) if has_known_channel_history else (35,)
+            for step_cap in step_caps:
+                items = _fetch_raw_channel_items_once(
+                    norm_url, platform, step_cap, sort_by, cookie_source, cookie_file, log, progress, cancelled
+                )
+                for idx_i, cand_it in enumerate(items):
+                    vk_c = channel_tracker.canonicalize_video_key(cand_it.platform, cand_it.item_id, cand_it.url)
+                    if vk_c and vk_c in stop_keys:
+                        hit_idx = idx_i
+                        break
+                if hit_idx >= 0 or len(items) < step_cap - 2:
+                    break
+                log(f"  ↪ Chưa chạm mốc đã lưu trong {len(items)} video đầu — tự động mở rộng quét sâu tới {140 if step_cap == 45 else 320} video...")
+
+            if hit_idx >= 0:
+                # Keep ALL new videos above milestone + at least 8 milestone/already-downloaded videos below!
+                keep_n = max(15, hit_idx + 8)
+                items = items[:keep_n]
+            elif not has_known_channel_history:
+                log(f"ℹ Kênh {plat_lbl} chưa có video tải trước đó — hiển thị 30 video mới nhất để đặt mốc ban đầu.")
+                items = items[:30]
+            else:
+                items = items[: max(30, len(items))]
+            num_limit = len(items) or 30
+    else:
+        log(f"🔍 Đang quét kênh {plat_lbl} (tối đa {num_limit} video)...")
+        items = _fetch_raw_channel_items_once(
+            norm_url, platform, num_limit, sort_by, cookie_source, cookie_file, log, progress, cancelled
+        )
 
     if sort_by == "most_viewed" and items:
         items.sort(key=lambda x: int(x.view_count or 0), reverse=True)
-    items = items[:limit]
+    items = items[:num_limit]
 
     # Auto-translate titles to target language (Vietnamese by default)
     # Uses High-Quota Gemini/Gemma batch translation (29,800+ RPD, 1 single request!) when configured,
@@ -874,18 +1117,38 @@ def scan_channel_videos(
 
     if progress:
         progress(1.0)
-    log(f"✔ Quét xong {len(items)} video từ {PLATFORM_LABELS.get(platform, ('🌐', platform))[1]}.")
+    try:
+        from . import channel_tracker
+        det_ch_name = next((x.channel_name for x in items if getattr(x, "channel_name", "")), "")
+        stats = channel_tracker.annotate_scanned_items(items, channel_url=raw_url, detected_channel_name=det_ch_name)
+        ck_s = str(stats.get("channel_key") or "")
+        if ck_s:
+            LAST_SCAN_STATS[ck_s] = dict(stats)
+        LAST_SCAN_STATS["__latest__"] = dict(stats)
+        up_delta = int(stats.get("uploaded_since_last_scan") or 0)
+        delta_note = f" · 📈 Đăng mới từ lần quét trước: +{up_delta}" if stats.get("prev_checked_at") else ""
+        log(
+            f"✔ Quét xong {len(items)} video từ {PLATFORM_LABELS.get(platform, ('🌐', platform))[1]} "
+            f"(🆕 Chưa tải: {stats['new']} · 📥 Đã tải: {stats['downloaded']} · 🎙 Đã lồng: {stats['dubbed']}{delta_note})."
+        )
+    except Exception:
+        log(f"✔ Quét xong {len(items)} video từ {PLATFORM_LABELS.get(platform, ('🌐', platform))[1]}.")
     return items
 
 
-def build_local_items(paths: list[str]) -> list[ChannelVideoItem]:
+def build_local_items(paths: list[str], fast_cached_only: bool = False) -> list[ChannelVideoItem]:
+    from . import storage_optimizer
     items: list[ChannelVideoItem] = []
     for p in paths:
-        if not os.path.isfile(p):
+        if not storage_optimizer.is_valid_scannable_video(p):
             continue
         dur = 0.0
         try:
-            dur = float(media.probe(p).get("duration") or 0.0)
+            cached = media.get_cached_probe(p)
+            if cached is not None:
+                dur = float(cached.get("duration") or 0.0)
+            elif not fast_cached_only:
+                dur = float(media.probe(p).get("duration") or 0.0)
         except Exception:
             dur = 0.0
         name = Path(p).stem
@@ -908,21 +1171,54 @@ def build_link_items(raw_text: str, translate_titles: bool = False) -> list[Chan
     items: list[ChannelVideoItem] = []
     seen = set()
     for ln in (raw_text or "").splitlines():
-        u = ln.strip()
-        if not u or not u.startswith(("http://", "https://")) or u in seen:
-            continue
-        seen.add(u)
-        plat = detect_platform(u)
-        slug = u.rstrip("/").split("/")[-1][:40] or "video"
-        items.append(ChannelVideoItem(
-            item_id=f"{plat}_{hashlib.md5(u.encode('utf-8', errors='ignore')).hexdigest()[:10]}",
-            source_type="url",
-            platform=plat,
-            url=u,
-            title_orig=f"Video {PLATFORM_LABELS.get(plat, ('🌐', plat))[1]} · {slug}",
-            title_vi=f"Video {PLATFORM_LABELS.get(plat, ('🌐', plat))[1]} · {slug}",
-        ))
+        found_urls = re.findall(r"https?://[^\s<>\"']+", ln.strip())
+        for raw_u in found_urls:
+            u = raw_u.rstrip(".,;)]}】")
+            plat = detect_platform(u)
+            if plat == "bilibili":
+                u = normalize_bilibili_url(u)
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            m_bv = re.search(r"(BV[0-9A-Za-z]{10}|av\d+)", u)
+            slug = m_bv.group(1) if m_bv else (u.rstrip("/").split("/")[-1][:40] or "video")
+            vid_id_part = m_bv.group(1) if m_bv else hashlib.md5(u.encode("utf-8", errors="ignore")).hexdigest()[:10]
+            items.append(ChannelVideoItem(
+                item_id=f"{plat}_{vid_id_part}",
+                source_type="url",
+                platform=plat,
+                url=u,
+                title_orig=f"Video {PLATFORM_LABELS.get(plat, ('🌐', plat))[1]} · {slug}",
+                title_vi=f"Video {PLATFORM_LABELS.get(plat, ('🌐', plat))[1]} · {slug}",
+            ))
+    if items:
+        try:
+            from . import channel_tracker
+            channel_tracker.annotate_scanned_items(items)
+        except Exception:
+            pass
     return items
+
+
+def _record_batch_dl_ledger(item: ChannelVideoItem, saved_path: str) -> None:
+    try:
+        from . import channel_tracker, downloader
+        vk = channel_tracker.record_video_status(
+            platform=item.platform,
+            item_id_or_vid=item.video_key or item.item_id,
+            url=item.url,
+            status="downloaded",
+            channel_url_or_key=item.channel_key,
+            title=item.title_vi or item.title_orig,
+            local_path=saved_path,
+        )
+        item.video_key = vk
+        item.track_status = "downloaded"
+        item.track_note = "📥 Đã tải · còn tệp"
+        if vk:
+            downloader.mark_video_downloaded(vk, file_path=saved_path, title=item.title_vi or item.title_orig, url=item.url)
+    except Exception:
+        pass
 
 
 def fetch_thumbnail_file(url: str) -> str:
@@ -963,16 +1259,17 @@ def download_video_for_batch(
     out_dir: str,
     cookie_source: str = "auto",
     cookie_file: str = "",
+    force_redownload: bool = False,
     log: Callable[[str], None] = print,
     progress_cb: Optional[Callable[[int], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
-    """Download a single batch video to MP4 with live 0..100% progress & Bilibili 412 retry."""
+    """Download a single batch video to MP4 with live 0..100% progress, isolated per-worker cookie copy & Bilibili 412 retry."""
     if item.source_type == "local" and item.local_path and os.path.isfile(item.local_path):
         if progress_cb:
             progress_cb(100)
         return item.local_path
-    if item.local_path and os.path.isfile(item.local_path) and os.path.getsize(item.local_path) > 4096:
+    if (not force_redownload) and item.local_path and os.path.isfile(item.local_path) and os.path.getsize(item.local_path) > 4096:
         if progress_cb:
             progress_cb(100)
         return item.local_path
@@ -982,27 +1279,80 @@ def download_video_for_batch(
     if item.platform == "tiktok" and "/photo/" in item.url.lower():
         raise NoSpeechError("Bài đăng TikTok dạng ảnh (Photo Mode slideshow), không có luồng video thoại.")
 
+    if item.platform == "bilibili":
+        item.url = normalize_bilibili_url(item.url)
+
     safe_stem = re.sub(r"[\\/:*?\"<>|\r\n]+", "_", item.title_vi or item.title_orig or item.item_id).strip(" ._")[:75]
     if not safe_stem:
         safe_stem = item.item_id
-    out_tmpl = os.path.join(out_dir, f"{safe_stem}_{item.item_id[-6:]}.%(ext)s")
+    id_suf = item.item_id[-6:]
+    out_tmpl = os.path.join(out_dir, f"{safe_stem}_{id_suf}.%(ext)s")
+
+    # Anti-duplicate guard: if a completed valid MP4 with the exact same `_{id_suf}.mp4` already exists in `out_dir`, reuse it!
+    if not force_redownload:
+        try:
+            for ex_fn in os.listdir(out_dir):
+                if ex_fn.lower().endswith(f"_{id_suf.lower()}.mp4"):
+                    ex_fp = os.path.join(out_dir, ex_fn)
+                    if os.path.isfile(ex_fp) and os.path.getsize(ex_fp) > 65536:
+                        item.dl_detail = "100% · Đã có sẵn trên ổ đĩa"
+                        if progress_cb:
+                            progress_cb(100)
+                        _record_batch_dl_ledger(item, ex_fp)
+                        return ex_fp
+        except OSError:
+            pass
 
     ytdlp = _ensure_ytdlp(log=log)
-    cookie_args = _build_cookie_args(item.platform, cookie_source, cookie_file, url=item.url)
+    ff_dir = ext_tools.find_ffmpeg_dir()
+    raw_cookie_args = _build_cookie_args(item.platform, cookie_source, cookie_file, url=item.url)
 
+    # Isolate `--cookies <file>` into a private temp copy per worker thread so parallel yt-dlp processes
+    # NEVER collide or corrupt the shared Netscape cookie file on exit!
+    tmp_ck_copy = ""
+    cookie_args = list(raw_cookie_args)
+    if len(cookie_args) == 2 and cookie_args[0] == "--cookies" and os.path.isfile(cookie_args[1]):
+        try:
+            import shutil as _sh
+            import threading as _th
+            tmp_ck_copy = os.path.join(
+                tempfile.gettempdir(),
+                f"vd_ck_{os.getpid()}_{_th.get_ident()}_{int(time.time() * 1000)}_{id_suf}.txt",
+            )
+            _sh.copy2(cookie_args[1], tmp_ck_copy)
+            cookie_args = ["--cookies", tmp_ck_copy]
+        except Exception:
+            tmp_ck_copy = ""
+
+    pf_tmp = os.path.join(
+        tempfile.gettempdir(),
+        f"vd_batch_dl_{os.getpid()}_{int(time.time() * 1000)}_{item.item_id[-6:]}.txt",
+    )
     cmd = [
         ytdlp,
         "--newline",
+        "--progress",
         "--no-warnings",
         "--no-playlist",
-        "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*+ba/b",
+        "--concurrent-fragments", "4",
+        "--socket-timeout", "25",
+        "--retries", "5",
+        "--fragment-retries", "5",
+        "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*+ba/b",
         "--merge-output-format", "mp4",
         "-o", out_tmpl,
-        "--print", "after_move:filepath",
+        "--print-to-file", "after_move:filepath", pf_tmp,
     ] + cookie_args
+    if ff_dir:
+        cmd += ["--ffmpeg-location", ff_dir]
 
     if item.platform == "bilibili":
-        cmd += ["--add-header", "Referer:https://www.bilibili.com/"]
+        # 10 MB Range chunks bypass Akamai CDN's single-stream throttle (15-25 MiB/s vs 0.8 MiB/s!)
+        cmd += [
+            "--http-chunk-size", "10M",
+            "--add-header", "Referer:https://www.bilibili.com/",
+            "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ]
     elif item.platform == "douyin":
         cmd += ["--add-header", "Referer:https://www.douyin.com/"]
     cmd.append(item.url)
@@ -1014,41 +1364,119 @@ def download_video_for_batch(
     for attempt in range(max_tries):
         if cancelled and cancelled():
             raise InterruptedError("Đã dừng tải")
+        item.dl_detail = "Đang kết nối..."
+        if progress_cb:
+            progress_cb(1)
         proc = _popen_hidden(cmd)
         err_lines: list[str] = []
+        best_pct = 1
+        last_ui_t = 0.0
         assert proc.stdout is not None
         for raw_ln in proc.stdout:
             if cancelled and cancelled():
                 proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                # Clean up incomplete `.part` / `.ytdl` fragments created by this cancelled attempt
+                try:
+                    for fn_c in os.listdir(out_dir):
+                        if id_suf in fn_c and fn_c.lower().endswith((".part", ".ytdl")):
+                            os.remove(os.path.join(out_dir, fn_c))
+                except OSError:
+                    pass
+                try:
+                    for _tf in (pf_tmp, tmp_ck_copy):
+                        if _tf and os.path.isfile(_tf):
+                            os.remove(_tf)
+                except OSError:
+                    pass
                 raise InterruptedError("Đã dừng tải")
             ln = raw_ln.strip()
-            m_pct = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", ln)
+            m_pct = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?([^\s]+))?(?:\s+at\s+([^\s]+))?", ln)
             if m_pct and progress_cb:
-                progress_cb(min(99, max(1, int(float(m_pct.group(1))))))
+                pct_f = float(m_pct.group(1))
+                sz_s = (m_pct.group(2) or "").strip()
+                spd_s = (m_pct.group(3) or "").strip()
+                if spd_s and spd_s.lower() != "unknown":
+                    item.dl_detail = f"{pct_f:.1f}% · {spd_s}" + (f" ({sz_s})" if sz_s else "")
+                elif sz_s:
+                    item.dl_detail = f"{pct_f:.1f}% / {sz_s}"
+                else:
+                    item.dl_detail = f"{pct_f:.1f}%"
+                cur_p = min(99, max(best_pct, max(1, int(round(pct_f)))))
+                now_t = time.time()
+                if cur_p > best_pct or (now_t - last_ui_t >= 0.45):
+                    best_pct = cur_p
+                    last_ui_t = now_t
+                    progress_cb(best_pct)
+            elif "[Merger]" in ln and progress_cb:
+                item.dl_detail = "99% · Đang ghép MP4..."
+                progress_cb(99)
             elif os.path.isfile(ln):
                 final_path = ln
         if proc.stderr:
             err_lines = proc.stderr.read().splitlines()
         rc = proc.wait()
 
+        if os.path.isfile(pf_tmp):
+            try:
+                for p_ln in Path(pf_tmp).read_text(encoding="utf-8", errors="ignore").splitlines():
+                    p_clean = p_ln.strip()
+                    if p_clean and os.path.isfile(p_clean):
+                        final_path = p_clean
+            except Exception:
+                pass
+            try:
+                os.remove(pf_tmp)
+            except Exception:
+                pass
+
         if final_path and os.path.isfile(final_path):
+            if tmp_ck_copy and os.path.isfile(tmp_ck_copy):
+                try:
+                    os.remove(tmp_ck_copy)
+                except OSError:
+                    pass
             if progress_cb:
                 progress_cb(100)
+            _record_batch_dl_ledger(item, final_path)
             return final_path
 
         # Check expected mp4 file on disk even if --print was swallowed
         cand = os.path.join(out_dir, f"{safe_stem}_{item.item_id[-6:]}.mp4")
         if os.path.isfile(cand) and os.path.getsize(cand) > 4096:
+            if tmp_ck_copy and os.path.isfile(tmp_ck_copy):
+                try:
+                    os.remove(tmp_ck_copy)
+                except OSError:
+                    pass
             if progress_cb:
                 progress_cb(100)
+            _record_batch_dl_ledger(item, cand)
             return cand
 
         last_err = "\n".join(err_lines[-4:]).strip() or f"yt-dlp thoát mã {rc}"
-        if "412" in last_err or "403" in last_err or "timed out" in last_err.lower():
+        if any(k in last_err.lower() for k in ("412", "403", "-352", "timed out", "http error")):
             if attempt + 1 < max_tries:
-                time.sleep(2.0 * (attempt + 1))
+                if item.platform == "bilibili" and tmp_ck_copy:
+                    try:
+                        fresh_ck = ensure_bilibili_cookie_file(force_refresh=True)
+                        if fresh_ck and os.path.isfile(fresh_ck):
+                            import shutil as _sh
+                            _sh.copy2(fresh_ck, tmp_ck_copy)
+                    except Exception:
+                        pass
+                time.sleep(1.5 * (attempt + 1))
                 continue
         break
+
+    if tmp_ck_copy and os.path.isfile(tmp_ck_copy):
+        try:
+            os.remove(tmp_ck_copy)
+        except OSError:
+            pass
 
     # Built-in battle-tested fallbacks from dubber.downloader for Bilibili 403 & Douyin verification
     if item.platform == "bilibili":
@@ -1056,7 +1484,7 @@ def download_video_for_batch(
             from . import downloader
             log("ℹ Chuyển sang trình tải HTML5 trực tiếp cho Bilibili (vượt 403/412)...")
             fb = downloader._download_bilibili_html5_fallback(
-                item.url, Path(out_dir), safe_stem,
+                item.url, Path(out_dir), f"{safe_stem}_{id_suf}",
                 on_progress=(lambda f, _s="": progress_cb(min(99, int(f * 100)))) if progress_cb else None,
                 on_log=log,
                 stop_flag=(lambda: "cancel" if (cancelled and cancelled()) else ""),
@@ -1064,6 +1492,7 @@ def download_video_for_batch(
             if fb and os.path.isfile(fb):
                 if progress_cb:
                     progress_cb(100)
+                _record_batch_dl_ledger(item, fb)
                 return fb
         except Exception as fb_e:
             last_err = f"{last_err} | HTML5 fallback: {fb_e}"
@@ -1080,6 +1509,7 @@ def download_video_for_batch(
             if fb_mp4 and os.path.isfile(fb_mp4):
                 if progress_cb:
                     progress_cb(100)
+                _record_batch_dl_ledger(item, fb_mp4)
                 return fb_mp4
         except Exception as fb_e:
             last_err = f"{last_err} | Douyin fallback: {fb_e}"

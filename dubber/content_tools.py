@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -22,7 +23,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from . import config, downloader, llm_engine, media, omnivoice_tts, pipeline, reup, subtitles, tts
+from . import bgm_studio, config, downloader, hook_director, llm_engine, media, omnivoice_tts, pipeline, reup, subtitles, tts
 
 SR = 44100
 
@@ -440,8 +441,9 @@ def export_viral_clips(
                 stage_clip.unlink(missing_ok=True)
             exported.append(str(out_file))
             try:
-                from . import social_hub
+                from . import channel_tracker, social_hub
                 social_hub.register_library_item(str(out_file), title=out_file.stem, source_url=str(src_p), kind="clip")
+                channel_tracker.record_action_for_source(str(src_p), "clipped", output_path=str(out_file))
             except Exception:
                 pass
         finally:
@@ -740,16 +742,36 @@ def create_movie_recap_episode(
     src_end: Optional[float] = None,
     series_dir: Optional[str] = None,
     gen_seo_post: bool = True,
+    bgm_mode: str = "none",
+    bgm_vol: float = 0.12,
+    custom_bgm_path: str = "",
+    orig_audio_mode: str = "smart_duck",
+    orig_audio_vol: float = 0.10,
+    clean_old_subs: bool = False,
+    sub_roi: Tuple[float, float, float, float] = (0.04, 0.78, 0.96, 0.96),
+    clean_logos: bool = False,
+    wm_boxes: Optional[List[List[float]]] = None,
+    wm_auto_moving: bool = False,
+    clean_method: str = "telea",
+    hook_mode: str = "climax_combo",
+    shield_mode: str = "off",
+    banner_style: str = "starry_gold",
+    banner_top_text: str = "",
+    banner_bottom_text: str = "",
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, List[dict]]:
     """Create a complete narrated Movie Recap video (Single Movie OR Episode `ep_index/ep_total` of a 5h-30h Series)
-    with `series_memory.json` character/story continuity, `1.0x` real-time cinema montage, and `.post.txt` SEO pack."""
+    with `series_memory.json` character/story continuity, `1.0x` real-time cinema montage, optional 6-Layer
+    Hollywood Copyright Shield, and `.post.txt` SEO pack."""
+    from . import copyright_shield
+
     local_v, title = resolve_input_media(source_or_url, log=log, cancelled=cancelled)
     src_p = Path(local_v).resolve()
     info = media.probe(str(src_p))
-    W, H = info["width"], info["height"]
+    W = int(info["width"]) - (int(info["width"]) % 2)
+    H = int(info["height"]) - (int(info["height"]) % 2)
     full_dur = float(info["duration"])
 
     ep_s = max(0.0, float(src_start)) if src_start is not None else 0.0
@@ -810,10 +832,14 @@ def create_movie_recap_episode(
         except Exception:
             pass
 
+    narrate_lang = llm_engine.resolve_target_lang_code(narrate_lang)
     lang_obj = config.LANGUAGES.get(narrate_lang, config.LANGUAGES["vi"])
     if log:
         ep_tag = f"Tập {ep_index}/{ep_total} " if is_series else ""
-        log(f"🧠 AI đang biên kịch lời bình Tóm tắt phim {ep_tag}(~{target_sec/60.0:.1f} phút · giữ chuẩn tên nhân vật & mạch phim)...")
+        log(
+            f"🧠 AI đang biên kịch lời bình Tóm tắt phim {ep_tag}"
+            f"(~{target_sec/60.0:.1f} phút · Ngôn ngữ khóa cứng: {lang_obj.name})..."
+        )
 
     chapters, updated_memory = llm_engine.generate_movie_recap_episode_script(
         segments=segs,
@@ -821,6 +847,7 @@ def create_movie_recap_episode(
         ep_end_sec=ep_e,
         target_recap_seconds=target_sec,
         narrate_lang_name=lang_obj.name,
+        narrate_lang_code=narrate_lang,
         ep_index=ep_index,
         ep_total=ep_total,
         series_memory=series_memory,
@@ -855,16 +882,65 @@ def create_movie_recap_episode(
         progress(0.48)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="vd_recap_"))
-    enc = pipeline._pick_encoder(use_gpu, W, H)
-    enc_flags = pipeline._enc_args(enc, 20, W, H, info["fps"])
+    eff_shield = (shield_mode or "off").strip().lower()
+    shield_on = copyright_shield.is_shield_active(eff_shield)
+    has_shield_banner = copyright_shield.shield_uses_banner(eff_shield, banner_style)
+    need_visual_clean = bool(clean_old_subs or clean_logos or (wm_boxes and len(wm_boxes) > 0) or wm_auto_moving)
+    defer_shield_spatial = bool(shield_on and need_visual_clean)
+
+    out_W, out_H, _ = copyright_shield.compute_shield_canvas_dims(W, H, eff_shield, banner_style)
+    part_W, part_H = (W, H) if defer_shield_spatial else (out_W, out_H)
+    fps_str, fps_val = copyright_shield.get_shield_cfr_fps(eff_shield, float(info.get("fps") or 25.0))
+
+    enc = pipeline._pick_encoder(use_gpu, out_W, out_H)
+    enc_flags = pipeline._enc_args(enc, 20, part_W, part_H, fps_val)
+    final_enc_flags = pipeline._enc_args(enc, 20, out_W, out_H, fps_val)
+    hw_in_flags = media.hwaccel_input_args(info, use_gpu=use_gpu)
+    if log:
+        log(f"⚡ Tăng tốc phần cứng GPU: Mã hóa Video bằng {pipeline._encoder_display_label(enc)}")
+        if shield_on and (out_W != W or out_H != H):
+            log(f"🖥 Chuẩn hóa khung hình CinemaScope {W}×{H} ➜ Full HD 16:9 ({out_W}×{out_H} · {fps_val:.3f} fps CFR · Không cắt hẹp khuôn mặt)")
+    dlg_anchors = [float(s["start"]) for s in segs if ep_s <= float(s.get("start", 0.0)) <= ep_e - 3.0]
     base_sp = float(np.clip(speech_speed, 0.70, 1.50))
-    v_choice = voice_preset_or_id or "male_deep"
+    v_choice = (voice_preset_or_id or "male_deep").strip()
+
+    # Guard against incompatible language-specific voice engines (e.g. Vietnamese VieNeu selected while narrating English!)
+    low_vc = v_choice.lower()
+    is_fem_hint = any(
+        fk in low_vc for fk in ("female", "ngọc", "thục", "hoaimy", "kore", "vv:2", "vv:30", "vv:14", "st2:f", "ava", "emma", "sonia")
+    )
+    native_fallback_edge = f"edge:{lang_obj.voice_female if is_fem_hint else lang_obj.voice_male}"
+    if low_vc.startswith("vn:") and narrate_lang != "vi":
+        v_choice = "vv:13" if narrate_lang == "ja" else ("st2:M1" if narrate_lang == "ko" else native_fallback_edge)
+        if log:
+            log(f"🎙 Tự động chuyển giọng VieNeu (chỉ dành cho Tiếng Việt) sang giọng bản xứ {lang_obj.name}: {v_choice}")
+    elif low_vc.startswith("vv:") and narrate_lang != "ja":
+        v_choice = "vn:Thiện Minh" if narrate_lang == "vi" else ("st2:M1" if narrate_lang == "ko" else native_fallback_edge)
+        if log:
+            log(f"🎙 Tự động chuyển giọng VOICEVOX Nhật sang giọng bản xứ {lang_obj.name}: {v_choice}")
+    elif low_vc.startswith("st2:") and narrate_lang != "ko":
+        v_choice = "vn:Thiện Minh" if narrate_lang == "vi" else ("vv:13" if narrate_lang == "ja" else native_fallback_edge)
+        if log:
+            log(f"🎙 Tự động chuyển giọng Supertone Hàn sang giọng bản xứ {lang_obj.name}: {v_choice}")
+    elif (low_vc.startswith("edge:") or "neural" in low_vc) and "multilingual" not in low_vc:
+        raw_ev_chk = v_choice.split("edge:", 1)[1] if low_vc.startswith("edge:") else v_choice
+        ev_prefix = raw_ev_chk.split("-", 1)[0].lower()
+        if ev_prefix and ev_prefix != lang_obj.whisper_code.lower():
+            v_choice = native_fallback_edge
+            if log:
+                log(f"🎙 Tự động khớp giọng đọc Edge Neural theo ngôn ngữ {lang_obj.name}: {v_choice}")
 
     # Lock ONE single consistent narrator engine & voice across 100% of all beats in this video!
     live_pool = None
     live_voice_name = "Charon"
     locked_mode = "edge"
-    if v_choice.startswith("gemini_live:"):
+    if (v_choice.lower().startswith("vn:") or tts_engine_name == "vieneu_vi") and narrate_lang == "vi":
+        locked_mode = "vieneu"
+    elif v_choice.lower().startswith("vv:") and narrate_lang == "ja":
+        locked_mode = "native_jk"
+    elif v_choice.lower().startswith("st2:") and narrate_lang == "ko":
+        locked_mode = "native_jk"
+    elif v_choice.startswith("gemini_live:"):
         from . import auth, gemini_hub, gemini_translate
         live_voice_name = v_choice.split("gemini_live:", 1)[1] or "Charon"
         g_keys = gemini_translate.parse_api_keys(auth.get_account_gemini_key())
@@ -876,11 +952,29 @@ def create_movie_recap_episode(
     elif not (v_choice.startswith("edge:") or tts_engine_name == "edge" or not omnivoice_tts.is_omnivoice_available()):
         locked_mode = "omnivoice"
 
+    locked_vn_spec = v_choice if v_choice.lower().startswith("vn:") else "vn:Thiện Minh"
     raw_edge_v = v_choice.split("edge:", 1)[1] if v_choice.startswith("edge:") else v_choice
-    locked_edge_spec = raw_edge_v if "Neural" in raw_edge_v else lang_obj.voice_male
+    locked_edge_spec = (
+        raw_edge_v
+        if ("Neural" in raw_edge_v or raw_edge_v.lower().startswith(("vv:", "st2:", "vn:")))
+        else (lang_obj.voice_female if is_fem_hint else lang_obj.voice_male)
+    )
 
     vspeed_labels = dict(RECAP_VISUAL_SPEED_PRESETS)
-    if log:
+    part_scale_vf = f"scale={part_W}:{part_H},setsar=1"
+    if shield_on:
+        sh_lbl = dict(copyright_shield.SHIELD_MODES).get(eff_shield, eff_shield)
+        if log:
+            log(f"🛡 Đã kích hoạt: {sh_lbl}")
+        if eff_shield == "hollywood_max":
+            if orig_audio_mode != "mute" and log:
+                log("🔇 Khiên Bom Tấn 6 Lớp: Tự động ngắt 0% âm thanh phim gốc để triệt tiêu Audio Fingerprint Content ID.")
+            orig_audio_mode = "mute"
+            orig_audio_vol = 0.0
+            if not bgm_mode or bgm_mode == "none":
+                bgm_mode = "auto_story"
+                bgm_vol = max(0.08, float(bgm_vol or 0.10))
+    elif log:
         log(f"🎞 Chế độ nhịp hình ảnh: {vspeed_labels.get(visual_speed_mode, visual_speed_mode)}")
 
     try:
@@ -888,38 +982,60 @@ def create_movie_recap_episode(
         recap_subs: List[dict] = []
         timeline_cursor = 0.0
         prev_last_shot_end = ep_s
+        hook_meta_entries: List[dict] = []
+        did_prepend_hook = False
+        banner_png_path: Optional[Path] = None
+        sub_extra_mv = copyright_shield.compute_subtitle_extra_margin_v(out_H, eff_shield, banner_style)
+        if has_shield_banner:
+            syn_for_title = str(updated_memory.get("story_so_far") or (chapters[0].get("narration", "") if chapters else ""))
+            b_top, b_bot = copyright_shield.resolve_shield_banner_titles(
+                raw_title=title or src_p.stem,
+                target_lang=narrate_lang,
+                custom_top=banner_top_text,
+                custom_bottom=banner_bottom_text,
+                synopsis_hint=syn_for_title,
+                ep_index=ep_index,
+                ep_total=ep_total,
+                ai_mode=ai_mode,
+                offline_model_key=offline_model_key,
+                log=log,
+            )
+            banner_png_path = Path(
+                copyright_shield.render_shield_banner_overlay_png(
+                    str(tmp_dir / "shield_banner.png"),
+                    width=out_W,
+                    height=out_H,
+                    top_title=b_top,
+                    bottom_title=b_bot,
+                    style=banner_style,
+                )
+            )
 
-        for idx, ch in enumerate(chapters):
-            if cancelled and cancelled():
-                raise InterruptedError("Đã hủy làm Tóm tắt phim")
-            if log:
-                log(f"🎬 Đang thu giọng kể đồng nhất & dựng cảnh phân đoạn {idx + 1}/{len(chapters)}...")
-            nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
+        def _synthesize_with_locked_voice(text_to_speak: str, out_wav_p: Path, emo_hint: str = "auto", is_first_call: bool = False) -> None:
+            nonlocal locked_mode
             synth_ok = False
-
             if locked_mode == "gemini_live" and live_pool is not None:
                 from . import gemini_hub
                 for try_gl in range(3):
                     try:
                         if try_gl > 0:
                             time.sleep(1.2 * try_gl)
-                        mono_l, _ml = live_pool.speak_mono_44k(ch["narration"], live_voice_name)
+                        mono_l, _ml = live_pool.speak_mono_44k(text_to_speak, live_voice_name, emotion=emo_hint)
                         if mono_l is not None and mono_l.size >= 100:
                             mono_l = gemini_hub._apply_speed_pitch_ffmpeg(mono_l, speed=base_sp, pitch_hz=0)
                             mono_l = tts.normalize_narrator_loudness(mono_l, target_rms=0.195)
-                            media.save_wav(str(nar_wav), mono_l[None, :], SR)
+                            media.save_wav(str(out_wav_p), mono_l[None, :], SR)
                             synth_ok = True
                             break
                     except Exception:
                         synth_ok = False
-                if not synth_ok and idx == 0:
-                    # Only if Beat #0 itself cannot connect at all, lock Edge for the ENTIRE video (never mid-video flip-flop!)
+                if not synth_ok and is_first_call:
                     if log:
                         log("⚠ Không kết nối được luồng giọng Gemini Live ngay câu đầu ➜ Khóa cố định 1 giọng Edge Neural cho cả video.")
                     locked_mode = "edge"
                 elif not synth_ok:
                     raise RuntimeError(
-                        f"Giọng Gemini Live ({live_voice_name}) bị gián đoạn mạng ở phân đoạn {idx + 1}/{len(chapters)}. "
+                        f"Giọng Gemini Live ({live_voice_name}) bị gián đoạn mạng. "
                         "Đã dừng thay vì tráo giọng khác để bảo vệ tính đồng nhất 100%."
                     )
 
@@ -929,47 +1045,167 @@ def create_movie_recap_episode(
                         omnivoice_tts.synthesize_preview_wav_omnivoice(
                             preset=v_choice,
                             target_lang=narrate_lang,
-                            text=ch["narration"],
-                            out_wav=str(nar_wav),
+                            text=text_to_speak,
+                            out_wav=str(out_wav_p),
                             use_gpu=use_gpu,
                             num_step=16,
                             speech_speed=base_sp,
                             log=log or (lambda _m: None),
                         )
-                        if nar_wav.is_file() and nar_wav.stat().st_size > 200:
+                        if out_wav_p.is_file() and out_wav_p.stat().st_size > 200:
                             synth_ok = True
                             break
                     except Exception as ov_e:
-                        if try_ov == 2 and idx == 0:
+                        if try_ov == 2 and is_first_call:
                             if log:
                                 log(f"⚠ OmniVoice chưa sẵn sàng ({ov_e}) ➜ Khóa cố định 1 giọng Edge Neural cho toàn bộ video.")
                             locked_mode = "edge"
                         elif try_ov == 2:
                             raise
 
+            if locked_mode == "vieneu" and not synth_ok:
+                from . import vieneu_tts
+                try:
+                    vieneu_tts.synthesize_vieneu_wav(
+                        voice_spec=locked_vn_spec,
+                        text=text_to_speak,
+                        out_wav=str(out_wav_p),
+                        speech_speed=base_sp,
+                        emotion=emo_hint,
+                        use_gpu=use_gpu,
+                        log=log if is_first_call else None,
+                    )
+                    synth_ok = True
+                except Exception as vn_e:
+                    if is_first_call:
+                        if log:
+                            log(f"⚠ VieNeu-TTS chưa sẵn sàng ({vn_e}) ➜ Khóa cố định 1 giọng Edge Neural cho toàn bộ video.")
+                        locked_mode = "edge"
+                    else:
+                        raise
+
+            if locked_mode == "native_jk" and not synth_ok:
+                from . import native_jk_tts
+                native_jk_tts.synthesize_native_jk_wav(
+                    voice_spec=locked_edge_spec,
+                    text=text_to_speak,
+                    out_wav=str(out_wav_p),
+                    speech_speed=base_sp,
+                    use_gpu=use_gpu,
+                    log=log if is_first_call else None,
+                    emotion=emo_hint,
+                )
+                synth_ok = True
+
             if locked_mode == "edge" and not synth_ok:
-                tts.synthesize_preview_wav(locked_edge_spec, ch["narration"], str(nar_wav), speech_speed=base_sp)
+                tts.synthesize_preview_wav(locked_edge_spec, text_to_speak, str(out_wav_p), speech_speed=base_sp, emotion=emo_hint)
+
+        # ── Cold-Open Climax Hook (placed at 00:00 before Story Chapter 1 to lock viewer retention!) ──
+        eff_hook_mode = (hook_mode or "climax_combo").strip().lower()
+        if eff_hook_mode not in ("off", "none", "") and chapters:
+            prev_cliff = str(series_memory.get("last_episode_cliffhanger") or "")
+            syn_hint = str(
+                updated_memory.get("story_so_far")
+                or " ".join(str(c.get("narration") or "") for c in chapters[:6])
+            )
+            gloss_map = updated_memory.get("glossary") if isinstance(updated_memory.get("glossary"), dict) else None
+            hook_plan = hook_director.generate_opening_hook_plan(
+                video_path=str(src_p),
+                segments=segs,
+                ep_start=ep_s,
+                ep_end=ep_e,
+                hook_mode=eff_hook_mode,
+                target_lang=narrate_lang,
+                movie_title=title,
+                synopsis_hint=syn_hint,
+                story_chapters=chapters,
+                glossary=gloss_map,
+                ep_index=ep_index,
+                ep_total=ep_total,
+                prev_cliffhanger=prev_cliff,
+                ai_mode=ai_mode,
+                offline_model_key=offline_model_key,
+                log=log,
+            )
+            if hook_plan:
+                hook_plan["dialogue_anchors"] = dlg_anchors
+                hook_call_state = {"called": False}
+
+                def _speak_hook_beat(txt_h: str, wp_h: Path, em_h: str):
+                    first = not hook_call_state["called"]
+                    hook_call_state["called"] = True
+                    _synthesize_with_locked_voice(txt_h, wp_h, emo_hint=em_h, is_first_call=first)
+
+                h_parts, h_subs, h_dur, h_meta = hook_director.render_recap_opening_hook_parts(
+                    hook_plan=hook_plan,
+                    src_video=str(src_p),
+                    info=info,
+                    tmp_dir=tmp_dir,
+                    enc_flags=enc_flags,
+                    hw_in_flags=hw_in_flags,
+                    speak_fn=_speak_hook_beat,
+                    orig_audio_mode=orig_audio_mode,
+                    orig_audio_vol=orig_audio_vol,
+                    shield_mode=eff_shield,
+                    banner_style=banner_style,
+                    apply_spatial_in_parts=(not defer_shield_spatial),
+                )
+                part_files.extend(h_parts)
+                recap_subs.extend(h_subs)
+                timeline_cursor = h_dur
+                hook_meta_entries = h_meta
+                did_prepend_hook = True
+                chapters[0]["narration"] = hook_director.maybe_apply_story_bridge(
+                    chapters[0]["narration"],
+                    target_lang=narrate_lang,
+                    custom_bridge=str(hook_plan.get("story_bridge") or ""),
+                )
+
+        for idx, ch in enumerate(chapters):
+            if cancelled and cancelled():
+                raise InterruptedError("Đã hủy làm Tóm tắt phim")
+            if log:
+                log(f"🎬 Đang thu giọng kể đồng nhất & dựng cảnh phân đoạn {idx + 1}/{len(chapters)}...")
+            nar_wav = tmp_dir / f"nar_{idx:03d}.wav"
+            _synthesize_with_locked_voice(
+                ch["narration"],
+                nar_wav,
+                emo_hint="auto",
+                is_first_call=(idx == 0 and not did_prepend_hook),
+            )
 
             nar_audio = tts.normalize_narrator_loudness(media.load_audio(str(nar_wav), SR, 1)[0], target_rms=0.195)
-            lead_in_s = 0.06
-            tail_pad_s = 0.30
+            lead_in_s = 0.05 if eff_shield == "hollywood_max" else 0.06
+            tail_pad_s = 0.13 if eff_shield == "hollywood_max" else 0.30
             spoken_s = len(nar_audio) / float(SR)
-            beat_dur = max(1.8, round(lead_in_s + spoken_s + tail_pad_s, 3))
+            beat_dur = max(1.65 if shield_on else 1.8, round(lead_in_s + spoken_s + tail_pad_s, 3))
             ch["spoken_duration"] = round(beat_dur, 2)
 
             sst = max(ep_s, float(ch["scene_start"]))
             sen = min(ep_e, max(sst + 2.5, float(ch["scene_end"])))
-            subshots = _plan_natural_recap_subshots(
-                str(src_p),
-                sst,
-                sen,
-                beat_dur,
-                ep_e,
-                segs,
-                prev_last_shot_end=prev_last_shot_end,
-                visual_speed_mode=visual_speed_mode,
-                narration_text=ch["narration"],
-            )
+            if shield_on:
+                subshots = copyright_shield.plan_shield_wave_subshots(
+                    sst=sst,
+                    sen=sen,
+                    beat_dur=beat_dur,
+                    ep_end=ep_e,
+                    shield_mode=eff_shield,
+                    seed_idx=idx,
+                    safe_start=ep_s,
+                    dialogue_anchors=dlg_anchors,
+                )
+            else:
+                subshots = _plan_natural_recap_subshots(
+                    str(src_p),
+                    sst,
+                    sen,
+                    beat_dur,
+                    ep_e,
+                    segs,
+                    prev_last_shot_end=prev_last_shot_end,
+                    visual_speed_mode=visual_speed_mode,
+                    narration_text=ch["narration"],
+                )
             last_st, last_od, last_vs = subshots[-1]
             prev_last_shot_end = last_st + last_od * last_vs
             ch["visual_speed"] = round(float(last_vs), 2)
@@ -977,30 +1213,40 @@ def create_movie_recap_episode(
             n_samp = int(round(beat_dur * SR))
             mix_a = np.zeros((2, n_samp), dtype=np.float32)
 
-            # Mix subtle ambient movie audio (8%) cleanly faded across sub-cuts without masking narrator
-            if info["has_audio"]:
+            lead_n = min(n_samp, int(round(lead_in_s * SR)))
+            nar_take = min(n_samp - lead_n, len(nar_audio))
+            nar_track_1d = np.zeros(n_samp, dtype=np.float32)
+            if nar_take > 0:
+                nar_track_1d[lead_n : lead_n + nar_take] = nar_audio[:nar_take]
+
+            # Mix tempo-synced, speech-suppressed & Auto-Ducked original movie audio according to user mode & slider
+            eff_orig_vol = 0.0 if orig_audio_mode == "mute" else float(np.clip(orig_audio_vol, 0.0, 0.70))
+            if info["has_audio"] and eff_orig_vol > 0.002:
+                movie_bed = np.zeros((2, n_samp), dtype=np.float32)
                 cur_a_off = 0
                 fade_n = max(16, int(0.05 * SR))
-                for s_st, s_out_du, _s_vs in subshots:
+                for s_st, s_out_du, s_vs in subshots:
                     if cur_a_off >= n_samp:
                         break
                     want_n = min(int(round(s_out_du * SR)), n_samp - cur_a_off)
                     if want_n <= 0:
                         continue
-                    aud_chunk = media.load_audio_chunk(str(src_p), s_st, s_out_du, SR, 2) * 0.08
+                    aud_chunk = bgm_studio.load_processed_movie_subshot_audio(
+                        str(src_p), s_st, s_out_du, visual_speed=s_vs, orig_audio_mode=orig_audio_mode
+                    )
                     c_len = min(aud_chunk.shape[1], want_n)
                     if c_len > fade_n * 2:
                         ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
                         aud_chunk[:, :fade_n] *= ramp[None, :]
                         aud_chunk[:, c_len - fade_n : c_len] *= ramp[::-1][None, :]
                     if c_len > 0:
-                        mix_a[:, cur_a_off : cur_a_off + c_len] += aud_chunk[:, :c_len]
+                        movie_bed[:, cur_a_off : cur_a_off + c_len] += aud_chunk[:, :c_len]
                     cur_a_off += want_n
+                duck_orig = bgm_studio.build_speech_ducking_gain(nar_track_1d, base_vol=eff_orig_vol, swell_ratio=1.45)
+                mix_a += movie_bed * duck_orig[None, :]
 
-            lead_n = min(n_samp, int(round(lead_in_s * SR)))
-            nar_take = min(n_samp - lead_n, len(nar_audio))
             if nar_take > 0:
-                mix_a[:, lead_n : lead_n + nar_take] += nar_audio[:nar_take][None, :] * 1.04
+                mix_a += nar_track_1d[None, :] * 1.04
             mix_a = np.clip(mix_a, -0.97, 0.97)
             mix_wav = tmp_dir / f"mix_{idx:03d}.wav"
             media.save_wav(str(mix_wav), mix_a, SR)
@@ -1008,17 +1254,35 @@ def create_movie_recap_episode(
             # Frame-exact video assembly: read +0.85s buffer + tpad clone + exact `trim=duration=...` & `-t beat_dur`
             # NEVER pass `-shortest` so narration audio can NEVER be chopped off by keyframe rounding!
             part_mp4 = tmp_dir / f"part_{idx:03d}.mp4"
-            fps_v = info["fps"]
-            if len(subshots) == 1:
+            fps_v = fps_val
+            if shield_on:
+                copyright_shield.render_shield_subshots_part_mp4(
+                    src_video=str(src_p),
+                    subshots=subshots,
+                    beat_dur=beat_dur,
+                    out_mp4=str(part_mp4),
+                    width=part_W,
+                    height=part_H,
+                    fps_str=fps_str,
+                    enc_flags=enc_flags,
+                    hw_in_flags=hw_in_flags,
+                    shield_mode=eff_shield,
+                    banner_style=banner_style,
+                    apply_spatial=(not defer_shield_spatial),
+                    seed_idx=idx,
+                    audio_wav=str(mix_wav),
+                )
+            elif len(subshots) == 1:
                 s0_st, s0_od, s0_vs = subshots[0]
                 s0_src_read = s0_od * s0_vs + 0.85
                 pts_expr = f"(PTS-STARTPTS)/{s0_vs:.4f}" if abs(s0_vs - 1.0) >= 0.015 else "PTS-STARTPTS"
                 vf_1 = (
-                    f"setpts={pts_expr},fps={fps_v:.3f},scale={W}:{H},setsar=1,"
+                    f"setpts={pts_expr},fps={fps_v:.3f},{part_scale_vf},"
                     f"tpad=stop_mode=clone:stop_duration=0.65,trim=duration={beat_dur:.4f},setpts=PTS-STARTPTS"
                 )
                 media.run([
                     "ffmpeg", "-y", "-v", "error",
+                    *hw_in_flags,
                     "-ss", f"{s0_st:.3f}", "-t", f"{s0_src_read:.3f}", "-i", str(src_p),
                     "-i", str(mix_wav),
                     "-vf", vf_1,
@@ -1033,9 +1297,9 @@ def create_movie_recap_episode(
                 for k_i, (sk_st, sk_od, sk_vs) in enumerate(subshots):
                     sk_src_read = sk_od * sk_vs + 0.85
                     pts_k = f"(PTS-STARTPTS)/{sk_vs:.4f}" if abs(sk_vs - 1.0) >= 0.015 else "PTS-STARTPTS"
-                    ff_cmd += ["-ss", f"{sk_st:.3f}", "-t", f"{sk_src_read:.3f}", "-i", str(src_p)]
+                    ff_cmd += [*hw_in_flags, "-ss", f"{sk_st:.3f}", "-t", f"{sk_src_read:.3f}", "-i", str(src_p)]
                     fc_parts.append(
-                        f"[{k_i}:v]setpts={pts_k},fps={fps_v:.3f},scale={W}:{H},setsar=1,"
+                        f"[{k_i}:v]setpts={pts_k},fps={fps_v:.3f},{part_scale_vf},"
                         f"tpad=stop_mode=clone:stop_duration=0.55,trim=duration={sk_od:.4f},setpts=PTS-STARTPTS[v{k_i}]"
                     )
                     concat_ins.append(f"[v{k_i}]")
@@ -1094,41 +1358,179 @@ def create_movie_recap_episode(
         else:
             out_recap = src_p.with_name(f"{safe_stem} - recap.mp4")
 
-        stage_recap = Path(media.make_atomic_mp4_stage(out_recap))
-        try:
-            if burn_subs and recap_subs:
-                cfg_s = config.Settings(sub_style_mode="karaoke", sub_place_on_old=False)
-                (tmp_dir / "recap.ass").write_text(
-                    subtitles.build_ass(recap_subs, [], 4.0, W, H, lang_obj.font, cfg_s),
-                    encoding="utf-8-sig",
+        # Continuous Full-Episode Background Music Bed (20 Genres / AI Auto-Story / Custom File) + Sidechain Auto-Ducking
+        eff_bgm_vol = float(np.clip(bgm_vol, 0.0, 0.65))
+        ep_master_wav: Optional[Path] = None
+        if bgm_mode and bgm_mode != "none" and eff_bgm_vol > 0.002:
+            merged_audio = media.load_audio(str(merged_mp4), SR, 2)
+            tot_a_n = merged_audio.shape[1]
+            if tot_a_n > SR:
+                bgm_bed, used_bgm_lbls = bgm_studio.render_bgm_bed(
+                    bgm_mode=bgm_mode,
+                    total_samples=tot_a_n,
+                    chapters_with_timing=chapters,
+                    genre_hint=genre_hint,
+                    custom_bgm_path=custom_bgm_path,
                 )
+                if used_bgm_lbls and log:
+                    log(f"🎵 Đã phối nhạc nền xuyên suốt ({int(round(eff_bgm_vol*100))}% · Auto-Ducking): {' ➔ '.join(used_bgm_lbls)}")
+                nar_ref = np.zeros(tot_a_n, dtype=np.float32)
+                for rs in recap_subs:
+                    i0 = max(0, min(tot_a_n, int(round(float(rs["start"]) * SR))))
+                    i1 = max(i0, min(tot_a_n, int(round(float(rs["end"]) * SR))))
+                    nar_ref[i0:i1] = 0.20
+                bgm_gain = bgm_studio.build_speech_ducking_gain(nar_ref, base_vol=eff_bgm_vol, swell_ratio=1.42)
+                fi_n = min(tot_a_n // 4, int(0.45 * SR))
+                fo_n = min(tot_a_n // 3, int(2.20 * SR))
+                if fi_n > 16:
+                    bgm_gain[:fi_n] *= np.linspace(0.0, 1.0, fi_n, dtype=np.float32)
+                if fo_n > 16:
+                    bgm_gain[-fo_n:] *= np.linspace(1.0, 0.0, fo_n, dtype=np.float32)
+                ep_mixed = np.clip(merged_audio + bgm_bed * bgm_gain[None, :], -0.97, 0.97)
+                ep_master_wav = tmp_dir / "ep_master_bgm.wav"
+                media.save_wav(str(ep_master_wav), ep_mixed, SR)
+
+        # Post-Montage High-Speed De-Subtitle & Corner De-Logo (runs ONLY on the 15-18m montage -> 8-10x faster than 2h movie!)
+        if need_visual_clean:
+            clean_src_mp4 = merged_mp4
+            if ep_master_wav is not None and ep_master_wav.is_file():
+                clean_src_mp4 = tmp_dir / "merged_with_bgm.mp4"
                 subprocess.run(
                     [
-                        "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
-                        "-vf", "subtitles=recap.ass", *enc_flags, "-c:a", "copy",
-                        "-f", "mp4", "-movflags", "+faststart", str(stage_recap)
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", str(merged_mp4), "-i", str(ep_master_wav),
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                        str(clean_src_mp4),
                     ],
                     cwd=str(tmp_dir), check=True, creationflags=flags,
                 )
+            roi_vals = tuple(sub_roi) if (sub_roi and len(sub_roi) == 4) else (0.04, 0.78, 0.96, 0.96)
+            eff_clean_m = (clean_method or "telea").strip().lower()
+            cfg_clean = config.Settings(
+                target_lang=narrate_lang,
+                process_mode="ocr_sub_only",
+                blur_old_subs=bool(clean_old_subs),
+                blur_style="delogo_fast" if eff_clean_m == "delogo" else "inpaint_blur",
+                sub_region_left=float(roi_vals[0]),
+                sub_region_top=float(roi_vals[1]),
+                sub_region_right=float(roi_vals[2]),
+                sub_region_bottom=float(roi_vals[3]),
+                remove_watermarks=bool(clean_logos or wm_boxes or wm_auto_moving),
+                wm_boxes=[list(b) for b in (wm_boxes or []) if len(b) == 4],
+                wm_auto_static=bool(clean_logos and not wm_boxes),
+                wm_auto_moving=bool(wm_auto_moving),
+                wm_method=eff_clean_m,
+                burn_new_subs=bool((not defer_shield_spatial) and burn_subs and recap_subs),
+                sub_style_mode="karaoke",
+                sub_place_on_old=bool(clean_old_subs and not defer_shield_spatial),
+                use_gpu=bool(use_gpu),
+                video_crf=20,
+            )
+            if log:
+                log("🧹 Đang làm sạch Phụ đề cũ / Logo góc trực tiếp trên bản dựng tinh gọn (tối ưu tốc độ gấp 8–10 lần)...")
+            clean_cb = pipeline.Callbacks(
+                log=log or (lambda _m: None),
+                progress=(lambda _st, f: progress(0.92 + 0.05 * float(f))) if progress else (lambda _s, _f: None),
+                cancelled=cancelled or (lambda: False),
+            )
+            clean_dest = str(tmp_dir / "cleaned_pre_shield.mp4") if defer_shield_spatial else str(out_recap)
+            rendered_p = pipeline.render(
+                str(clean_src_mp4),
+                cfg_clean,
+                copy.deepcopy(recap_subs),
+                cb=clean_cb,
+                output=clean_dest,
+            )
+            if not defer_shield_spatial:
+                out_recap = Path(rendered_p)
             else:
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-v", "error", "-i", "merged.mp4",
-                        "-c", "copy", "-f", "mp4", "-movflags", "+faststart", str(stage_recap)
-                    ],
-                    cwd=str(tmp_dir), check=True, creationflags=flags,
+                merged_mp4 = Path(rendered_p)
+                ep_master_wav = None  # BGM already muxed into clean_src_mp4
+
+        if (not need_visual_clean) or defer_shield_spatial:
+            stage_recap = Path(media.make_atomic_mp4_stage(out_recap))
+            try:
+                has_bgm_wav = bool(ep_master_wav is not None and ep_master_wav.is_file())
+                want_ass = bool(burn_subs and recap_subs)
+                has_b_png = bool(banner_png_path is not None and banner_png_path.is_file())
+                if want_ass:
+                    cfg_s = config.Settings(
+                        sub_style_mode="karaoke",
+                        sub_place_on_old=False,
+                        sub_extra_margin_v=sub_extra_mv,
+                    )
+                    (tmp_dir / "recap.ass").write_text(
+                        subtitles.build_ass(recap_subs, [], 4.0, out_W, out_H, lang_obj.font, cfg_s),
+                        encoding="utf-8-sig",
+                    )
+
+                pre_spatial = (
+                    copyright_shield.build_shield_inner_vf(
+                        out_W,
+                        out_H,
+                        shield_mode=eff_shield,
+                        banner_style=banner_style,
+                        subshot_variant=-1,
+                    )
+                    if defer_shield_spatial
+                    else ""
                 )
-            out_recap = Path(media.commit_atomic_mp4_stage(stage_recap, out_recap))
-        finally:
-            stage_recap.unlink(missing_ok=True)
+                in_vid_name = merged_mp4.name
+
+                if has_b_png or want_ass or pre_spatial:
+                    ff_final = ["ffmpeg", "-y", "-v", "error", "-i", in_vid_name]
+                    next_in_idx = 1
+                    banner_idx = -1
+                    aud_idx = 0
+                    if has_b_png:
+                        ff_final += ["-i", banner_png_path.name]
+                        banner_idx = next_in_idx
+                        next_in_idx += 1
+                    if has_bgm_wav:
+                        ff_final += ["-i", ep_master_wav.name]
+                        aud_idx = next_in_idx
+                        next_in_idx += 1
+
+                    if has_b_png:
+                        v0_chain = f"[0:v]{pre_spatial}[vsp];[vsp]" if pre_spatial else "[0:v]"
+                        post_sub = ",subtitles=recap.ass" if want_ass else ""
+                        fc_final = f"{v0_chain}[{banner_idx}:v]overlay=0:0:format=auto{post_sub}[vout]"
+                        ff_final += ["-filter_complex", fc_final, "-map", "[vout]", "-map", f"{aud_idx}:a:0"]
+                    else:
+                        vf_items = [x for x in (pre_spatial, "subtitles=recap.ass" if want_ass else "") if x]
+                        ff_final += ["-vf", ",".join(vf_items), "-map", "0:v:0", "-map", f"{aud_idx}:a:0"]
+
+                    if shield_on:
+                        ff_final += ["-r", fps_str]
+                    ff_final += [*final_enc_flags]
+                    ff_final += (["-c:a", "aac", "-b:a", "192k"] if has_bgm_wav else ["-c:a", "copy"])
+                    ff_final += ["-f", "mp4", "-movflags", "+faststart", str(stage_recap)]
+                    subprocess.run(ff_final, cwd=str(tmp_dir), check=True, creationflags=flags)
+                else:
+                    ff_final = ["ffmpeg", "-y", "-v", "error", "-i", in_vid_name]
+                    if has_bgm_wav:
+                        ff_final += ["-i", ep_master_wav.name, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+                    else:
+                        ff_final += ["-c", "copy"]
+                    ff_final += ["-f", "mp4", "-movflags", "+faststart", str(stage_recap)]
+                    subprocess.run(ff_final, cwd=str(tmp_dir), check=True, creationflags=flags)
+                out_recap = Path(media.commit_atomic_mp4_stage(stage_recap, out_recap))
+            finally:
+                stage_recap.unlink(missing_ok=True)
 
         # Auto-generate ready-to-upload SEO Post Pack (.post.txt) using High-Quota Gemini 3.5 Flash Lite / Gemma 4!
         if gen_seo_post:
             try:
                 nar_full_txt = "\n".join(ch["narration"] for ch in chapters)
-                ep_title_seed = (
-                    f"{title} - Tập {ep_index}/{ep_total}" if is_series else f"{title} - Review Tóm Tắt Phim"
-                )
+                if narrate_lang == "vi":
+                    ep_title_seed = (
+                        f"{title} - Tập {ep_index}/{ep_total}" if is_series else f"{title} - Review Tóm Tắt Phim"
+                    )
+                else:
+                    ep_title_seed = (
+                        f"{title} - Episode {ep_index}/{ep_total}" if is_series else f"{title} - Movie Recap"
+                    )
                 meta = llm_engine.generate_post_metadata(
                     base_title=ep_title_seed,
                     script_text=nar_full_txt,
@@ -1152,15 +1554,18 @@ def create_movie_recap_episode(
                     log(f"ℹ Bỏ qua tạo tệp SEO .post.txt ({seo_err})")
 
         try:
-            from . import social_hub
+            from . import channel_tracker, social_hub
             reg_title = out_recap.stem
             social_hub.register_library_item(str(out_recap), title=reg_title, source_url=str(src_p), kind="recap")
+            if str(source_or_url).startswith(("http://", "https://")):
+                channel_tracker.record_action_for_source(source_or_url, "recapped", output_path=str(out_recap), title=reg_title)
+            channel_tracker.record_action_for_source(str(src_p), "recapped", output_path=str(out_recap), title=reg_title)
         except Exception:
             pass
 
         if progress:
             progress(1.0)
-        return str(out_recap), chapters
+        return str(out_recap), (hook_meta_entries + chapters)
     finally:
         if live_pool is not None:
             live_pool.close_all()
@@ -1180,6 +1585,22 @@ def create_movie_recap(
     offline_model_key: str = "qwen2.5-3b",
     burn_subs: bool = True,
     use_gpu: bool = True,
+    bgm_mode: str = "none",
+    bgm_vol: float = 0.12,
+    custom_bgm_path: str = "",
+    orig_audio_mode: str = "smart_duck",
+    orig_audio_vol: float = 0.10,
+    clean_old_subs: bool = False,
+    sub_roi: Tuple[float, float, float, float] = (0.04, 0.78, 0.96, 0.96),
+    clean_logos: bool = False,
+    wm_boxes: Optional[List[List[float]]] = None,
+    wm_auto_moving: bool = False,
+    clean_method: str = "telea",
+    hook_mode: str = "climax_combo",
+    shield_mode: str = "off",
+    banner_style: str = "starry_gold",
+    banner_top_text: str = "",
+    banner_bottom_text: str = "",
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
@@ -1201,6 +1622,22 @@ def create_movie_recap(
         ep_index=1,
         ep_total=1,
         gen_seo_post=False,
+        bgm_mode=bgm_mode,
+        bgm_vol=bgm_vol,
+        custom_bgm_path=custom_bgm_path,
+        orig_audio_mode=orig_audio_mode,
+        orig_audio_vol=orig_audio_vol,
+        clean_old_subs=clean_old_subs,
+        sub_roi=sub_roi,
+        clean_logos=clean_logos,
+        wm_boxes=wm_boxes,
+        wm_auto_moving=wm_auto_moving,
+        clean_method=clean_method,
+        hook_mode=hook_mode,
+        shield_mode=shield_mode,
+        banner_style=banner_style,
+        banner_top_text=banner_top_text,
+        banner_bottom_text=banner_bottom_text,
         log=log,
         progress=progress,
         cancelled=cancelled,
@@ -1420,8 +1857,9 @@ def render_text_edited_video(
             out_p.with_suffix(".srt").write_text(subtitles.build_srt(new_subs), encoding="utf-8")
 
         try:
-            from . import social_hub
+            from . import channel_tracker, social_hub
             social_hub.register_library_item(str(out_p), title=out_p.stem, source_url=str(src_p), kind="edited")
+            channel_tracker.record_action_for_source(str(src_p), "clipped", output_path=str(out_p))
         except Exception:
             pass
 

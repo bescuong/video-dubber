@@ -84,11 +84,12 @@ def _install_dml_finder_and_dlls(ort_root: Path) -> bool:
     capi_s = str(capi_dir)
     if sys.platform == "win32":
         try:
-            _DLL_HANDLES.append(os.add_dll_directory(capi_s))
+            from . import register_dll_dir
+            h_c = register_dll_dir(capi_s)
+            if h_c is not None:
+                _DLL_HANDLES.append(h_c)
         except Exception:
             pass
-        if capi_s not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = capi_s + os.pathsep + os.environ.get("PATH", "")
         # Pre-load DirectML & DirectML-enabled onnxruntime.dll by full path so PyInstaller's
         # SetDllDirectoryW(_MEIPASS) never shadows them with _internal's CPU-only onnxruntime.dll!
         import ctypes

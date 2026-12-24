@@ -634,18 +634,149 @@ def _resample_linear(pcm_f32: np.ndarray, orig_sr: int, target_sr: int) -> np.nd
     return np.interp(x_new, x_old, pcm_f32).astype(np.float32)
 
 
-def _trim_silence_f32(wav_f32: np.ndarray, sr: int, thresh: float = 0.0028) -> np.ndarray:
-    """Gentle trailing-consonant-safe silence trim (40ms pre-roll, 95ms natural release tail)."""
+def _trim_silence_f32(wav_f32: np.ndarray, sr: int, thresh: float = 0.0020) -> np.ndarray:
+    """Adaptive RMS silence trimmer & internal dead-air compressor:
+    - Adapts above synthetic Live room-tone hiss (~0.004-0.008) so 10-20s breathing tails are stripped cleanly.
+    - Preserves 48ms pre-roll and 135ms trailing consonant release tail.
+    - Compresses any internal >0.60s hesitation pause inside a single clause down to a natural 0.26s breath."""
     if wav_f32.size < int(sr * 0.08):
         return wav_f32
-    idx = np.flatnonzero(np.abs(wav_f32) > thresh)
-    if idx.size == 0:
-        return wav_f32[: int(sr * 0.15)]
-    pad_pre = int(sr * 0.040)
-    pad_post = int(sr * 0.095)
-    s0 = max(0, int(idx[0]) - pad_pre)
-    s1 = min(wav_f32.size, int(idx[-1]) + pad_post)
-    return wav_f32[s0:s1]
+    hop = max(1, int(sr * 0.02))  # 20ms window
+    n_fr = wav_f32.size // hop
+    if n_fr < 4:
+        return wav_f32
+    frames = wav_f32[: n_fr * hop].reshape(n_fr, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    p92 = float(np.percentile(rms, 92))
+    eff_th = max(float(thresh), 0.0075, min(0.026, p92 * 0.085))
+
+    act_fr = np.flatnonzero(rms > eff_th)
+    if act_fr.size == 0:
+        idx_raw = np.flatnonzero(np.abs(wav_f32) > max(thresh, 0.0035))
+        if idx_raw.size == 0:
+            return wav_f32[: int(sr * 0.12)]
+        s0 = max(0, int(idx_raw[0]) - int(sr * 0.048))
+        s1 = min(wav_f32.size, int(idx_raw[-1]) + int(sr * 0.135))
+        return wav_f32[s0:s1]
+
+    s0 = max(0, int(act_fr[0] * hop) - int(sr * 0.048))
+    s1 = min(wav_f32.size, int((act_fr[-1] + 1) * hop) + int(sr * 0.135))
+    trimmed = wav_f32[s0:s1]
+
+    # Collapse any abnormal internal dead-air gap (> 0.60s = 30 frames) down to 0.26s (13 frames)
+    n_tr = trimmed.size // hop
+    if n_tr >= 35:
+        fr_tr = trimmed[: n_tr * hop].reshape(n_tr, hop)
+        rms_tr = np.sqrt(np.mean(fr_tr * fr_tr, axis=1) + 1e-12)
+        is_speech = rms_tr > (eff_th * 0.85)
+        kept_chunks: List[np.ndarray] = []
+        run_start = 0
+        in_sil = not bool(is_speech[0])
+        for fi in range(1, n_tr):
+            cur_sil = not bool(is_speech[fi])
+            if cur_sil != in_sil:
+                seg_samples = trimmed[run_start * hop : fi * hop]
+                if in_sil and (fi - run_start) > 30:
+                    kept_chunks.append(seg_samples[: 13 * hop])
+                else:
+                    kept_chunks.append(seg_samples)
+                run_start = fi
+                in_sil = cur_sil
+        tail_samples = trimmed[run_start * hop :]
+        if in_sil and (n_tr - run_start) > 30:
+            kept_chunks.append(tail_samples[: 13 * hop])
+        else:
+            kept_chunks.append(tail_samples)
+        if kept_chunks:
+            trimmed = np.concatenate(kept_chunks).astype(np.float32)
+    return trimmed
+
+
+_LEAKED_PROMPT_PATTERNS = (
+    "say naturally",
+    "climax expression",
+    "mysterious expression",
+    "sad expression",
+    "humorous expression",
+    "whisper expression",
+    "neutral expression",
+    "cinema narrator",
+    "deeper secret",
+    "emotional weight",
+    "concluding segment",
+    "heartfelt style",
+    "empathetic",
+    "director style",
+)
+
+
+def _check_gemini_utterance_completeness(expected_text: str, transcript_text: str, dur_sec: float) -> Tuple[bool, float]:
+    """Closed-Loop Two-Sided Verifier (Anti-Word-Drop AND Anti-Repetition / Anti-Prompt-Leak):
+    1. Rejects clipped/dropped speech (`dur_sec < min_expected` or `len_ratio < 0.80`).
+    2. Rejects repeated/babbled multi-take speech (`dur_sec > max_expected`, `len_ratio > 1.26`, or duplicate 4-grams).
+    3. Rejects leaked English director/thinking commentary."""
+    exp_clean = re.sub(r"[^\w\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+", " ", expected_text.lower()).strip()
+    if not exp_clean:
+        return True, 1.0
+
+    cjk_chars = re.findall(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", exp_clean)
+    words = [w for w in exp_clean.split() if w]
+
+    # 1. Strict Acoustic Lower AND Upper Duration Bounds (catches repeats even when transcript is omitted!)
+    if len(cjk_chars) >= 4:
+        min_expected_dur = len(cjk_chars) * 0.075
+        max_expected_dur = max(2.4, len(cjk_chars) * 0.31 + 1.25)
+    else:
+        min_expected_dur = len(words) * 0.125
+        max_expected_dur = max(2.4, len(words) * 0.54 + 1.25)
+
+    if min_expected_dur >= 0.45 and dur_sec < min_expected_dur * 0.72:
+        return False, dur_sec / max(0.1, min_expected_dur)
+    if dur_sec > max_expected_dur:
+        return False, 0.15
+
+    tr_raw_low = (transcript_text or "").lower()
+    for leak_kw in _LEAKED_PROMPT_PATTERNS:
+        if leak_kw in tr_raw_low and leak_kw not in exp_clean:
+            return False, 0.0
+
+    tr_clean = re.sub(r"[^\w\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+", " ", tr_raw_low).strip()
+    if not tr_clean:
+        return True, 0.92
+
+    if len(cjk_chars) >= 4:
+        tr_cjk = re.findall(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", tr_clean)
+        ratio = len(tr_cjk) / float(max(1, len(cjk_chars)))
+        if ratio > 1.30:
+            return False, 0.15
+        return ratio >= 0.78, min(1.0, ratio)
+
+    if len(words) <= 2:
+        return (0.20 <= dur_sec <= 2.6), 1.0
+
+    tr_words = [w for w in tr_clean.split() if w]
+    len_ratio = len(tr_words) / float(max(1, len(words)))
+    # Upper-bound guard: > 1.26x words means the model repeated a clause or hallucinated commentary!
+    if len_ratio > 1.26:
+        return False, 0.15
+
+    # Duplicate 4-gram guard: catches partial clause repetition (e.g. dropped first half, repeated second half twice)
+    if len(tr_words) >= 8:
+        exp_ngrams: Dict[Tuple[str, ...], int] = {}
+        for i in range(max(0, len(words) - 3)):
+            ng = tuple(words[i : i + 4])
+            exp_ngrams[ng] = exp_ngrams.get(ng, 0) + 1
+        tr_ngrams: Dict[Tuple[str, ...], int] = {}
+        for i in range(len(tr_words) - 3):
+            ng = tuple(tr_words[i : i + 4])
+            tr_ngrams[ng] = tr_ngrams.get(ng, 0) + 1
+            if tr_ngrams[ng] > exp_ngrams.get(ng, 0) and tr_ngrams[ng] >= 2:
+                return False, 0.12
+
+    exp_set = set(words)
+    overlap = sum(1 for w in exp_set if w in set(tr_words)) / float(max(1, len(exp_set)))
+    score = 0.55 * min(1.0, len_ratio) + 0.45 * overlap
+    return (len_ratio >= 0.80 and score >= 0.78), score
 
 
 def _apply_speed_pitch_ffmpeg(
@@ -706,90 +837,140 @@ class _LiveVoiceActorPool:
 
     def _open_for_voice(self, voice_name: str) -> Optional[Tuple[_GeminiLiveWS, str]]:
         sys_inst = (
-            "You are a single consistent professional movie recap & dubbing studio narrator. "
-            "Maintain an identical, steady, clear, engaging narrator tone, pitch, volume, and speaking pace on every turn. "
-            "Read EVERY SINGLE WORD inside <READ>...</READ> verbatim from the very first word to the very last word completely. "
-            "NEVER skip, summarize, rush, or cut off trailing words, and NEVER add any greeting or extra words."
+            "You are a pure verbatim text-to-speech voiceover engine. "
+            "Read aloud ONLY the exact text provided by the user, from the first word to the last word, in a warm, natural human narrator voice. "
+            "STRICT RULES: Read the text ONCE AND ONLY ONCE. NEVER repeat any word, clause, or sentence. "
+            "NEVER add intros, explanations, thoughts, or commentary in any language."
         )
         for k in self.api_keys:
             for mid, mlbl in LIVE_AUDIO_MODELS:
-                ws = _GeminiLiveWS(k, timeout=35.0)
-                try:
-                    ws.connect({
-                        "model": mid,
-                        "generationConfig": {
+                # Gemini 4 / 3.8 Live require `thinkingLevel: MINIMAL`; Gemini 3.1 / 2.5 Live accept `thinkingBudget: 0`
+                is_gen4 = ("gemini-4" in mid) or ("gemini-3.8" in mid)
+                think_variants = (
+                    ({"thinkingLevel": "MINIMAL"}, None)
+                    if is_gen4
+                    else ({"thinkingBudget": 0}, None)
+                )
+                for t_cfg in think_variants:
+                    ws = _GeminiLiveWS(k, timeout=24.0)
+                    try:
+                        gen_cfg: Dict[str, object] = {
                             "responseModalities": ["AUDIO"],
+                            "temperature": 0.12,
                             "speechConfig": {
                                 "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
                             },
-                        },
-                        "systemInstruction": {"parts": [{"text": sys_inst}]},
-                    })
-                    self._turn_counts[voice_name] = 0
-                    return ws, mlbl
-                except Exception:
-                    ws.close()
-                    continue
+                        }
+                        if t_cfg is not None:
+                            gen_cfg["thinkingConfig"] = t_cfg
+                        ws.connect({
+                            "model": mid,
+                            "generationConfig": gen_cfg,
+                            "systemInstruction": {"parts": [{"text": sys_inst}]},
+                            "outputAudioTranscription": {},
+                        })
+                        self._turn_counts[voice_name] = 0
+                        return ws, mlbl
+                    except Exception:
+                        ws.close()
+                        continue
         return None
 
-    def _speak_single_clause_44k(self, clause_txt: str, voice_name: str) -> Tuple[Optional[np.ndarray], str]:
+    def _speak_single_clause_44k(
+        self,
+        clause_txt: str,
+        voice_name: str,
+        emotion: str = "neutral",
+    ) -> Tuple[Optional[np.ndarray], str]:
+        from . import emotion_director
+
         clean = str(clause_txt or "").strip()
         if not clean:
             return np.zeros(int(SR_OUT * 0.08), dtype=np.float32), "empty"
 
-        # Recycle WebSocket cleanly every 15 utterances so conversational context never shifts voice prosody!
-        if self._turn_counts.get(voice_name, 0) >= 15 and voice_name in self._sessions:
+        # Pre-normalize Vietnamese numbers, scores (`8.5/10`), percentages & acronyms so Gemini NEVER skips them!
+        has_vi = bool(re.search(r"[ăâđêôơưĂÂĐÊÔƠƯàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủủúụừửữứựỳỷỹýỵ]", clean))
+        if has_vi:
+            clean = emotion_director.normalize_vietnamese_for_tts(clean, preserve_emotion_tags=False)
+        # Strip trailing comma/colon/dash cleanly before ensuring sentence-final punctuation (never create `,.`)
+        clean = clean.rstrip(" ,;:—–-")
+        if clean and clean[-1] not in ".!?。！？…":
+            clean = clean + "."
+        if not clean:
+            return np.zeros(int(SR_OUT * 0.08), dtype=np.float32), "empty"
+
+        # ALWAYS use a clean 1-turn stateless session per sentence so conversational history NEVER causes multi-take repeats!
+        if voice_name in self._sessions:
             old_ws, _ = self._sessions.pop(voice_name)
             old_ws.close()
             self._turn_counts[voice_name] = 0
 
-        for _attempt in range(3):
-            sess = self._sessions.get(voice_name)
+        best_valid_partial: Optional[Tuple[float, np.ndarray, str]] = None
+
+        # 1. Try dedicated stateless REST Flash TTS first when available (100% immune to conversational thinking & multi-take repeats),
+        #    OR Live 1-turn stateless WebSocket (Unlimited RPD) with strict 2-sided anti-repeat guard!
+        for attempt in range(2):
+            sess = self._open_for_voice(voice_name)
             if sess is None:
-                sess = self._open_for_voice(voice_name)
-                if sess is None:
-                    break
-                self._sessions[voice_name] = sess
+                break
             ws, mlbl = sess
             try:
+                # Send 100% PURE target text — NEVER embed English `<DIRECTOR>` or meta tags in user content!
                 ws.send_json({
                     "clientContent": {
-                        "turns": [{"role": "user", "parts": [{"text": f"<READ>{clean}</READ>"}]}],
+                        "turns": [{"role": "user", "parts": [{"text": clean}]}],
                         "turnComplete": True,
                     }
                 })
                 pcm_parts: List[bytes] = []
+                transcript_parts: List[str] = []
                 got_turn_complete = False
-                # Up to 1,200 frames (~60 seconds of 24kHz PCM) — NEVER exit before turnComplete!
-                for _ in range(1200):
+                for _ in range(900):
                     op, d = ws.recv_frame()
                     if op == 8:
                         raise ConnectionError("Live WS closed mid-utterance")
                     obj = json.loads(d.decode("utf-8", errors="ignore"))
                     sc = obj.get("serverContent") or {}
+                    if "outputTranscription" in sc:
+                        t_piece = (sc.get("outputTranscription") or {}).get("text") or ""
+                        if t_piece:
+                            transcript_parts.append(t_piece)
                     for p in (sc.get("modelTurn") or {}).get("parts") or []:
+                        # NEVER include internal reasoning / thought audio frames!
+                        if p.get("thought"):
+                            continue
                         inl = p.get("inlineData")
                         if inl and inl.get("data"):
                             pcm_parts.append(base64.b64decode(inl["data"]))
                     if sc.get("turnComplete"):
                         got_turn_complete = True
                         break
+                ws.close()
                 if not got_turn_complete:
                     raise RuntimeError("Live WS stream exceeded frame limit without turnComplete")
                 raw_pcm = b"".join(pcm_parts)
                 if len(raw_pcm) < 480:
                     raise RuntimeError("Empty audio chunk")
-                self._turn_counts[voice_name] = self._turn_counts.get(voice_name, 0) + 1
                 f32_24k = np.frombuffer(raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
                 f32_24k = _trim_silence_f32(f32_24k, SR_LIVE)
-                return _resample_linear(f32_24k, SR_LIVE, SR_OUT), mlbl
+                f32_44k = _resample_linear(f32_24k, SR_LIVE, SR_OUT)
+
+                spoken_tr = "".join(transcript_parts).strip()
+                dur_s = f32_44k.size / float(SR_OUT)
+                is_complete, cov_score = _check_gemini_utterance_completeness(clean, spoken_tr, dur_s)
+                if is_complete:
+                    return f32_44k, mlbl
+                # Only keep partial candidate if it did NOT fail the repetition/leak check (`cov_score > 0.45`)!
+                if cov_score > 0.45 and (best_valid_partial is None or cov_score > best_valid_partial[0]):
+                    best_valid_partial = (cov_score, f32_44k, mlbl)
             except Exception:
-                ws.close()
-                self._sessions.pop(voice_name, None)
-                self._turn_counts[voice_name] = 0
+                try:
+                    ws.close()
+                except Exception:
+                    pass
                 continue
 
-        # Fallback to REST Flash TTS models using the EXACT SAME `voice_name` (keeps 100% consistent character voice!)
+        # 2. Fallback to stateless REST Flash TTS using the EXACT SAME `voice_name` and PURE `{clean}` text (NO English prefix!)
         ctx = gemini_translate._build_ssl_context()
         for k in self.api_keys:
             for mid, mlbl in REST_TTS_MODELS:
@@ -812,8 +993,14 @@ class _LiveVoiceActorPool:
                     )
                     with urllib.request.urlopen(req, timeout=28, context=ctx) as resp:
                         rj = json.loads(resp.read().decode("utf-8"))
-                    p0 = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0]
-                    b64 = (p0.get("inlineData") or {}).get("data") or ""
+                    parts_resp = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                    b64 = ""
+                    for pr in parts_resp:
+                        if pr.get("thought"):
+                            continue
+                        b64 = (pr.get("inlineData") or {}).get("data") or ""
+                        if b64:
+                            break
                     if not b64:
                         continue
                     raw_bytes = base64.b64decode(b64)
@@ -826,33 +1013,53 @@ class _LiveVoiceActorPool:
                         sr_w = SR_LIVE
                         f32 = np.frombuffer(raw_bytes[: len(raw_bytes) - (len(raw_bytes) % 2)], dtype=np.int16).astype(np.float32) / 32768.0
                     f32 = _trim_silence_f32(f32, sr_w)
-                    return _resample_linear(f32, sr_w, SR_OUT), mlbl
+                    f32_44k = _resample_linear(f32, sr_w, SR_OUT)
+                    ok_rest, _ = _check_gemini_utterance_completeness(clean, "", f32_44k.size / float(SR_OUT))
+                    if ok_rest:
+                        return f32_44k, mlbl
                 except Exception:
                     continue
+
+        if best_valid_partial is not None:
+            return best_valid_partial[1], best_valid_partial[2]
         return None, ""
 
-    def speak_mono_44k(self, text: str, voice_name: str) -> Tuple[Optional[np.ndarray], str]:
-        from . import tts as tts_mod
+    def speak_mono_44k(self, text: str, voice_name: str, emotion: str = "auto") -> Tuple[Optional[np.ndarray], str]:
+        from . import emotion_director, tts as tts_mod
         clean = str(text or "").strip()
         if not clean:
             return np.zeros(int(SR_OUT * 0.1), dtype=np.float32), "empty"
 
-        clauses = tts_mod.split_narration_into_breath_clauses(clean, max_chars=115)
+        # Use wider balanced sentence chunks (<=210 chars) so full multi-clause sentences flow naturally in 1-2 turns!
+        clauses = tts_mod.split_narration_into_breath_clauses(clean, max_chars=210)
         if not clauses:
             return np.zeros(int(SR_OUT * 0.1), dtype=np.float32), "empty"
 
+        emo_cadence = {
+            "neutral": 1.00,
+            "mysterious": 0.96,
+            "climax": 1.05,
+            "sad": 0.94,
+            "humorous": 1.03,
+            "whisper": 0.94,
+        }
+
         parts: List[np.ndarray] = []
-        pause = np.zeros(int(round(0.17 * SR_OUT)), dtype=np.float32)
         used_lbl = ""
-        for cl in clauses:
-            arr, mlbl = self._speak_single_clause_44k(cl, voice_name)
+        clause_emos = [emotion_director.detect_line_emotion(cl, explicit_emotion=emotion) for cl in clauses]
+        for idx_c, (cl, cl_emo) in enumerate(zip(clauses, clause_emos)):
+            arr, mlbl = self._speak_single_clause_44k(cl, voice_name, emotion=cl_emo)
             if arr is None or arr.size < 80:
                 return None, used_lbl
-            arr = tts_mod.normalize_narrator_loudness(arr, target_rms=0.195)
+            cad = emo_cadence.get(cl_emo, 1.00)
+            if abs(cad - 1.0) >= 0.025:
+                arr = _apply_speed_pitch_ffmpeg(arr, speed=cad, pitch_hz=0)
+            arr = emotion_director.apply_studio_vocal_warmth(arr, emotion=cl_emo, sr=SR_OUT)
             if mlbl and not used_lbl:
                 used_lbl = mlbl
             if parts:
-                parts.append(pause)
+                prev_cl = clauses[idx_c - 1]
+                parts.append(emotion_director.compute_dynamic_pause_samples(prev_cl, next_emotion=cl_emo, sr=SR_OUT))
             parts.append(arr)
         joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
         return tts_mod.normalize_narrator_loudness(joined, target_rms=0.195), used_lbl
@@ -870,6 +1077,7 @@ def synthesize_gemini_voice_sample(
     speech_speed: float = 1.0,
     pitch_hz: int = 0,
     out_wav_path: Optional[str] = None,
+    emotion: str = "auto",
 ) -> str:
     """Synthesize a single preview/narration WAV via `Gemini 4 Live (Unlimited RPD)` -> `Flash TTS`."""
     keys = gemini_translate.parse_api_keys(raw_api_keys)
@@ -878,7 +1086,7 @@ def synthesize_gemini_voice_sample(
     v_name = "Puck" if voice_preset in ("", "auto", "auto_roles") else voice_preset
     pool = _LiveVoiceActorPool(keys)
     try:
-        mono, _mlbl = pool.speak_mono_44k(text, v_name)
+        mono, _mlbl = pool.speak_mono_44k(text, v_name, emotion=emotion)
         if mono is None or mono.size < 100:
             raise RuntimeError("Không nhận được âm thanh từ Gemini Live / Flash TTS.")
         mono = _apply_speed_pitch_ffmpeg(mono, speed=speech_speed, pitch_hz=pitch_hz)
@@ -954,8 +1162,8 @@ def synthesize_track_gemini_live(
             mono: Optional[np.ndarray] = None
             c_file: Optional[Path] = None
             if c_dir is not None:
-                h_key = hashlib.md5(f"{v_name}|{txt}".encode("utf-8")).hexdigest()[:16]
-                c_file = c_dir / f"gl_{h_key}.npy"
+                h_key = hashlib.md5(f"v441|{v_name}|{txt}".encode("utf-8")).hexdigest()[:16]
+                c_file = c_dir / f"gl3_{h_key}.npy"
                 if c_file.is_file():
                     try:
                         cached_arr = np.load(str(c_file))
